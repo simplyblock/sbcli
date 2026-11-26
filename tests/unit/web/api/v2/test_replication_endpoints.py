@@ -451,6 +451,15 @@ class TestPolicyInstance:
             f'{CLUSTER_ID}/{REPLICATION_POLICY_ID}')
 
 
+class TestRelationshipOfVolume:
+
+    def test_missing_relationship_is_404(self, client, db, cluster, replication_policy_controller):
+        replication_policy_controller.get_relationship.return_value = None
+
+        assert client.get(RELATIONSHIPS_URL + VOLUME_ID).status_code == 404
+        replication_policy_controller.get_relationship.assert_called_once_with(VOLUME_ID)
+
+
 class TestLatestReplicatedSnapshot:
     """The per-volume read: the newest fully replicated snapshot, on the
     secondary, as a cloneable object. A test-failover drill resolves its

@@ -480,6 +480,126 @@ class TestGetSortedHaJms(unittest.TestCase):
         assert len(result) == 1
 
 
+# ---------------------------------------------------------------------------
+# the pick of journal copies (_pick_ha_jms)
+# ---------------------------------------------------------------------------
+
+def _jm_cand(ip, fd=-1, label=0):
+    import simplyblock_core.storage_node_ops as ops
+    return ops._JMCandidate(ip, fd, label, "")
+
+
+def _pick_jms(candidates, total, target, taken, fd_enabled=False, local_fd=-1):
+    import simplyblock_core.storage_node_ops as ops
+    jm_count = dict.fromkeys(candidates, 0)
+    return ops._pick_ha_jms(candidates, jm_count, total, target, taken, fd_enabled, local_fd, "n")
+
+
+def test_pick_never_puts_two_copies_on_one_host():
+    candidates = {"j1": _jm_cand("h1"), "j2": _jm_cand("h1"), "j3": _jm_cand("h2")}
+    assert _pick_jms(candidates, 3, 3, []) == ["j1", "j3"]
+
+
+def test_pick_skips_hosts_already_holding_copy():
+    candidates = {"j1": _jm_cand("h1"), "j2": _jm_cand("h2")}
+    assert _pick_jms(candidates, 3, 2, [("h1", -1, 0)]) == ["j2"]
+
+
+def test_pick_balances_domains_with_the_local_jm():
+    # An ha_jm_count=4 journal: the local JM is in domain 0, so the three
+    # copies picked here must end 2-2 across the two domains.
+    candidates = {"a0": _jm_cand("h1", fd=0), "a1": _jm_cand("h2", fd=0),
+                  "b0": _jm_cand("h3", fd=1), "b1": _jm_cand("h4", fd=1), "b2": _jm_cand("h5", fd=1)}
+    picked = _pick_jms(candidates, 4, 3, [("h0", 0, 0)], fd_enabled=True, local_fd=0)
+    fds = [candidates[j].fd for j in picked] + [0]
+    assert len(picked) == 3
+    assert fds.count(0) == 2 and fds.count(1) == 2
+
+
+# ---------------------------------------------------------------------------
+# the replacement of a removed journal copy on a node with a site
+# (_pick_site_replacement_jm)
+# ---------------------------------------------------------------------------
+
+def _site_jm_node(node_id, site, host, fd=-1, jm=True, jm_ids=(), ha_jm_count=6,
+                  status=StorageNode.STATUS_ONLINE):
+    node = StorageNode()
+    node.uuid = node_id
+    node.cluster_id = "c1"
+    node.status = status
+    node.site = site
+    node.mgmt_ip = host
+    node.failure_domain = fd
+    node.ha_jm_count = ha_jm_count
+    node.jm_ids = list(jm_ids)
+    if jm:
+        dev = JMDevice()
+        dev.uuid = f"jm-{node_id}"
+        dev.node_id = node_id
+        dev.jm_bdev = f"jm_{node_id}"
+        dev.status = JMDevice.STATUS_ONLINE
+        node.jm_device = dev
+    return node
+
+
+def _replacement_setup(extra_b=()):
+    """Owner a1 journals on a2, a3 (site a) and b1, b2, b3 (site b); b1 goes away."""
+    owner = _site_jm_node("a1", "a", "ha1", jm_ids=["jm-a2", "jm-a3", "jm-b1", "jm-b2", "jm-b3"])
+    nodes = [owner, _site_jm_node("a2", "a", "ha2"), _site_jm_node("a3", "a", "ha3"),
+             _site_jm_node("a4", "a", "ha4"), _site_jm_node("b1", "b", "hb1"),
+             _site_jm_node("b2", "b", "hb2"), _site_jm_node("b3", "b", "hb3"), *extra_b]
+    return owner, nodes
+
+
+def test_replacement_comes_from_removed_jms_site_only():
+    import simplyblock_core.storage_node_ops as ops
+    owner, nodes = _replacement_setup()
+    # a4 is free on the other site; site b has no free JM -> nothing, never a4.
+    assert ops._pick_site_replacement_jm(owner, "jm-b1", "b", nodes, False) is None
+    owner, nodes = _replacement_setup(extra_b=[_site_jm_node("b4", "b", "hb4")])
+    assert ops._pick_site_replacement_jm(owner, "jm-b1", "b", nodes, False) == "jm-b4"
+
+
+def test_replacement_avoids_surviving_members_host():
+    import simplyblock_core.storage_node_ops as ops
+    # b4 shares b2's host; b5 is on a host of its own.
+    owner, nodes = _replacement_setup(extra_b=[_site_jm_node("b4", "b", "hb2"),
+                                               _site_jm_node("b5", "b", "hb5")])
+    assert ops._pick_site_replacement_jm(owner, "jm-b1", "b", nodes, False) == "jm-b5"
+
+
+def test_replacement_restores_sites_domain_balance():
+    import simplyblock_core.storage_node_ops as ops
+    # Site b holds b2 (fd 0), b3, b4 (fd 1) after losing b1 (fd 0).
+    owner = _site_jm_node("a1", "a", "ha1", ha_jm_count=8,
+                          jm_ids=["jm-a2", "jm-a3", "jm-a4", "jm-b1", "jm-b2", "jm-b3", "jm-b4"])
+    nodes = [owner, _site_jm_node("a2", "a", "ha2"), _site_jm_node("a3", "a", "ha3"),
+             _site_jm_node("a4", "a", "ha4"),
+             _site_jm_node("b1", "b", "hb1", fd=0), _site_jm_node("b2", "b", "hb2", fd=0),
+             _site_jm_node("b3", "b", "hb3", fd=1), _site_jm_node("b4", "b", "hb4", fd=1),
+             _site_jm_node("b5", "b", "hb5", fd=1), _site_jm_node("b6", "b", "hb6", fd=0)]
+    assert ops._pick_site_replacement_jm(owner, "jm-b1", "b", nodes, True) == "jm-b6"
+
+
+def test_replacement_avoids_owners_host():
+    import simplyblock_core.storage_node_ops as ops
+    owner, nodes = _replacement_setup()
+    nodes.append(_site_jm_node("a5", "a", "ha1"))   # shares the owner's host
+    nodes.append(_site_jm_node("a6", "a", "ha6"))
+    nodes.remove(next(n for n in nodes if n.get_id() == "a4"))
+    # a2 goes away: a5 comes first but sits on the owner's host; a6 qualifies.
+    assert ops._pick_site_replacement_jm(owner, "jm-a2", "a", nodes, False) == "jm-a6"
+
+
+def test_replacement_skips_jm_of_offline_node():
+    import simplyblock_core.storage_node_ops as ops
+    # a forced shutdown leaves b4 offline with its JM status still ONLINE
+    owner, nodes = _replacement_setup(extra_b=[
+        _site_jm_node("b4", "b", "hb4", status=StorageNode.STATUS_OFFLINE),
+        _site_jm_node("b5", "b", "hb5")])
+    assert ops._pick_site_replacement_jm(owner, "jm-b1", "b", nodes, False) == "jm-b5"
+
+
 # ===========================================================================
 # 5. get_distr_cluster_map
 # ===========================================================================

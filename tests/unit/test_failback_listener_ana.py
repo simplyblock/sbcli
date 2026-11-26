@@ -10,10 +10,11 @@ b) Listeners: a new one is created in its intended ANA state; an existing
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 from simplyblock_core import storage_node_ops
 from simplyblock_core.controllers import lvol_controller
+from simplyblock_core.rpc_client import RPCClient, RPCRemoteError
 from simplyblock_core.utils import nvmf_listener
 
 NQN = "nqn.2023-02.io.simplyblock:c:lvol:abc"
@@ -290,3 +291,25 @@ class RecreateUsesPresumedLeaderTest(unittest.TestCase):
         window = src[max(0, i - 600):i]
         self.assertIn("demote_old_leader_listeners(", window)
         self.assertNotIn("listeners_create(", window)
+
+
+class SendLvolAnaTest(unittest.TestCase):
+    """_send_lvol_ana flips the volume's ANA group on every listener NIC; a
+    failed flip is logged and the next NIC is still flipped."""
+
+    def test_failed_nic_does_not_stop_next(self):
+        rpc = create_autospec(RPCClient, instance=True)
+        rpc.nvmf_subsystem_listener_set_ana_state.side_effect = [
+            RPCRemoteError(message="boom", code=-1), True]
+        node = MagicMock()
+        node.active_tcp = True
+        node.rpc_client.return_value = rpc
+        node.get_lvol_subsys_port.return_value = 4402
+        node.data_nics = [SimpleNamespace(ip4_address="10.0.0.1", listen_address="10.0.0.1", trtype="TCP"),
+                          SimpleNamespace(ip4_address="10.0.0.2", listen_address="10.0.0.2", trtype="TCP")]
+        lvol = SimpleNamespace(nqn="nqn.v1", fabric="tcp", ns_id=3, lvs_name="LVS_1")
+        storage_node_ops._send_lvol_ana(lvol, node, "inaccessible")
+        self.assertEqual(
+            [(c.args[1], c.kwargs["ana"], c.kwargs["anagrpid"])
+             for c in rpc.nvmf_subsystem_listener_set_ana_state.call_args_list],
+            [("10.0.0.1", "inaccessible", 3), ("10.0.0.2", "inaccessible", 3)])

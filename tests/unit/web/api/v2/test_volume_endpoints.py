@@ -303,6 +303,14 @@ class TestConnectVolume:
         assert 'host-nqn is required' in response.json()['detail']
         lvol_controller.connect_lvol.assert_not_called()
 
+    def test_forwards_host_nqn(self, client, volume, lvol_controller):
+        lvol_controller.connect_lvol.return_value = ([{'connect': 'nvme connect ...'}], None)
+
+        response = client.get(f'{BASE}/{VOLUME_ID}/connect?host_nqn=nqn.host')
+
+        assert response.status_code == 200
+        lvol_controller.connect_lvol.assert_called_once_with(VOLUME_ID, host_nqn='nqn.host')
+
 
 class TestVolumeStats:
 

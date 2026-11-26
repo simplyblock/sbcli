@@ -23,6 +23,8 @@ and phase 3c reports a replica holding the wrong role.
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from simplyblock_core import storage_node_ops as sno
 from simplyblock_core.models.storage_node import StorageNode
 from tests.unit.test_node_removal import FakeDB, _cluster, _lvol, _node
@@ -45,6 +47,50 @@ class TestNonLeaderRole(unittest.TestCase):
     def test_a_role_that_is_not_a_non_leader_role_is_refused(self):
         with self.assertRaises(ValueError):
             sno._non_leader_role(_node("a"), _node("p"), "primary")
+
+
+def _home_owner(**fields):
+    """The owner p of LVS_1 with its secondary s and tertiary t."""
+    node = StorageNode()
+    node.uuid = "p"
+    node.lvstore = "LVS_1"
+    node.secondary_node_id = "s"
+    node.tertiary_node_id = "t"
+    for key, value in fields.items():
+        setattr(node, key, value)
+    return node
+
+
+@pytest.mark.parametrize("node_id, role", [
+    ("s", "secondary"), ("t", "tertiary"),
+    ("p", "secondary"),     # the owner rebuilt as a non-leader
+])
+def test_non_leader_role_by_position(node_id, role):
+    """Without a named role the node's slot decides; never "primary"."""
+    node = StorageNode()
+    node.uuid = node_id
+    assert sno._non_leader_role(node, _home_owner()) == role
+
+
+@pytest.mark.parametrize("node_id, leading, role", [
+    ("p", True, "primary"), ("p", False, "secondary"),
+    ("s", True, "secondary"), ("s", False, "secondary"),
+    ("t", True, "tertiary"), ("t", False, "tertiary"),
+])
+def test_instance_role_follows_slot_but_primary_must_lead(node_id, leading, role):
+    assert sno.lvs_instance_role(_home_owner(), node_id, leading=leading) == role
+
+
+def test_lvs_members_of_an_owner_are_its_slots_for_any_node():
+    """The position source of the roles above: (owner, secondary, tertiary)."""
+    owner = _home_owner()
+    assert sno.lvs_triplet_of(owner, "x") == ("p", "s", "t")
+    assert sno.lvs_triplet_of(owner, "") == ("p", "s", "t")
+
+
+def test_lvs_members_without_a_tertiary():
+    owner = _home_owner(tertiary_node_id="")
+    assert sno.lvs_triplet_of(owner, "s") == ("p", "s", "")
 
 
 class TestNonLeaderCntlidWindow(unittest.TestCase):

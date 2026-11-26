@@ -11,19 +11,46 @@ generation ... is fully replicated for all 2 pending member(s)", bed run
 
 Real FDB; the storage nodes (RPC) are mocked.
 """
+import itertools
+import uuid
+from unittest.mock import patch
+
 import pytest
 
+from simplyblock_core import storage_node_ops as ops
 from simplyblock_core.controllers import consistency_group_controller as cgc
-from tests.integration import test_sync_replication_active_triplet as triplet
-from tests.integration import test_sync_replication_cadence_snapshots as cadence
-from tests.integration import test_sync_replication_lvol_publish as publish
-from tests.integration import test_sync_replication_lvs_stack as stack
+from tests.integration import stretched_layout as layout_helpers
+from tests.integration import test_snapshot_monitor_cadence as cadence
 
-db = stack.db
-rpcs = stack.rpcs
-hub = stack.hub
-env = stack.env
-no_sleep = triplet.no_sleep
+db = layout_helpers.db
+rpcs = layout_helpers.rpcs
+hub = layout_helpers.hub
+env = layout_helpers.env
+
+_blobids = itertools.count(1000)
+
+
+@pytest.fixture()
+def no_sleep():
+    with patch.object(ops.time, "sleep"):
+        yield
+
+
+def _read_back(name):
+    """bdev_get of a node: a snapshot it was asked for exists, nothing else."""
+    if "/SNAP_" not in name:
+        return None
+    return {"name": name, "uuid": str(uuid.uuid4()),
+            "driver_specific": {"lvol": {"blobid": next(_blobids), "num_allocated_clusters": 1}}}
+
+
+def _can_snapshot(rpcs, nodes):
+    """Every node of ``nodes`` takes the snapshot it is asked for - whoever
+    the tick ends up asking."""
+    for node in nodes:
+        rpc = rpcs[node.get_id()]
+        rpc.lvol_create_snapshot2.return_value = True
+        rpc.bdev_get.side_effect = _read_back
 
 
 @pytest.fixture()
@@ -32,9 +59,9 @@ def layout(db, rpcs, hub, env, no_sleep):
     the same LVS, not yet a member."""
     cluster, owner, pool = cadence._plain_layout(db)
     rpcs.lead(owner)
-    cadence._can_snapshot(rpcs, [owner])
-    first = publish._volume(db, cluster, owner, pool, active_site="")
-    joiner = publish._volume(db, cluster, owner, pool, active_site="")
+    _can_snapshot(rpcs, [owner])
+    first = layout_helpers._volume(db, cluster, owner, pool)
+    joiner = layout_helpers._volume(db, cluster, owner, pool)
     group = cadence._group(db, cluster, owner, [first])
     return owner, group, first, joiner
 
@@ -82,7 +109,7 @@ def test_two_joins_read_before_either_wrote_both_land(db, layout):
     owner, group, first, joiner = layout
     cluster = db.get_cluster_by_id(owner.cluster_id)
     pool = db.get_pool_by_id(first.pool_uuid)
-    third = publish._volume(db, cluster, owner, pool, active_site="")
+    third = layout_helpers._volume(db, cluster, owner, pool)
     read_by_one = db.get_consistency_group_by_id(group.get_id())
     read_by_other = db.get_consistency_group_by_id(group.get_id())
 

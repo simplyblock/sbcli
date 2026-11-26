@@ -560,6 +560,20 @@ class TestCutover:
 
         assert client.post(REPLICATION_URL + 'failback', json={}).status_code == 500
 
+    def test_failover_warnings_are_200(self, client, db, volume, lvol_controller):
+        lvol_controller.replicate_lvol_on_target_cluster.return_value = {'warnings': ['member x left']}
+
+        response = client.post(REPLICATION_URL + 'failover')
+
+        assert response.status_code == 200
+        assert response.json() == {'warnings': ['member x left']}
+
+    def test_failover_documents_the_warnings_body(self, client):
+        path = (REPLICATION_URL.replace(VOLUME_ID, '{volume_id}').replace(CLUSTER_ID, '{cluster_id}')
+                .replace(POOL_ID, '{pool_id}') + 'failover')
+        responses = client.app.openapi()['paths'][path]['post']['responses']
+        assert 'warnings' in responses['200']['description']
+
 
 class TestTasks:
 

@@ -6,25 +6,14 @@ the cancel / retry-ceiling checks, the move to RUNNING, the handler and the
 outcome commit (``TaskRunner._process``). It does not go through ``_dispatch``,
 so the in-flight, exclusion, concurrency and backoff gates are not exercised, and
 a new driver per call means repeated calls model no backoff timing.
-
-``one_cycle`` is one cycle of the driver's own loop (``TaskRunner.run``): every
-cluster's tasks the spec selects, then its sleep, which ends the cycle.
 """
 import dataclasses
-import time
-import types
-from unittest.mock import MagicMock, patch
-
-import pytest
+from unittest.mock import MagicMock
 
 from simplyblock_core.models.job_schedule import JobSchedule
 from simplyblock_core.services import task_runner_base as trb
 
 db = trb.db
-
-
-class _StopLoop(BaseException):
-    """Raised by the driver's sleep: the cycle is over."""
 
 
 def drive(spec, task, cluster=None, handler=None) -> JobSchedule:
@@ -65,14 +54,3 @@ def handler_reached(spec, task, cluster=None) -> bool:
 def _row(task):
     return (task.status, task.function_result, task.retry, task.canceled, task.owner, task.updated_at)
 
-
-def one_cycle(spec):
-    """Run one cycle of ``serve(spec)``."""
-    runner = trb.TaskRunner(spec)
-    clock = types.SimpleNamespace(sleep=MagicMock(side_effect=_StopLoop), time=time.time)
-    with patch.object(trb, "time", clock):
-        try:
-            with pytest.raises(_StopLoop):
-                runner.run()
-        finally:
-            runner._executor.shutdown(wait=True)

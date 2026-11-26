@@ -238,6 +238,11 @@ class TestHaJournalCountResolution(unittest.TestCase):
 
         assert "minimum required is 4" in str(ctx.exception)
 
+    def test_explicit_odd_journal_size_is_kept(self):
+        import simplyblock_core.storage_node_ops as ops
+
+        assert ops.resolve_ha_jm_count(_cluster(max_fault_tolerance=1), 3) == 3
+
 
 # ===========================================================================
 # 6. get_secondary_nodes with exclude_ids

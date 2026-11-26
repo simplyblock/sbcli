@@ -35,10 +35,10 @@ from simplyblock_core.peer import service
 from simplyblock_core.peer.protocol import LandingRequest
 from simplyblock_core.services import replication_final_step
 from simplyblock_core.services import snapshot_replication as sr
+from tests.integration import stretched_layout as layout
 from tests.integration import test_deferred_peer_placement as deferred
-from tests.integration import test_sync_replication_lvs_stack as stack
 
-db = stack.db
+db = layout.db
 peer = deferred.peer
 source_side = deferred.source_side
 
@@ -232,7 +232,7 @@ def _with_secondary(db, vol, status=StorageNode.STATUS_ONLINE):
     """Give *vol*'s node an HA peer on the same site; returns (primary, secondary)."""
     primary = db.get_storage_node_by_id(vol.node_id)
     cluster = db.get_cluster_by_id(primary.cluster_id)
-    secondary = stack._seed_node(db, cluster, "a2", "", status=status)
+    secondary = layout._seed_node(db, cluster, "a2", "", status=status)
     primary.secondary_node_id = secondary.get_id()
     primary.write_to_db(db.kv_store)
     return primary, secondary
@@ -321,7 +321,7 @@ SOURCE_VOLUME = "site-b-gitea-data"
 def _site_a_holding_a_failover(db, source_volume=SOURCE_VOLUME):
     """Site A after failing B's volume over: the relationship, keyed by B's
     volume, is all A knows of it."""
-    cluster = stack._seed_cluster(db)
+    cluster = layout._seed_cluster(db)
     source = LVol()
     source.uuid = source_volume
     clone = LVol()

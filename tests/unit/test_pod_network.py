@@ -287,6 +287,21 @@ class TestTheMigrationPathsBindTheListenAddressAndConnectToTheService:
         assert path["ip"] == path["listen_ip"] == "10.10.10.223"
 
 
+class TestAVolumeListenerIsMatchedOnTheListenAddress:
+    def test_the_listener_of_a_pod_network_node_is_its_listen_address(self):
+        from simplyblock_core import storage_node_ops as ops
+        from simplyblock_core.models.lvol_model import LVol
+
+        node = _pod_node("p", 4420)
+        lvol = LVol({"uuid": "lv-1", "fabric": "tcp", "nqn": "nqn:1"})
+        rpc = MagicMock()
+        rpc.subsystem_get.return_value = {"listen_addresses": [
+            {"trtype": "TCP", "traddr": "10.244.5.31", "trsvcid": "4432"}]}
+
+        assert ops._lvol_listener_nics(lvol, node) == [("TCP", "10.244.5.31")]
+        assert ops.live_listener_nics(rpc, lvol, node, 4432) == [("TCP", "10.244.5.31")]
+
+
 class TestTheArbiterProbesThePeersOwnAddress:
     def test_on_the_pod_network_the_proxy_pings_the_peers_pod_address(self):
         from simplyblock_core.arbitration.arbiter import default_link_probe
