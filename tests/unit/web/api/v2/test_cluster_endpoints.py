@@ -371,6 +371,37 @@ class TestUpdateCluster:
         assert response.status_code == 204
         cluster_ops.set_name.assert_not_called()
 
+    def test_sets_backup_config_when_cluster_has_none(self, client, cluster, cluster_ops):
+        response = client.put(
+            f'/api/v2/clusters/{CLUSTER_ID}/',
+            json={'backup_config': {'bucket_name': 'chosen', 'region': 'eu-central-1'}})
+
+        assert response.status_code == 204
+        cluster_ops.check_backup_config.assert_called_once_with(cluster)
+        kwargs = cluster_ops.set_backup_config.call_args
+        assert kwargs.args[0] == CLUSTER_ID
+        assert kwargs.args[1]['bucket_name'] == 'chosen'
+
+    def test_omitted_backup_config_is_not_set(self, client, cluster, cluster_ops):
+        response = client.put(f'/api/v2/clusters/{CLUSTER_ID}/', json={})
+
+        assert response.status_code == 204
+        cluster_ops.check_backup_config.assert_not_called()
+        cluster_ops.set_backup_config.assert_not_called()
+
+    def test_refuses_a_backup_config_change_once_one_is_already_set(self, client, cluster, cluster_ops):
+        """check_backup_config refuses before anything else in the request is
+        applied -- the cluster already has a backup configuration."""
+        cluster_ops.check_backup_config.side_effect = ValueError('already configured')
+
+        response = client.put(
+            f'/api/v2/clusters/{CLUSTER_ID}/',
+            json={'name': 'renamed', 'backup_config': {'bucket_name': 'other'}})
+
+        assert response.status_code == 400
+        cluster_ops.set_name.assert_not_called()
+        cluster_ops.set_backup_config.assert_not_called()
+
 
 class TestDeleteCluster:
 

@@ -1226,6 +1226,31 @@ def set_two_node_arbitration(cl_id, enabled: bool) -> None:
     db_controller.atomic_update(cluster, mutate)
 
 
+def check_backup_config(cluster) -> None:
+    """Raise ValueError if ``cluster`` already has a backup configuration.
+
+    The backup location is create-once: set at cluster creation, or through
+    exactly this transition from none, and never changed again afterward.
+    """
+    if cluster.backup_config:
+        raise ValueError(f"Cluster {cluster.get_id()} already has a backup configuration")
+
+
+def set_backup_config(cl_id, config: t.Mapping[str, t.Any]) -> None:
+    """Set a cluster's backup configuration; refused unless the cluster
+    currently has none (check_backup_config), judged on the record the
+    transaction writes. ``config`` is validated the same way cluster creation
+    validates it (Cluster.set_backup_config)."""
+    cluster = db_controller.get_cluster_by_id(cl_id)
+    check_backup_config(cluster)
+
+    def mutate(fresh):
+        check_backup_config(fresh)
+        fresh.set_backup_config(config)
+
+    db_controller.atomic_update(cluster, mutate)
+
+
 def set_array_plugin(cl_id, plugin: str, endpoint: str = "", options: dict | None = None,
                      credentials: dict | None = None, lun_size: int = 0) -> None:
     """Configure the storage-array plugin of a multi-attach cluster (see
