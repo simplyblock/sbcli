@@ -98,25 +98,38 @@ class MigrationHappyPath(MigrationTestBase):
         else:
             self.logger.info("[MIG-H-004] resize OK")
 
-        # QoS is deliberately not exercised here: the suite does not
-        # support it, so a result either way means nothing. It is left in
-        # place rather than deleted because the line is the natural home
-        # for the check if QoS is ever taken on.
-        #
-        # It also happens to be broken. `volume qos-set <id>
-        # --max-rw-iops 10000` raises
+        # QoS, with ONE limit on purpose. Passing one is the normal way to
+        # change one, and it was the broken way: set_lvol validated all four
+        # with `max_* < 0` and no None guard, so any option the caller left
+        # out arrived as None and raised
         #   TypeError: '<' not supported between instances of 'NoneType'
         #   and 'int'
-        # from lvol_controller.py set_lvol, because the validation block
-        # compares max_* < 0 on all four limits with no None check while
-        # the assignment block below it guards each one properly. Passing
-        # fewer than four limits is therefore never accepted. Reported
-        # separately; nothing here depends on it.
+        # while the assignment block ten lines below guarded every one of
+        # them properly (SFAM-2823, fixed on main 2026-11). Four limits at
+        # once would have passed throughout, which is why this passes one.
         #
-        # out, err = self._cli(f"{self.base_cmd} -d volume qos-set "
-        #                      f"{vol_id} --max-rw-iops 10000 2>&1")
-        # self.logger.info("[MIG-H-004] qos-set: %s",
-        #                  self.detail((out + err).strip()) or "accepted")
+        # Docker only. qos-set is mutating and the k8s path has no admin-pod
+        # contract for mutation -- see _cli's docstring, where the read-only
+        # verbs are the supported ones there.
+        if not self.k8s_test:
+            out, err = self._cli(f"{self.base_cmd} -d volume qos-set "
+                                 f"{vol_id} --max-rw-iops 10000 2>&1")
+            blob = (out + err).strip()
+            if cli_failed(out, err):
+                raise AssertionError(
+                    f"[MIG-H-004] qos-set with a single limit was not "
+                    f"accepted: {self.detail(blob)}. A TypeError here is "
+                    f"SFAM-2823 back; anything else is a new refusal.")
+            applied = self._cli_json(
+                f"{self.base_cmd} -d volume get {vol_id} --json")
+            row = applied[0] if isinstance(applied, list) and applied else applied
+            got = (row or {}).get("rw_ios_per_sec")
+            if got != 10000:
+                raise AssertionError(
+                    f"[MIG-H-004] qos-set reported success but the volume "
+                    f"reads rw_ios_per_sec={got!r}, not 10000. The command "
+                    f"was accepted and changed nothing.")
+            self.logger.info("[MIG-H-004] qos-set OK: rw_ios_per_sec=%s", got)
         self.logger.info("[MIG-H-004] PASS: the migrated volume behaves "
                          "normally")
         self.cleanup_migrations()
