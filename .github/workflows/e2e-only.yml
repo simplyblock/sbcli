@@ -96,7 +96,16 @@ env:
   # every one of these workflows already has a long input list; an
   # env is overridable per run from the UI's re-run dialog and keeps
   # the dispatch form readable.
-  LABRES_CLUSTER: baremetal host_165 host_166 host_210
+  #
+  # One group, not four. This used to read `baremetal host_165 host_166
+  # host_210` because the docker lab's clients and management node were
+  # reservable in their own right. They were folded into `baremetal`,
+  # which now answers with all seven hosts, and the per-host groups were
+  # removed -- so the old value failed the whole run in 34 seconds on
+  # `"host_165" is not a group in the inventory` (46312785502), after
+  # booking baremetal successfully and then releasing it. expect-hosts
+  # below is what actually checks the seven are covered.
+  LABRES_CLUSTER: baremetal
   LABRES_DURATION: "6h"
   # Set to "true" to run without booking the lab, for the case where
   # the reservation service itself is what is broken.
@@ -198,9 +207,11 @@ jobs:
       #
       # Not a replacement for the lab lock, where there is one. The
       # reservation keeps PEOPLE off these machines; the lock keeps our own
-      # concurrent runs off them. The baremetal group is the four
-      # storage nodes only, so the management node and the clients this
-      # lane also wipes are reported as uncovered rather than assumed.
+      # concurrent runs off them. The baremetal group answers with all seven
+      # hosts -- the four storage nodes, the management node and both
+      # clients -- since the per-host groups were folded into it. expect-hosts
+      # below names the seven anyway, so a group that stops covering them is
+      # reported rather than assumed.
       - name: Reserve the lab
         uses: ./.github/actions/lab-reservation
         with:
