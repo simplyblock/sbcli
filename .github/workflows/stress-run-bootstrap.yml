@@ -584,7 +584,10 @@ jobs:
           done
 
       - name: Destroy/clean storage nodes (deploy-cleaner, docker prune, uninstall sbcli, k3s)
-        timeout-minutes: 15
+        # 30, not 15: the per-host budget below went from 120s to 240s so that
+        # a wedged k3s teardown costs one host's time instead of the step, and
+        # seven hosts at the new budget do not fit in 15 minutes.
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euxo pipefail
@@ -592,7 +595,7 @@ jobs:
           run_remote() {
             local ip="$1"
             local script="$2"
-            timeout 120 ${SB_SSH} \
+            timeout 240 ${SB_SSH} \
               -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
               -o StrictHostKeyChecking=no \
               -o UserKnownHostsFile=/dev/null \
@@ -621,7 +624,26 @@ jobs:
               pip uninstall -y '${SBCLI_CMD}' || echo 'WARN: uninstall sbcli failed';
               pip uninstall -y sbctl || echo 'WARN: uninstall sbctl failed';
               rm -rf /usr/local/bin/sbc* || true;
-              k3s-agent-uninstall.sh || true"
+
+              # Each k3s script gets its own timeout, and the server's as well
+              # as the agent's. Both halves of that cost run 46313221444:
+              #
+              # A k3s-baremetal run had left an agent on these hosts. The
+              # uninstall reached killtree over thirteen process trees, one of
+              # them unkillable, and never returned -- and because the 120s
+              # timeout wrapped the whole remote script rather than this line,
+              # the `|| true` protected nothing and the step died on exit 124
+              # before a single node was cleaned.
+              #
+              # Only the agent script was ever called, so whichever host the
+              # reservation service made the k3s server kept a running server:
+              # the group's first host is the one that is never torn down.
+              # `command -v` because the scripts exist only where k3s was.
+              for s in k3s-killall.sh k3s-agent-uninstall.sh k3s-uninstall.sh; do
+                if command -v \"\$s\" >/dev/null 2>&1; then
+                  timeout 40 \"\$s\" || echo \"WARN: \$s did not finish\";
+                fi;
+              done"
             sleep 10
           done
 

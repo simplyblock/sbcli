@@ -699,7 +699,20 @@ jobs:
               pip uninstall -y '${SBCLI_CMD}' || echo 'WARN: uninstall sbcli failed';
               pip uninstall -y sbctl || echo 'WARN: uninstall sbctl failed';
               rm -rf /usr/local/bin/sbc* || true;
-              k3s-agent-uninstall.sh || true"
+              # Bounded, and the server script as well as the agent. An
+              # agent left by a k3s-baremetal run reached killtree over a
+              # process tree that would not die and never returned; the
+              # enclosing timeout wraps the whole remote script, so the
+              # `|| true` protected nothing and the step died on exit 124
+              # with no node cleaned (run 46313221444). And only the agent
+              # was ever uninstalled, so the group's first host -- the one
+              # the reservation service makes the k3s server -- kept a
+              # running server. See stress-run-bootstrap.yml.
+              for s in k3s-killall.sh k3s-agent-uninstall.sh k3s-uninstall.sh; do
+                if command -v \"\$s\" >/dev/null 2>&1; then
+                  timeout 40 \"\$s\" || echo \"WARN: \$s did not finish\";
+                fi;
+              done"
             sleep 10
           done
 
