@@ -273,14 +273,6 @@ class TestGroupDemote:
         client.post(f'{BASE}/replication/demote')
         assert consistency_group_controller.demote_group.call_args.kwargs == {"superseded": False}
 
-    def test_a_superseded_demote_on_a_sync_cluster_is_400(self, client, db, cluster,
-                                                          consistency_group_controller):
-        cluster.sync_replication = True
-        db.get_consistency_group_by_id.return_value = factories.make_consistency_group()
-        resp = client.post(f'{BASE}/replication/demote?superseded=true&site=a')
-        assert resp.status_code == 400
-        consistency_group_controller.demote_group.assert_not_called()
-
 
 class TestGroupFailback:
 

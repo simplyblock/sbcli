@@ -11,7 +11,7 @@ from simplyblock_core.exceptions import SubsystemMoveInProgressError
 
 def test_a_connect_refused_by_a_move_is_the_commands_error():
     cli = clibase.CLIWrapperBase.__new__(clibase.CLIWrapperBase)
-    args = SimpleNamespace(volume_id="LV1", ctrl_loss_tmo=None, host_nqn=None, site=None)
+    args = SimpleNamespace(volume_id="LV1", ctrl_loss_tmo=None, host_nqn=None)
 
     def refuse(uid, **kw):
         raise SubsystemMoveInProgressError("volume LV1 is in subsystem S, which a move holds")

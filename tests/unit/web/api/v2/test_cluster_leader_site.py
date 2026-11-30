@@ -87,10 +87,9 @@ class TestCreate:
     def test_the_leader_site_reaches_add_cluster(self, client, ops):
         ops.add_cluster.side_effect = SyncReplicationSiteError('stop here')
 
-        client.post('/api/v2/clusters/', json={'sync_replication': True, 'leader_site': 'site-a', **SIZING})
+        client.post('/api/v2/clusters/', json={'leader_site': 'site-a', **SIZING})
 
         kwargs = ops.add_cluster.call_args.kwargs
-        assert kwargs['sync_replication'] is True
         assert kwargs['leader_site'] == 'site-a'
 
     def test_a_name_conflict_is_still_409(self, client, ops):

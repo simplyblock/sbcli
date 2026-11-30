@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Level-2 functional bed for the stretched control plane (docs/stretched-control-plane.md)
 on AWS Docker Swarm: two management hosts (sites A and B) on ONE FoundationDB, six
-storage nodes (three per site), synchronous replication (scheme a), then the
-leadership tests.
+storage nodes (three per site), 1+1 with failure domains across the two sites (a
+node's failure domain is its site), then the leadership tests.
 
 What it proves: the lease agent on both sites, services paused on the standby,
 307 redirects from the standby's API, the readiness gates and the drain hand-over
@@ -357,7 +357,7 @@ def deploy():
     log("phase 2a: cluster create on site A")
     create = (f"{sbctl_img} cluster create --ifname {IFACE} --ha-type ha"
               f" --data-chunks-per-stripe 1 --parity-chunks-per-stripe 1 --max-subsys {MAX_SUBSYS}"
-              f" --sync-replication --stretched-control-plane --site A"
+              f" --enable-failure-domain --stretched-control-plane --site A"
               f" --site-api-endpoint http://{a['priv']} --leader-site A")
     ssh_exec(a["ip"], [create], check=True, timeout=2400)
     cluster_id = uuid_in(out_of(a["ip"], f"{SBCTL} cluster list")[1])

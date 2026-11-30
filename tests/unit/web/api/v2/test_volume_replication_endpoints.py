@@ -526,16 +526,6 @@ class TestCutover:
         assert response.status_code == 204
         lvol_controller.demote_lvol.assert_called_once_with(VOLUME_ID, superseded=True)
 
-    def test_a_superseded_demote_on_a_sync_cluster_is_400(self, client, db, cluster, volume,
-                                                          lvol_controller):
-        """Sync replication has no failover record on another site to defer to."""
-        cluster.sync_replication = True
-
-        response = client.post(REPLICATION_URL + 'demote?superseded=true&site=a')
-
-        assert response.status_code == 400
-        lvol_controller.demote_lvol.assert_not_called()
-
     def test_failback(self, client, db, volume, lvol_controller):
         lvol_controller.replication_failback.return_value = True
 

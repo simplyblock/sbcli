@@ -12,11 +12,9 @@ import logging
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from simplyblock_core import constants
 from simplyblock_core.controllers import (
     cg_colocation,
     cg_subsystem_move,
@@ -24,7 +22,6 @@ from simplyblock_core.controllers import (
     lvol_controller,
     migration_controller,
     replication_policy_controller,
-    sync_replication_controller,
 )
 from simplyblock_core.controllers.consistency_group_controller import (
     ConsistencyGroupError,
@@ -54,8 +51,6 @@ from .._dtos import (
     ConsistencyGroupSubsystemMovePreparedDTO,
     ConsistencyGroupSubsystemMovePrepareDTO,
     ConsistencyGroupSubsystemMoveStartDTO,
-    SyncPromoteResultDTO,
-    SyncReplicationStatusDTO,
 )
 
 logger = logging.getLogger(__name__)
@@ -435,11 +430,8 @@ def configure_replication(cluster: Cluster, group: ConsistencyGroupResource,
     label). A refused attach is a 409: not a consistency-group policy, a missing
     policy, or a member that cannot start replicating under it (a policy whose
     target is the group's own cluster, refused by replication_start). Unmapped,
-    the last was an unhandled 500 (run 20261020-1300-ebs, test 2). A no-op on a
-    sync-replication cluster, where every volume is replicated to the other site.
+    the last was an unhandled 500 (run 20261020-1300-ebs, test 2).
     """
-    if cluster.sync_replication:
-        return Response(status_code=204)
     if body.replication_policy_id is None:
         consistency_group_controller.detach_group_policy(group)
     else:
@@ -454,24 +446,12 @@ def configure_replication(cluster: Cluster, group: ConsistencyGroupResource,
 
 @instance_api.get('/replication/status', name='clusters:consistency-groups:replication:status',
                   response_model=ConsistencyGroupReplicationStatusDTO)
-def replication_status(cluster: Cluster, group: ConsistencyGroupResource,
-                       site: util.SiteParameter = None) -> ConsistencyGroupReplicationStatusDTO:
+def replication_status(cluster: Cluster, group: ConsistencyGroupResource) -> ConsistencyGroupReplicationStatusDTO:
     """The group's replication status as one unit: oldest recovery point, worst
     member lag and health, summed backlog (design-csi-addons-replication.md
     §14.4/§14.6). Never 404s -- a group with no replicating member reports
     ``state: not_replicating``.
-
-    On a sync-replication cluster: the cluster-wide site replication status
-    (the same for every member, not summed) and the group's role on ``site`` -
-    ``source`` only when every member is served there. ``site`` is optional (a
-    status read is cluster-wide; a missing one resolves to the members' led
-    site), the read the csi-addons adapter makes with no site to assert.
     """
-    if cluster.sync_replication:
-        with util.sync_http_errors():
-            status = sync_replication_controller.group_sync_status(
-                group.get_id(), site or None, max_age=constants.SYNC_STATUS_CACHE_SEC)
-        return ConsistencyGroupReplicationStatusDTO.from_sync_status(status)
     members = consistency_group_controller.list_members(group)
     present = []
     for member in members:
@@ -507,23 +487,6 @@ def replication_status(cluster: Cluster, group: ConsistencyGroupResource,
     return ConsistencyGroupReplicationStatusDTO.from_info(agg)
 
 
-@instance_api.get('/replication/sync-status', name='clusters:consistency-groups:replication:sync-status',
-                  response_model=SyncReplicationStatusDTO)
-def replication_sync_status(cluster: Cluster, group: ConsistencyGroupResource,
-                            site: util.SiteParameter = None) -> SyncReplicationStatusDTO:
-    """The sync-replication status of the group seen from ``site``: its role
-    there (``primary`` only when every member is served there) and the
-    cluster-wide state. ``site`` is optional (a status read is cluster-wide; a
-    missing one resolves to the members' led site). 400 on a cluster without
-    sync replication."""
-    if not cluster.sync_replication:
-        raise util.sync_error(400, f'cluster {cluster.get_id()} is not a sync-replication cluster')
-    with util.sync_http_errors():
-        status = sync_replication_controller.group_sync_status(
-            group.get_id(), site or None, max_age=constants.SYNC_STATUS_CACHE_SEC)
-    return SyncReplicationStatusDTO.from_status(status)
-
-
 @instance_api.get('/replication/resolution', name='clusters:consistency-groups:replication:resolution',
                   response_model=ConsistencyGroupResolutionDTO)
 def replication_resolution(cluster: Cluster, group: ConsistencyGroupResource) -> ConsistencyGroupResolutionDTO:
@@ -545,10 +508,8 @@ def replication_resolution(cluster: Cluster, group: ConsistencyGroupResource) ->
     )
 
 
-@instance_api.post('/replication/failover', name='clusters:consistency-groups:replication:failover',
-                   response_model=None)
-def replication_failover(cluster: Cluster, group: ConsistencyGroupResource,
-                         planned: bool = False, site: util.SiteParameter = None) -> dict | JSONResponse:
+@instance_api.post('/replication/failover', name='clusters:consistency-groups:replication:failover')
+def replication_failover(cluster: Cluster, group: ConsistencyGroupResource) -> dict:
     """Fail the whole group over as ONE unit (design-csi-addons-replication.md
     §14.4): every member is pinned to the same group generation, all-or-nothing.
 
@@ -556,21 +517,7 @@ def replication_failover(cluster: Cluster, group: ConsistencyGroupResource,
     and the demoted source volumes were deleted, the group is detached and empty,
     and the promote on the peer restores it from its newest replicated generation
     there (failover_group). Only when nothing can be promoted is it a 409.
-
-    On a sync-replication cluster: the promote of every member on ``site``
-    (required) as one, forced unless ``planned``
-    (``sync_replication_controller.sync_promote_group``) - 200
-    ``{"members": [{lvol_id, connection_strings}]}`` once all are served
-    there; 409 in progress / gate / refused, 412 as for a volume.
     """
-    if cluster.sync_replication:
-        site = util.require_site(site)
-        with util.sync_http_errors():
-            result = sync_replication_controller.sync_promote_group(group.get_id(), site, force=not planned)
-        if result.in_progress:
-            raise util.sync_error(409, 'promote in progress; call again', task_id=result.task_id)
-        members = SyncPromoteResultDTO.from_result(result.connection_strings or {})
-        return JSONResponse(status_code=200, content={"members": jsonable_encoder(members)})
     members = replication_policy_controller.failover_group(group)
     # A group fail-over/-back is all-or-nothing: surface any member failure -- or
     # an empty result, which means nothing was promoted at all -- as a non-2xx so
@@ -605,26 +552,16 @@ def replication_failover(cluster: Cluster, group: ConsistencyGroupResource,
 @instance_api.post('/replication/demote', name='clusters:consistency-groups:replication:demote',
                    status_code=204, responses={204: {"content": None}, 202: {"content": None}})
 def replication_demote(cluster: Cluster, group: ConsistencyGroupResource,
-                       site: util.SiteParameter = None,
                        superseded: util.SupersededParameter = False) -> Response:
     """Demote the whole group: fence every member and confirm each one's last
     write replicated (design-csi-addons-replication.md §14.4). Re-drivable, not
     queued: 204 once every member is demoted, 202 (with per-member detail) while
     any is still converging, 500 on a hard failure.
 
-    On a sync-replication cluster: fence every member on ``site`` (required),
-    one gate for all - 204, 409 when the gate fails.
-
     ``superseded=true`` is the fence order for a group failed over elsewhere
     (control-plane split): every member is fenced and its replication stopped,
     with no demote cut. The caller decides it, never this control plane.
     """
-    if cluster.sync_replication:
-        util.refuse_superseded_on_sync(superseded)
-        site = util.require_site(site)
-        with util.sync_http_errors():
-            sync_replication_controller.sync_demote_group(group.get_id(), site)
-        return Response(status_code=204)
     result = consistency_group_controller.demote_group(group, superseded=superseded)
     if result.get("error"):
         logger.error("group demote failed for %s: %s", group.get_id(), result["error"])
@@ -644,11 +581,8 @@ def replication_failback(cluster: Cluster, group: ConsistencyGroupResource,
                          body: GroupFailbackParams) -> Response:
     """Fail the whole group back: point every member's replication back at the
     source cluster (design-csi-addons-replication.md §14.4). The cutover itself is
-    each member's own commit. A no-op on a sync-replication cluster (its resync
-    is automatic).
+    each member's own commit.
     """
-    if cluster.sync_replication:
-        return Response(status_code=204)
     result = consistency_group_controller.failback_group(
         group,
         source_cluster_id=str(body.source_cluster_id) if body.source_cluster_id else None,
