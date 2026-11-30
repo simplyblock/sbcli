@@ -2,10 +2,11 @@
 
 The client blocks a thread on a semaphore while it waits for a result, one
 semaphore per thread, and it takes that semaphore from ``multiprocessing``. Under
-the ``fork`` start method that is an anonymous semaphore. Under ``forkserver``,
-the default on Linux since Python 3.14, it is a named one: a file in
-``/dev/shm`` that stays until the semaphore is finalized, and a resource-tracker
-helper process started to clean up after it.
+the ``fork`` start method that is a named semaphore unlinked as it is created,
+so nothing of it is left on disk. Under ``forkserver``, the default on Linux
+since Python 3.14, the name is kept: a file in ``/dev/shm`` that stays until the
+semaphore is finalized, and a resource-tracker helper process started to clean
+up after it.
 
 A process that reads the database therefore created a file and a helper for
 nothing: the semaphore is never shared with another process. And the cleanup
@@ -21,6 +22,10 @@ A ``threading.Semaphore`` does the same job with no file and no helper. The
 client's reason for a semaphore at all is that blocking in the native library
 from the main thread keeps Python from handling signals; an acquire on a
 threading semaphore is interruptible by a signal just the same.
+
+The replacement is made on the client module of this process, and that is all
+it needs to be. What it replaces is how this process's own threads wait for
+this process's own client; no other process reads it or has to agree with it.
 """
 
 import threading
@@ -39,11 +44,16 @@ class _ThreadSemaphores:
     bring the files back.
     """
 
-    Semaphore = staticmethod(threading.Semaphore)
+    Semaphore = threading.Semaphore
 
 
-class FdbClientChanged(RuntimeError):
-    """The FoundationDB client no longer takes its semaphore from where it did."""
+class FdbClientChangedError(RuntimeError):
+    """The FoundationDB client no longer takes its semaphore from where it did.
+
+    Raised while the client is being set up, and meant to stop the process: a
+    client that waits on file-backed semaphores again works for days and then
+    fails every read at once.
+    """
 
 
 def select_api_version() -> None:
@@ -70,7 +80,7 @@ def wait_on_thread_semaphores() -> None:
     if getattr(impl, "multiprocessing", None) is _ThreadSemaphores:
         return
     if not hasattr(impl, "multiprocessing"):
-        raise FdbClientChanged(
+        raise FdbClientChangedError(
             "fdb.impl no longer imports multiprocessing, so the semaphore it blocks on "
             "cannot be replaced here; see simplyblock_core/fdb_client.py")
     impl.multiprocessing = _ThreadSemaphores

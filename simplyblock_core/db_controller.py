@@ -175,6 +175,11 @@ class DBController(metaclass=Singleton):
             fdb_client.select_api_version()
             self.kv_store = fdb.open(constants.KVD_DB_FILE_PATH)  # type: ignore[func-returns-value]
             self.kv_store.options.set_transaction_timeout(constants.KVD_DB_TIMEOUT_MS)
+        except fdb_client.FdbClientChangedError:
+            # Not a database that could not be reached. The client would work,
+            # on file-backed semaphores, until /dev/shm was full; carrying on
+            # with no kv_store would hide that behind errors far from here.
+            raise
         except Exception:
             logger.exception("FDB initialization failed")
 

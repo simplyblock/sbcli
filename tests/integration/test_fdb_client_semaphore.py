@@ -1,48 +1,108 @@
 """Reading FoundationDB leaves nothing in /dev/shm.
 
-Against the real client: the semaphore it blocks on is a ``threading`` one, so
-a process that reads the database creates no ``sem.mp-*`` file and starts no
-multiprocessing resource tracker (see simplyblock_core/fdb_client.py).
+Against the real client: the semaphore a thread blocks on while it waits for a
+result is a ``threading`` one, so a process that reads the database creates no
+``sem.mp-*`` file and starts no multiprocessing resource tracker (see
+simplyblock_core/fdb_client.py).
 """
 
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import resource_tracker
 
 import fdb
 import pytest
 
+from simplyblock_core import fdb_client
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.models.cluster import Cluster
 
 SHM = "/dev/shm"
 
+# A result that is already there when the client asks is returned without
+# waiting, so one read does not have to block. A thread reads until it has
+# blocked once, and a client that never blocks in this many reads is not one
+# this test can say anything about.
+READS_UNTIL_BLOCKED = 200
+
 
 def _semaphore_files():
-    return {name for name in os.listdir(SHM) if name.startswith("sem.")}
+    return {name for name in os.listdir(SHM) if name.startswith("sem.mp-")}
 
 
-def test_the_real_client_blocks_on_a_thread_semaphore():
-    DBController()
-    assert isinstance(fdb.impl.multiprocessing.Semaphore(0), type(threading.Semaphore(0)))
+def _blocked_on():
+    """The semaphore this thread blocked on, or None if it has not blocked."""
+    return getattr(fdb.impl._thread_local_storage, "future_block_semaphore", None)
 
 
-@pytest.mark.skipif(not os.path.isdir(SHM), reason="no /dev/shm on this platform")
-def test_reads_from_many_threads_create_no_semaphore_file():
-    db = DBController()
+def _seed(db):
     cluster = Cluster()
     cluster.uuid = "c1"
     cluster.write_to_db(db.kv_store)
-    before = _semaphore_files()
+
+
+def _read_until_blocked(db):
+    for _ in range(READS_UNTIL_BLOCKED):
+        assert len(db.get_clusters()) == 1
+        if _blocked_on() is not None:
+            break
+    return _blocked_on()
+
+
+def test_a_thread_that_waits_for_a_result_waits_on_a_thread_semaphore():
+    """On every interpreter, whatever its start method: the wait path ran, and
+    what it created is the threading kind."""
+    db = DBController()
+    _seed(db)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        blocked_on = [future.result() for future in [pool.submit(_read_until_blocked, db) for _ in range(8)]]
+
+    assert all(isinstance(semaphore, threading.Semaphore) for semaphore in blocked_on), blocked_on
+
+
+@pytest.mark.skipif(not os.path.isdir(SHM), reason="no /dev/shm on this platform")
+def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
+    """Where the files came from: the forkserver start method, the default on
+    Linux since Python 3.14. Under fork a multiprocessing semaphore is unlinked
+    as it is created, so on an interpreter that defaults to fork this passes
+    with or without the fix; it is the 3.14 job that it guards, and the test
+    above that holds on every interpreter."""
+    db = DBController()
+    _seed(db)
+    files_before = _semaphore_files()
+    tracker_before = resource_tracker._resource_tracker._pid
 
     def read():
-        clusters = len(db.get_clusters())
+        blocked_on = _read_until_blocked(db)
         # While the thread is alive its semaphore is too, which is when a
         # file-backed one would be on disk.
-        return clusters, _semaphore_files() - before
+        return blocked_on, _semaphore_files() - files_before
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         results = [future.result() for future in [pool.submit(read) for _ in range(16)]]
 
-    assert [clusters for clusters, _new in results] == [1] * 16
-    assert [new for _clusters, new in results] == [set()] * 16
+    assert all(blocked_on is not None for blocked_on, _new in results)
+    assert [new for _blocked_on, new in results] == [set()] * 16
+    assert resource_tracker._resource_tracker._pid == tracker_before
+
+
+def test_a_client_that_changed_stops_the_process_at_the_database(monkeypatch):
+    """DBController records a database it could not open as no kv_store and
+    carries on. A client that would wait on files again is not that: it would
+    work, and fail every read days later."""
+    def changed():
+        raise fdb_client.FdbClientChangedError("fdb.impl no longer imports multiprocessing")
+
+    monkeypatch.setattr(fdb_client, "select_api_version", changed)
+    with pytest.raises(fdb_client.FdbClientChangedError):
+        DBController()
+
+
+def test_a_database_that_cannot_be_opened_is_still_recorded_as_none(monkeypatch):
+    def unreachable():
+        raise RuntimeError("no cluster file")
+
+    monkeypatch.setattr(fdb_client, "select_api_version", unreachable)
+    assert DBController().kv_store is None
