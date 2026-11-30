@@ -34,9 +34,13 @@ from simplyblock_web.api.internal.storage_node import kubernetes as k8s_node
 
 WORKER = "githubactions-lblk-storage-node-1"
 
-#: The node config the e2e run's worker carried: 6.5 GiB of huge pages for SPDK,
-#: which apply_config turns into 3990 pages on NUMA node 0.
+#: The node config the e2e run's worker carried: 6.5 GiB of huge pages for SPDK.
 NODE_CONFIG = {"huge_page_memory": 6980607384, "max_size": 0, "socket": 0}
+
+#: The pages apply_config reserves for it on NUMA node 0, from the sizing itself
+#: rather than a copy of its result: 3329 whole 2 MiB pages since #1716 (3990
+#: before it, in the e2e run above).
+SB_PAGES = utils.hugepages_per_numa([NODE_CONFIG])[0]
 
 #: What the bootstrap reserved on that worker before simplyblock arrived.
 HOST_RESERVED = 7958
@@ -115,7 +119,7 @@ def _apply_config(pods=None, error=None):
 
 
 def test_unclaimed_host_pages_cover_simplyblock_and_the_pool_is_left_alone(host):
-    """The e2e run: 7958 pages, none requested by a pod, 3990 needed."""
+    """The e2e run: 7958 pages, none requested by a pod, SB_PAGES needed."""
     core = _apply_config(pods=[_pod("prometheus-0"), _pod("webappapi")])
 
     assert host.count() == HOST_RESERVED
@@ -123,7 +127,7 @@ def test_unclaimed_host_pages_cover_simplyblock_and_the_pool_is_left_alone(host)
 
 
 def test_pages_other_pods_request_are_kept_beside_simplyblocks(host):
-    """2000 pages claimed by another workload plus 3990 for simplyblock still
+    """2000 pages claimed by another workload plus SB_PAGES for simplyblock still
     fit in the 7958 the host carries."""
     _apply_config(pods=[_pod("dpdk-app", hugepages="4000Mi")])
 
@@ -131,11 +135,11 @@ def test_pages_other_pods_request_are_kept_beside_simplyblocks(host):
 
 
 def test_the_pool_grows_when_other_pods_and_simplyblock_do_not_fit(host):
-    """6000 pages claimed by another workload plus 3990 for simplyblock is more
+    """6000 pages claimed by another workload plus SB_PAGES for simplyblock is more
     than the 7958 the host carries: the pool grows to cover both."""
     _apply_config(pods=[_pod("dpdk-app", hugepages="12000Mi")])
 
-    assert host.count() == utils.adjust_hugepages(6000 + 3990)
+    assert host.count() == utils.adjust_hugepages(6000 + SB_PAGES)
 
 
 def test_simplyblocks_own_storage_pods_are_not_counted_as_claims(host):
@@ -160,13 +164,13 @@ def test_without_the_kubernetes_accounting_the_host_reservation_is_kept(host):
     they stay the host's, and simplyblock's go on top as before."""
     _apply_config(error=ApiException(status=403, reason="Forbidden"))
 
-    assert host.count() == utils.adjust_hugepages(HOST_RESERVED + 3990)
+    assert host.count() == utils.adjust_hugepages(HOST_RESERVED + SB_PAGES)
 
 
 def test_a_claim_above_the_hosts_own_share_is_kept_and_survives_the_release(host):
     """The host reserved nothing itself, simplyblock grew the pool to 4096
     earlier, and a pod has since claimed 2000 of it: 4096 does not hold the
-    claim beside simplyblock's 3990, so the pool grows. The claim also becomes
+    claim beside simplyblock's SB_PAGES, so the pool grows. The claim also becomes
     the host's share, so giving simplyblock's pages back later leaves it."""
     host.set_count(4096)
     host.record_baseline(0)
@@ -174,7 +178,7 @@ def test_a_claim_above_the_hosts_own_share_is_kept_and_survives_the_release(host
 
     _apply_config(pods=[_pod("dpdk-app", hugepages="4000Mi")])
 
-    assert host.count() == utils.adjust_hugepages(2000 + 3990)
+    assert host.count() == utils.adjust_hugepages(2000 + SB_PAGES)
     assert utils.release_hugepages() == {0: 2000}
     assert host.count() == 2000
 
@@ -190,16 +194,16 @@ def test_a_decimal_quantity_is_read_like_a_binary_one(host):
 def test_a_native_sidecar_claims_beside_the_containers_it_runs_with(host):
     """An init container with restartPolicy Always runs for the pod's whole
     life: 6000Mi beside the app's 6000Mi is 6000 pages, which with
-    simplyblock's 3990 no longer fit in 7958."""
+    simplyblock's SB_PAGES no longer fit in 7958."""
     sidecar = _container("proxy", hugepages="6000Mi", restart_policy="Always")
     _apply_config(pods=[_pod("dpdk-app", hugepages="6000Mi", init_containers=[sidecar])])
 
-    assert host.count() == utils.adjust_hugepages(6000 + 3990)
+    assert host.count() == utils.adjust_hugepages(6000 + SB_PAGES)
 
 
 def test_an_init_container_that_ends_claims_only_while_it_runs(host):
     """A plain init container finishes before the app starts: the pod claims
-    the larger of the two, 3000 pages, which fit beside simplyblock's 3990."""
+    the larger of the two, 3000 pages, which fit beside simplyblock's SB_PAGES."""
     init = _container("setup", hugepages="6000Mi")
     _apply_config(pods=[_pod("dpdk-app", hugepages="6000Mi", init_containers=[init])])
 
