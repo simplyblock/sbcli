@@ -10078,6 +10078,7 @@ def _restart_storage_node_impl(
     lblk_mode = cluster.device_mode == constants.DEVICE_MODE_LBLK
 
     results = None
+    refused_binds: dict[str, str] = {}
     try:
         if new_ssd_pcie and type(new_ssd_pcie) is list:
             if lblk_mode:
@@ -10094,7 +10095,11 @@ def _restart_storage_node_impl(
                     snode.ssd_pcie.append(new_ssd)
 
         if not lblk_mode:
-            _rebind_own_devices_to_spdk(snode, snode_api, node_info)
+            # The restart goes on whatever was refused. On a host that had
+            # lost its PCI drivers the attempt after a failed one succeeded,
+            # with the drivers loaded during the failed one (GCP, 2026-11-30);
+            # stopping here would have kept that from happening.
+            refused_binds = _rebind_own_devices_to_spdk(snode, snode_api, node_info)
 
         fdb_connection = cluster.db_connection
         if lvol_changed:
@@ -10343,7 +10348,7 @@ def _restart_storage_node_impl(
 
         nvme_devs = utils.addNvmeDevices(rpc_client, snode, ssds)
         if not nvme_devs:
-            logger.error("No NVMe devices was found!")
+            logger.error(_no_nvme_devices_message(snode, refused_binds))
             return False
 
     logger.info(f"Devices found: {len(nvme_devs)}")
@@ -12608,6 +12613,9 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
     2026-11-05: master-2's four drives, unbound after its MachineConfig
     reboot). A device the node has given up, removed or failed and migrated,
     is not taken back: an operator may have handed it to the kernel on purpose.
+
+    Returns the binds the agent refused, by address, so that a restart that
+    then finds no device can say so.
     """
     spdk_bound = set((node_info or {}).get("spdk_pcie_list") or [])
     own = list(snode.ssd_pcie or [])
@@ -12616,6 +12624,7 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
         if (dev.bdev_type != "aio" and dev.pcie_address and dev.pcie_address not in own
                 and getattr(dev, "status", None) not in given_up):
             own.append(dev.pcie_address)
+    refused: dict[str, str] = {}
     for pci in own:
         if pci in spdk_bound:
             continue
@@ -12625,6 +12634,21 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
             snode_api.bind_device_to_spdk(pci)
         except Exception as e:
             logger.error("Failed to bind %s to SPDK on %s: %s", pci, snode.get_id(), e)
+            refused[pci] = str(e) or type(e).__name__
+    return refused
+
+
+def _no_nvme_devices_message(snode, refused_binds) -> str:
+    """What a restart reports when SPDK came up with none of the node's NVMe
+    devices: the plain fact, and beside it the binds the agent refused. They
+    are reported and not blamed: with one bind refused among several, the
+    empty result has another cause as well."""
+    if not refused_binds:
+        return "No NVMe devices was found!"
+    reasons = "; ".join(sorted(set(refused_binds.values())))
+    return (f"No NVMe devices was found! The node agent refused to bind "
+            f"{', '.join(sorted(refused_binds))} of {snode.get_id()} to SPDK ({reasons}). "
+            f"The agent's log on that host says why.")
 
 
 def resume_jc_compression(node, jm_vuid):
