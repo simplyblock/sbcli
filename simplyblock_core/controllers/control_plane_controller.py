@@ -39,6 +39,8 @@ from simplyblock_core.exceptions import (
     ControlPlaneError,
     ControlPlaneNotReadyError,
     ControlPlaneTakeoverRefusedError,
+    LeaderSiteError,
+    StretchedControlPlaneRequiredError,
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.control_plane_lease import ControlPlaneLease
@@ -626,16 +628,8 @@ def evaluate_site(db: DBController, cluster: Cluster, site: str, *, as_leader_ta
         r.problems.append(
             f"storage nodes of site {site} not online: "
             + ", ".join(f"{n.get_id()[:8]}={n.status}" for n in not_online))
-    if cluster.lost_site == site:
-        r.problems.append(f"site {site} is recorded lost ({cluster.lost_site_state})")
-    if cluster.site_activation_site:
-        r.problems.append(f"a site activation of {cluster.site_activation_site} is running")
     if cluster.status != Cluster.STATUS_ACTIVE:
         r.problems.append(f"cluster status is {cluster.status}, not {Cluster.STATUS_ACTIVE}")
-    if cluster.sync_replication:
-        sync_problem = _sync_problem(cluster)
-        if sync_problem:
-            r.problems.append(sync_problem)
     if r.fdb_lag_seconds is not None and r.fdb_lag_seconds > constants.CONTROL_PLANE_MAX_FDB_LAG_SEC:
         r.problems.append(f"FoundationDB region lag {r.fdb_lag_seconds:.1f}s exceeds "
                           f"{constants.CONTROL_PLANE_MAX_FDB_LAG_SEC:.0f}s")
@@ -647,20 +641,6 @@ def evaluate_site(db: DBController, cluster: Cluster, site: str, *, as_leader_ta
             f"{len(running)} task(s) running on the current leader: "
             + ", ".join(f"{t.function_name}:{t.uuid[:8]}" for t in running[:5]))
     return r
-
-
-def _sync_problem(cluster: Cluster) -> str:
-    """A sync-replication cluster is ready for a move only when every LVS is
-    in sync; imported lazily because the sync controller imports a great deal."""
-    from simplyblock_core.controllers import sync_replication_controller
-    try:
-        status = sync_replication_controller.cluster_sync_status(cluster.get_id(), max_age=30.0)
-    except Exception as e:  # noqa: BLE001 - a gate input
-        return f"sync replication status unavailable: {e}"
-    if status.degraded or status.resyncing or status.diverged or not status.peer_ready:
-        return (f"sync replication not settled: state={status.state} degraded={status.degraded} "
-                f"resyncing={status.resyncing} diverged={status.diverged} peer_ready={status.peer_ready}")
-    return ""
 
 
 @dataclass
@@ -726,6 +706,56 @@ def _require_control_plane_site(cluster: Cluster, site: str) -> None:
             f"(control-plane sites: {sites})")
 
 
+def check_leader_site(cluster: Cluster, site: str) -> None:
+    """Whether ``site`` may become ``cluster``'s leader site
+    (``Cluster.leader_site``): the cluster has a stretched control plane, the
+    site is named, and a non-removed storage node or a management node of the
+    cluster carries it.
+
+    Raises StretchedControlPlaneRequiredError on a cluster without a
+    stretched control plane, LeaderSiteError for an empty site or one the
+    cluster does not have."""
+    if not cluster.stretched_control_plane:
+        raise StretchedControlPlaneRequiredError(
+            f"cluster {cluster.get_id()} has no stretched control plane; it has no leader site")
+    if not site:
+        raise LeaderSiteError("leader_site must not be empty")
+    db = DBController()
+    sites = {n.site for n in db.get_storage_nodes_by_cluster_id(cluster.get_id())
+             if n.site and n.status != StorageNode.STATUS_REMOVED}
+    # The leader site is also the site whose control plane leads, so a site
+    # qualifies by its management nodes as well as by its storage nodes.
+    sites |= {n.site for n in db.get_mgmt_nodes(cluster.get_id()) if n.site}
+    if site not in sites:
+        raise LeaderSiteError(
+            f"site {site!r} is not a site of cluster {cluster.get_id()} (sites: {sorted(sites)})")
+
+
+def set_leader_site(cluster_id: str, site: str) -> Cluster:
+    """Move the cluster's leader site to ``site``; a no-op when it already
+    leads. Checked as check_leader_site does; the write is a compare-and-set,
+    so no field written since the caller read the cluster is overwritten.
+    Logs a cluster event on a change.
+
+    Raises as check_leader_site does."""
+    db = DBController()
+    cluster = db.get_cluster_by_id(cluster_id)
+    check_leader_site(cluster, site)
+    previous: list[str] = []
+
+    def mutate(fresh):
+        previous[:] = [fresh.leader_site]
+        if fresh.leader_site == site:
+            return False
+        fresh.leader_site = site
+        return None
+
+    updated = db.atomic_update(cluster, mutate)
+    if updated is not None and previous and previous[0] != site:
+        cluster_events.cluster_leader_site_change(updated, site, previous[0])
+    return updated
+
+
 def move_leader_site(cluster_id: str, site: str, *, force: bool = False) -> SiteReadiness:
     """The planned move: ``leader_site`` becomes ``site`` once every readiness
     gate of ``site`` is green (or ``force``); the holder's agent then drains
@@ -733,9 +763,8 @@ def move_leader_site(cluster_id: str, site: str, *, force: bool = False) -> Site
 
     Raises ControlPlaneError for a cluster that is not stretched or a site
     without a control plane, ControlPlaneNotReadyError (with ``problems``)
-    when a gate is red and ``force`` is not given; the sync-replication
-    checks of ``leader_site`` (the lost site is refused) apply as well."""
-    from simplyblock_core.controllers import sync_replication_controller
+    when a gate is red and ``force`` is not given; what check_leader_site
+    raises."""
     db = DBController()
     cluster = db.get_cluster_by_id(cluster_id)
     _require_stretched(cluster)
@@ -748,8 +777,8 @@ def move_leader_site(cluster_id: str, site: str, *, force: bool = False) -> Site
         raise ControlPlaneNotReadyError(
             f"site {site} is not ready to lead cluster {cluster_id}: " + "; ".join(readiness.problems),
             readiness.problems)
-    sync_replication_controller.check_leader_site(cluster, site)
-    sync_replication_controller.set_leader_site(cluster_id, site)
+    check_leader_site(cluster, site)
+    set_leader_site(cluster_id, site)
     if force and readiness.problems:
         cluster_events.control_plane_leader_change(
             cluster, site, lease.holder_site if lease else "",
@@ -838,7 +867,6 @@ def takeover(cluster_id: str, site: str, confirm_site_down: str, *, operator: st
     without a control plane, or a confirmation that does not name the
     leading site; ControlPlaneTakeoverRefusedError (with ``alive``) when the
     confirmed site still answers."""
-    from simplyblock_core.controllers import sync_replication_controller
     db = DBController()
     cluster = db.get_cluster_by_id(cluster_id)
     _require_stretched(cluster)
@@ -858,7 +886,7 @@ def takeover(cluster_id: str, site: str, confirm_site_down: str, *, operator: st
             f"site {confirm_site_down} still answers; a takeover while it is alive would make two "
             f"control planes drive the same storage nodes: " + "; ".join(alive), alive)
     who = operator or f"{local_host()}"
-    sync_replication_controller.set_leader_site(cluster_id, site)
+    set_leader_site(cluster_id, site)
     release_lease(cluster_id, released_by=f"takeover:{who}")
     cluster_events.control_plane_leader_change(
         cluster, site, confirm_site_down,
@@ -869,18 +897,14 @@ def takeover(cluster_id: str, site: str, confirm_site_down: str, *, operator: st
 # ------------------------------------------------------- scheme and sites --
 
 STRETCH_SCHEMES = {
-    "sync_replication": "any n+k with two-side synchronous replication over two sites",
     "fd_1p1": "1+1 with failure domains across two sites",
     "fd_1p2": "1+2 with failure domains across three storage sites",
 }
 
 
-def stretch_scheme(*, sync_replication: bool, enable_failure_domain: bool,
-                   distr_ndcs: int, distr_npcs: int) -> str:
+def stretch_scheme(*, enable_failure_domain: bool, distr_ndcs: int, distr_npcs: int) -> str:
     """The data-plane scheme a stretched cluster runs, or "" for a
     combination that does not replicate properly across sites."""
-    if sync_replication:
-        return "sync_replication"
     if enable_failure_domain and (distr_ndcs, distr_npcs) == (1, 1):
         return "fd_1p1"
     if enable_failure_domain and (distr_ndcs, distr_npcs) == (1, 2):
@@ -890,31 +914,30 @@ def stretch_scheme(*, sync_replication: bool, enable_failure_domain: bool,
 
 def storage_sites_allowed(cluster: Cluster) -> int:
     """How many storage sites the cluster's scheme spans."""
-    scheme = stretch_scheme(sync_replication=cluster.sync_replication,
-                            enable_failure_domain=cluster.enable_failure_domain,
+    scheme = stretch_scheme(enable_failure_domain=cluster.enable_failure_domain,
                             distr_ndcs=cluster.distr_ndcs, distr_npcs=cluster.distr_npcs)
     return 3 if scheme == "fd_1p2" else 2
 
 
-def validate_stretched_control_plane(*, stretched_control_plane: bool, sync_replication: bool,
+def validate_stretched_control_plane(*, stretched_control_plane: bool,
                                      enable_failure_domain: bool, distr_ndcs: int, distr_npcs: int,
                                      ha_type: str, is_single_node: bool) -> None:
     """The deploy-time rule: a stretched control plane needs ``ha_type='ha'``
-    and one of the three supported schemes.
+    and one of the two supported schemes.
 
     Raises:
-        ValueError: with the three schemes named.
+        ValueError: with the two schemes named.
     """
     if not stretched_control_plane:
         return
     if ha_type != "ha" or is_single_node:
         raise ValueError("a stretched control plane requires ha_type='ha' and more than one node")
-    if not stretch_scheme(sync_replication=sync_replication, enable_failure_domain=enable_failure_domain,
+    if not stretch_scheme(enable_failure_domain=enable_failure_domain,
                           distr_ndcs=distr_ndcs, distr_npcs=distr_npcs):
         raise ValueError(
-            f"a stretched control plane supports exactly three data-plane schemes: "
+            f"a stretched control plane supports exactly two data-plane schemes: "
             f"{'; '.join(STRETCH_SCHEMES.values())}. Got ndcs={distr_ndcs}, npcs={distr_npcs}, "
-            f"sync_replication={sync_replication}, enable_failure_domain={enable_failure_domain}")
+            f"enable_failure_domain={enable_failure_domain}")
 
 
 def site_failure_domain(cluster_id: str, site: str) -> int:

@@ -93,7 +93,7 @@ class TestMigrationRoleNode:
         ([0, 1], 2),
         ([0, 1, 2], None),
     ])
-    def test_failed_device_walks_the_members(self, db, down, expected):
+    def test_failed_device_walks_members(self, db, down, expected):
         _, a, _, owner_a, _ = _layout(db)
         for i in down:
             _status(db, a[i], StorageNode.STATUS_IN_REMOVAL)
@@ -165,7 +165,7 @@ class TestRestartRebalance:
 
 
 @pytest.mark.parametrize("fn", ALL_FAMILIES)
-def test_tasks_of_a_site_node_name_their_lvs_and_owner(db, fn):
+def test_tasks_of_site_node_name_their_lvs_and_owner(db, fn):
     """Every migration task of both owners is queued on its owner and names
     its LVS and its owner. The restart re-balance puts its sub-tasks under one
     parent task."""

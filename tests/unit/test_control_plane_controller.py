@@ -112,32 +112,34 @@ class TestFdbStatus:
 class TestScheme:
 
     @pytest.mark.parametrize("kwargs,expected", [
-        (dict(sync_replication=True, enable_failure_domain=False, distr_ndcs=4, distr_npcs=2), "sync_replication"),
-        (dict(sync_replication=False, enable_failure_domain=True, distr_ndcs=1, distr_npcs=1), "fd_1p1"),
-        (dict(sync_replication=False, enable_failure_domain=True, distr_ndcs=1, distr_npcs=2), "fd_1p2"),
-        (dict(sync_replication=False, enable_failure_domain=True, distr_ndcs=2, distr_npcs=1), ""),
-        (dict(sync_replication=False, enable_failure_domain=False, distr_ndcs=1, distr_npcs=1), ""),
+        (dict(enable_failure_domain=True, distr_ndcs=1, distr_npcs=1), "fd_1p1"),
+        (dict(enable_failure_domain=True, distr_ndcs=1, distr_npcs=2), "fd_1p2"),
+        (dict(enable_failure_domain=True, distr_ndcs=2, distr_npcs=1), ""),
+        (dict(enable_failure_domain=False, distr_ndcs=1, distr_npcs=1), ""),
     ])
-    def test_the_three_schemes(self, kwargs, expected):
+    def test_two_schemes(self, kwargs, expected):
         assert cpc.stretch_scheme(**kwargs) == expected
 
-    def test_an_unsupported_scheme_is_refused_naming_the_three(self):
+    def test_unsupported_scheme_is_refused_naming_both(self):
+        assert set(cpc.STRETCH_SCHEMES) == {"fd_1p1", "fd_1p2"}
         with pytest.raises(ValueError) as e:
             cpc.validate_stretched_control_plane(
-                stretched_control_plane=True, sync_replication=False, enable_failure_domain=True,
+                stretched_control_plane=True, enable_failure_domain=True,
                 distr_ndcs=2, distr_npcs=1, ha_type="ha", is_single_node=False)
-        for scheme in cpc.STRETCH_SCHEMES.values():
+        assert "exactly two" in str(e.value)
+        for scheme in ("1+1 with failure domains across two sites",
+                       "1+2 with failure domains across three storage sites"):
             assert scheme in str(e.value)
 
     def test_non_ha_is_refused(self):
         with pytest.raises(ValueError):
             cpc.validate_stretched_control_plane(
-                stretched_control_plane=True, sync_replication=True, enable_failure_domain=False,
+                stretched_control_plane=True, enable_failure_domain=True,
                 distr_ndcs=1, distr_npcs=1, ha_type="single", is_single_node=False)
 
     def test_not_stretched_is_not_checked(self):
         cpc.validate_stretched_control_plane(
-            stretched_control_plane=False, sync_replication=False, enable_failure_domain=False,
+            stretched_control_plane=False, enable_failure_domain=False,
             distr_ndcs=2, distr_npcs=1, ha_type="single", is_single_node=True)
 
 

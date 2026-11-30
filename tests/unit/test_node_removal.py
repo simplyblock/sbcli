@@ -91,11 +91,8 @@ def _node(node_id, status=StorageNode.STATUS_ONLINE, lvstore="",
     n.lvstore_stack_secondary = stack_secondary
     n.lvstore_stack_tertiary = stack_tertiary
     n.failure_domain = failure_domain
-    # Non-sync-replication defaults (no site, no remote triplet).
+    # No site: the node-site gates take the plain path.
     n.site = ""
-    n.remote_primary_node_id = ""
-    n.remote_secondary_node_id = ""
-    n.remote_tertiary_node_id = ""
     n.mgmt_ip = mgmt_ip or unique_ip(node_id)
     n.write_to_db = MagicMock()
     n.rpc_client = MagicMock(return_value=MagicMock())
@@ -4021,7 +4018,7 @@ class TestAFailedBuildReleasesWhatItOpened(unittest.TestCase):
         db = FakeDB(cl, [snode] + ([primary] if primary else []))
         with patch.object(storage_node_ops, "DBController", return_value=db), \
              patch.object(storage_node_ops, "get_node_jm_names",
-                          return_value=storage_node_ops.JMNames(["jm_H"], None)), \
+                          return_value=["jm_H"]), \
              patch.object(storage_node_ops.distr_controller, "send_cluster_map_to_distr",
                           return_value=True), \
              patch.object(storage_node_ops, "_release_jm_contexts_of_deleted_vuid") as rel:

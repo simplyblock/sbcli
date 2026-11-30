@@ -25,7 +25,7 @@ def _n(nid, status=ONLINE):
 SNODE = _n("0b26", OFFLINE)
 
 
-def _run(lvstores, handoff=(True, "down"), leader=None, sync="", two_node=False, find_error=None):
+def _run(lvstores, handoff=(True, "down"), leader=None, site="", two_node=False, find_error=None):
     db = MagicMock()
     db.get_storage_node_by_id.return_value = SNODE
     find = MagicMock()
@@ -34,7 +34,7 @@ def _run(lvstores, handoff=(True, "down"), leader=None, sync="", two_node=False,
     else:
         find.return_value = (leader, [])
     with patch.object(ops, "DBController", return_value=db), \
-            patch.object(ops, "_sync_site", return_value=sync), \
+            patch.object(ops, "node_site", return_value=site), \
             patch.object(ops, "_cluster_two_node_arbitrated", return_value=two_node), \
             patch.object(ops, "_restart_member_lvstores", return_value=lvstores), \
             patch.object(ops, "restart_before_lvstore_handoff", return_value=handoff) as pre, \
@@ -80,8 +80,8 @@ def test_a_failing_takeover_never_raises():
     assert out == []
 
 
-def test_not_on_sync_or_two_node_clusters():
-    for kw in ({"sync": "site-a"}, {"two_node": True}):
+def test_not_on_a_node_with_a_site_or_two_node_clusters():
+    for kw in ({"site": "site-a"}, {"two_node": True}):
         out, find, _ = _run([("LVS_22", [SNODE, _n("6344")])], **kw)
         assert out == [] and not find.called
 

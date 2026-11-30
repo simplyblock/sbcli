@@ -1,16 +1,11 @@
 
 import time
-from concurrent.futures import ThreadPoolExecutor
 from logging import DEBUG, ERROR, INFO
-from typing import Any, NamedTuple
+from typing import Any
 
 from simplyblock_core import constants, distr_controller, storage_node_ops, utils
 from simplyblock_core.controllers import device_controller
 from simplyblock_core.db_controller import DBController
-from simplyblock_core.exceptions import (
-    SyncReplicationSiteError,
-    SyncReplicationUnsupportedError,
-)
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice, RemoteDevice
 from simplyblock_core.models.storage_node import StorageNode
@@ -390,63 +385,6 @@ def _check_node_ping(ip):
         return False
 
 
-class NodeReachability(NamedTuple):
-    """One node's answer to the management-address probe."""
-    node_id: str
-    mgmt_ip: str
-    site: str
-    reachable: bool
-
-
-#: At most this many management-address probes run at once (each is a
-#: two-packet ping bounded at a few seconds).
-_REACHABILITY_PROBES_IN_PARALLEL = 16
-
-
-def management_reachability(nodes) -> list[NodeReachability]:
-    """Run the storage-node monitor's management-address probe - the first
-    check of its node cycle (storage_node_monitor.check_node:
-    _check_node_ping on ``mgmt_ip``) - once against each of ``nodes``, in
-    parallel; one answer per node, in the order given. Records nothing: the
-    monitor's own cycle decides node states."""
-    nodes = list(nodes)
-    answers = _probe_in_parallel([node.mgmt_ip for node in nodes])
-    return [NodeReachability(node.get_id(), node.mgmt_ip, node.site, answer)
-            for node, answer in zip(nodes, answers)]
-
-
-def _probe_in_parallel(addresses: list[str]) -> list[bool]:
-    """_check_node_ping on each address, at most
-    _REACHABILITY_PROBES_IN_PARALLEL at once; answers in the order given."""
-    if not addresses:
-        return []
-    with ThreadPoolExecutor(max_workers=min(len(addresses), _REACHABILITY_PROBES_IN_PARALLEL)) as pool:
-        return [bool(answer) for answer in pool.map(_check_node_ping, addresses)]
-
-
-def cluster_reachability(cluster_id: str, site: str | None = None) -> list[NodeReachability]:
-    """management_reachability over the nodes of cluster ``cluster_id`` (the
-    removed ones excepted) - only those of ``site`` when given.
-
-    Raises SyncReplicationUnsupportedError for a ``site`` on a cluster
-    without sync replication (it has no sites), SyncReplicationSiteError for
-    a site the cluster does not have."""
-    db = DBController()
-    cluster = db.get_cluster_by_id(cluster_id)
-    nodes = [n for n in db.get_storage_nodes_by_cluster_id(cluster_id)
-             if n.status != StorageNode.STATUS_REMOVED]
-    if site:
-        if not cluster.sync_replication:
-            raise SyncReplicationUnsupportedError(
-                f"cluster {cluster_id} is not a sync-replication cluster; it has no sites")
-        sites = {n.site for n in nodes if n.site}
-        if site not in sites:
-            raise SyncReplicationSiteError(
-                f"site {site!r} is not a site of cluster {cluster_id} (sites: {sorted(sites)})")
-        nodes = [n for n in nodes if n.site == site]
-    return management_reachability(nodes)
-
-
 def _check_ping_from_node(ip, ifname, node):
     # Fail fast on connect errors and don't stack retries: this SnodeAPI call
     # runs in the monitor's per-node check cycle, and against a rebooting host
@@ -480,10 +418,6 @@ def _check_ping_from_node(ip, ifname, node):
 
 
 def _check_node_hublvol(node: StorageNode) -> bool:
-    if not storage_node_ops.lvs_hublvol_expected(node, node.get_id()):
-        logger.info("%s is led from site %s: %s exposes no hublvol",
-                    node.lvstore, storage_node_ops.lvs_active_site_of(node), node.get_id())
-        return True
     if not node.hublvol:
         logger.error(f"Node {node.get_id()} does not have a hublvol")
         return False
@@ -550,11 +484,6 @@ def _check_sec_node_hublvol(node: StorageNode, auto_fix=False, primary_node_id=N
     except KeyError:
         logger.exception("Primary node not found")
         return False
-
-    if not storage_node_ops.lvs_hublvol_expected(primary_node, node.get_id()):
-        logger.info("%s is led from site %s: %s connects to no hublvol",
-                    primary_node.lvstore, storage_node_ops.lvs_active_site_of(primary_node), node.get_id())
-        return True
 
     if not primary_node.hublvol:
         logger.error(f"Primary node {primary_node.get_id()} does not have a hublvol")
@@ -966,9 +895,9 @@ def _check_node_lvstore(
             logger.info(f"Checking distr bdev : {distr} ... ok")
             logger.info("Checking distr JM names:")
             if distr in node_distribs_list:
-                jm_names = storage_node_ops.get_node_jm_names(node).names
+                jm_names = storage_node_ops.get_node_jm_names(node)
             elif stack_src_node:
-                jm_names = storage_node_ops.get_node_jm_names(stack_src_node, remote_node=node).names
+                jm_names = storage_node_ops.get_node_jm_names(stack_src_node, remote_node=node)
             else:
                 jm_names = node.jm_ids
             for jm in jm_names:
@@ -1235,8 +1164,9 @@ def check_node(node_id, with_devices=True):
                 node_remote_devices_check &= bool(bdev_info)
                 connected_jms.append(remote_device.get_id())
 
-                # The controller behind the recorded bdev -- its name depends on the
-                # owner's site on a sync-replication cluster, so it is never rebuilt.
+                # The controller behind the recorded bdev -- its name depends on
+                # whether the owner and this node share a site (cross-site JM
+                # controller names), so it is never rebuilt.
                 controller_info = rpc_client.bdev_nvme_controller_list(name.removesuffix("n1"))
                 if controller_info:
                     addr = controller_info[0]['ctrlrs'][0]['trid']['traddr']
@@ -1279,11 +1209,8 @@ def check_node(node_id, with_devices=True):
                     lvstore_check &= _check_node_lvstore(lvstore_stack, second_node_1, stack_src_node=snode)
                     print("*" * 100)
                 lvstore_check &= _check_node_hublvol(snode)
-                # Ensure sec_1 has its secondary hublvol exposed (same NQN,
-                # non-optimized) - unless sec_1 is in the passive triplet,
-                # which exposes no hublvol.
-                if second_node_1.status == StorageNode.STATUS_ONLINE \
-                        and storage_node_ops.lvs_hublvol_expected(snode, second_node_1.get_id()):
+                # Ensure sec_1 has its secondary hublvol exposed (same NQN, non-optimized)
+                if second_node_1.status == StorageNode.STATUS_ONLINE:
                     cluster = db_controller.get_cluster_by_id(snode.cluster_id)
                     try:
                         sec1_rpc = second_node_1.rpc_client(timeout=8, retry=1)

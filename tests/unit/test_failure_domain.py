@@ -505,17 +505,6 @@ def test_pick_skips_hosts_already_holding_copy():
     assert _pick_jms(candidates, 3, 2, [("h1", -1, 0)]) == ["j2"]
 
 
-def test_pick_balances_domains_with_the_local_jm():
-    # An ha_jm_count=4 journal: the local JM is in domain 0, so the three
-    # copies picked here must end 2-2 across the two domains.
-    candidates = {"a0": _jm_cand("h1", fd=0), "a1": _jm_cand("h2", fd=0),
-                  "b0": _jm_cand("h3", fd=1), "b1": _jm_cand("h4", fd=1), "b2": _jm_cand("h5", fd=1)}
-    picked = _pick_jms(candidates, 4, 3, [("h0", 0, 0)], fd_enabled=True, local_fd=0)
-    fds = [candidates[j].fd for j in picked] + [0]
-    assert len(picked) == 3
-    assert fds.count(0) == 2 and fds.count(1) == 2
-
-
 # ---------------------------------------------------------------------------
 # the replacement of a removed journal copy on a node with a site
 # (_pick_site_replacement_jm)

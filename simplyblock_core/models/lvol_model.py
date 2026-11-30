@@ -106,21 +106,13 @@ class LVol(BaseModel):
     # sync delete — a repeat walks the replica blob tree again and errors on
     # every entry the first pass cleaned.
     sync_deleted_nodes: list[str] = default_factory(list)
-    # Sync replication: the site this volume is served from (set at creation
-    # to the LVS's active site) and the sites it has been demoted on. Empty /
-    # [] on non-sync clusters.
+    # The LVS owner's site when the volume was created, recorded on a node
+    # with a site (in the slot-claim transaction,
+    # DBController._claim_lvol_site_tx) and read by the ANA site rule
+    # (storage_node_ops.lvol_site_open), which serves the volume only while it
+    # equals the owner's current site. Empty on a cluster without sites and
+    # on an older record, where the rule takes the owner's current site.
     sync_active_site: str = ""
-    sync_demoted_sites: list[str] = default_factory(list)
-    # Sync replication: True from the volume's creation until connect_lvol
-    # first hands out its paths - a volume no consumer can have attached yet.
-    # False by default: a record that never set it counts as served.
-    sync_never_connected: bool = False
-    # Sync replication: the latest failed promote of this volume per target
-    # site not yet reported to a caller, ``{site: {"task_id", "reason"}}``.
-    # Written with the task's DONE (DBController.finish_sync_promote_task),
-    # removed by the first promote of this volume to that site
-    # (consume_sync_promote_failure) or by a later successful one.
-    sync_promote_failures: dict = default_factory(dict)
     pool_uuid: str = ""
     pool_name: str = ""
     pvc_name: str = ""

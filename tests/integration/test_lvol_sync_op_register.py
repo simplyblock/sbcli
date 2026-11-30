@@ -26,7 +26,7 @@ def _register_task(db, cluster, node, vol):
 
 
 @pytest.mark.parametrize("sited", [True, False], ids=["stretched", "plain"])
-def test_register_task_creates_the_missing_path(db, spdk, sited):
+def test_register_task_creates_missing_path(db, spdk, sited):
     cluster, a, b, owner = layout._layout(db, sited=sited)
     target = a[2]
     vol = layout._volume(db, cluster, owner, layout._pool(db, cluster), ns_id=1)

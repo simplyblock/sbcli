@@ -13,28 +13,25 @@ def _cluster(stretched=True):
     return cluster
 
 
-@pytest.mark.parametrize("site", ["site-a", "A", "dc1.rack_2", "x" * 63])
-def test_valid_site_on_stretched_cluster(site):
-    assert validate_node_site(_cluster(), site) == site
+@pytest.mark.parametrize("stretched, site, expected", [
+    (True, "site-a", "site-a"),
+    (True, "A", "A"),
+    (True, "dc1.rack_2", "dc1.rack_2"),
+    (True, "x" * 63, "x" * 63),
+    (False, None, ""),
+    (False, "", ""),
+])
+def test_validate_node_site_accepts_site_input(stretched, site, expected):
+    assert validate_node_site(_cluster(stretched=stretched), site) == expected
 
 
-@pytest.mark.parametrize("site", [None, ""])
-def test_missing_site_on_stretched_cluster(site):
-    with pytest.raises(NodeSiteError, match="--site is required"):
-        validate_node_site(_cluster(), site)
-
-
-@pytest.mark.parametrize("site", ["a:b", "a/b", "-a", "a b", "x" * 64, "site-a\n", "rack:site-a"])
-def test_malformed_site_on_stretched_cluster(site):
-    with pytest.raises(NodeSiteError, match="invalid site"):
-        validate_node_site(_cluster(), site)
-
-
-def test_site_on_plain_cluster_is_refused():
-    with pytest.raises(NodeSiteError, match="--site was given"):
-        validate_node_site(_cluster(stretched=False), "site-a")
-
-
-@pytest.mark.parametrize("site", [None, ""])
-def test_plain_cluster_without_site(site):
-    assert validate_node_site(_cluster(stretched=False), site) == ""
+@pytest.mark.parametrize("stretched, site, message", [
+    (True, None, "--site is required"),
+    (True, "", "--site is required"),
+    *[(True, site, "invalid site")
+      for site in ["a:b", "a/b", "-a", "a b", "x" * 64, "site-a\n", "rack:site-a"]],
+    (False, "site-a", "--site was given"),
+])
+def test_validate_node_site_rejects_site_input(stretched, site, message):
+    with pytest.raises(NodeSiteError, match=message):
+        validate_node_site(_cluster(stretched=stretched), site)

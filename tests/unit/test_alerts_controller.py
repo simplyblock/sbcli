@@ -313,12 +313,12 @@ class TestEventDerivedAlerts(unittest.TestCase):
                          "node node-1: unrecoverable io error")
 
     def test_distr_event_below_error_is_not_io_error(self):
-        """A sync-replication state change reaches the cluster log through the
-        distr domain at Info / Warning: it is not a failed IO."""
+        """A distr-domain event at Info / Warning is a state report, not a
+        failed IO."""
         for level in (EventObj.LEVEL_INFO, EventObj.LEVEL_WARN):
             with self.subTest(level=level):
-                events = [_event(ec.DOMAIN_DISTR, level, event="sync_replication_status",
-                                 message="remote_journal_unsynced")]
+                events = [_event(ec.DOMAIN_DISTR, level, event="distr_state_change",
+                                 message="state changed")]
                 self.assertEqual(_run(events=events), [])
 
     def test_a_storm_collapses_to_one_alert_per_node(self):

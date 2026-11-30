@@ -105,14 +105,12 @@ def start(cluster: Cluster, pool: StoragePool, volume: Volume,
         mode=parameters.mode)
     if refused:
         raise HTTPException(400, refused)
-    with util.sync_http_errors():
-        started = lvol_controller.replication_start(
+    if not lvol_controller.replication_start(
             volume.get_id(),
             replication_cluster_id=cluster_id,
             replication_pool_id=pool_id,
             mode=parameters.mode,
-            interval_min=parameters.interval_min)
-    if not started:
+            interval_min=parameters.interval_min):
         raise HTTPException(500, 'Failed to start volume snapshot replication')
 
     return Response(status_code=204)
@@ -121,9 +119,7 @@ def start(cluster: Cluster, pool: StoragePool, volume: Volume,
 @api.post('/stop', name='clusters:storage-pools:volumes:replication:stop',
           status_code=204, responses={204: {"content": None}})
 def stop(cluster: Cluster, pool: StoragePool, volume: Volume) -> Response:
-    with util.sync_http_errors():
-        stopped = lvol_controller.replication_stop(volume.get_id())
-    if not stopped:
+    if not lvol_controller.replication_stop(volume.get_id()):
         raise HTTPException(500, 'Failed to stop volume snapshot replication')
 
     return Response(status_code=204)
@@ -132,9 +128,7 @@ def stop(cluster: Cluster, pool: StoragePool, volume: Volume) -> Response:
 @api.post('/trigger', name='clusters:storage-pools:volumes:replication:trigger',
           status_code=204, responses={204: {"content": None}})
 def trigger(cluster: Cluster, pool: StoragePool, volume: Volume) -> Response:
-    with util.sync_http_errors():
-        triggered = lvol_controller.replication_trigger(volume.get_id())
-    if not triggered:
+    if not lvol_controller.replication_trigger(volume.get_id()):
         raise HTTPException(500, 'Failed to start volume snapshot replication')
 
     return Response(status_code=204)
@@ -225,9 +219,8 @@ def commit(request: Request, cluster: Cluster, pool: StoragePool, volume: Volume
     after the cutover succeeds.
     """
     params = body or CommitParams()
-    with util.sync_http_errors():
-        result = lvol_controller.replication_commit(volume.get_id(),
-                                                    delete_source=params.delete_source)
+    result = lvol_controller.replication_commit(volume.get_id(),
+                                                delete_source=params.delete_source)
     if isinstance(result, tuple):  # (False, error)
         raise HTTPException(500, str(result[1]))
     if not result:
@@ -301,8 +294,7 @@ def cutover_proceed(cluster: Cluster, pool: StoragePool, volume: Volume) -> Resp
     is suspended waiting for this signal; once set, it advances to the ANA flip.
     """
     try:
-        with util.sync_http_errors():
-            replication_policy_controller.set_cutover_proceed(volume.get_id())
+        replication_policy_controller.set_cutover_proceed(volume.get_id())
     except KeyError as exc:
         raise HTTPException(404, str(exc))
     return Response(status_code=204)

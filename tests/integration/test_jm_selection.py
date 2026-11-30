@@ -1,7 +1,9 @@
-"""The journal of an LVS on a plain cluster, against the real FoundationDB:
-the JM copies get_sorted_ha_jms picks, their names on the node that runs the
-distribs (get_node_jm_names), and the distrib creation that hands them to the
-data plane. Storage nodes (RPC) are mocked; the database never is.
+"""The journal of an LVS, against the real FoundationDB: the JM copies
+get_sorted_ha_jms picks on a plain cluster, their names on the node that runs
+the distribs (get_node_jm_names, bounded to ``ha_jm_count`` on a plain and on
+a stretched cluster), the members a deleted vuid's cleanup offers back to JC,
+and the distrib creation that hands the names to the data plane. Storage nodes
+(RPC) are mocked; the database never is.
 """
 import uuid
 from unittest.mock import create_autospec, patch
@@ -17,6 +19,9 @@ from tests._mocks import unique_ip
 from tests.integration import stretched_layout as layout
 
 db = layout.db
+
+FIRST_SITE, SECOND_SITE = layout.FIRST_SITE, layout.SECOND_SITE
+SITE_FD = {FIRST_SITE: 0, SECOND_SITE: 1}
 
 
 class _Rpcs(dict):
@@ -37,7 +42,9 @@ def rpcs():
         yield rpcs
 
 
-def _seed_cluster(db):
+def _seed_cluster(db, *, stretched=False):
+    """A plain 1+1 cluster, or with ``stretched`` the site-bound 1+1 layout of
+    a stretched control plane (failure domains on, a failure domain per site)."""
     cluster = Cluster()
     cluster.uuid = str(uuid.uuid4())
     cluster.status = Cluster.STATUS_ACTIVE
@@ -45,13 +52,18 @@ def _seed_cluster(db):
     cluster.max_fault_tolerance = 1
     cluster.distr_ndcs = 1
     cluster.distr_npcs = 1
+    if stretched:
+        cluster.stretched_control_plane = True
+        cluster.enable_failure_domain = True
+        cluster.leader_site = FIRST_SITE
     cluster.write_to_db(db.kv_store)
     return cluster
 
 
-def _seed_node(db, cluster, name, *, ha_jm_count=3):
-    """A node without a site with an online JM; ``name`` makes ids, hosts and
-    JM names readable."""
+def _seed_node(db, cluster, name, *, ha_jm_count=3, site=""):
+    """A node with an online JM, on ``site`` (its failure domain on a
+    stretched cluster) or without one; ``name`` makes ids, hosts and JM names
+    readable."""
     node = StorageNode()
     node.uuid = f"{name}-{uuid.uuid4().hex[:8]}"
     node.cluster_id = cluster.get_id()
@@ -59,6 +71,9 @@ def _seed_node(db, cluster, name, *, ha_jm_count=3):
     node.status = StorageNode.STATUS_ONLINE
     node.enable_ha_jm = True
     node.ha_jm_count = ha_jm_count
+    if site:
+        node.site = site
+        node.failure_domain = SITE_FD[site]
     dev = JMDevice()
     dev.uuid = f"jm-{node.uuid}"
     dev.node_id = node.uuid
@@ -92,13 +107,76 @@ class TestJournalCopies:
         assert len(picked) == 2 and _jm(nodes[0]) not in picked
 
 
+def _bdev(node):
+    return node.jm_device.jm_bdev
+
+
+def _stretched_owner_with_long_journal(db):
+    """Owner a1 on the first site with ``ha_jm_count`` 4 and five foreign JMs
+    in ``jm_ids``, the sites interleaved (b1, a2, b2, a3, b3) - a list longer
+    than the journal, as the expansion's union of two nodes' ``jm_ids``
+    leaves it. Every node journals 4 copies, the minimum with failure
+    domains."""
+    cluster = _seed_cluster(db, stretched=True)
+    a = {i: _seed_node(db, cluster, f"a{i}", ha_jm_count=4, site=FIRST_SITE) for i in (1, 2, 3)}
+    b = {i: _seed_node(db, cluster, f"b{i}", ha_jm_count=4, site=SECOND_SITE) for i in (1, 2, 3)}
+    owner = a[1]
+    owner.jm_vuid = 7
+    owner.jm_ids = [_jm(n) for n in (b[1], a[2], b[2], a[3], b[3])]
+    owner.write_to_db(db.kv_store)
+    return owner, a, b
+
+
 class TestJournalNames:
 
     def test_names_are_cut_to_ha_jm_count(self, db):
         owner, nodes = _owner_with_journal(db, count=4)
-        jm = ops.get_node_jm_names(owner)
-        assert jm.names == [owner.jm_device.jm_bdev, f"remote_jm_{nodes[1].get_id()}n1",
-                            f"remote_jm_{nodes[2].get_id()}n1"]
+        assert ops.get_node_jm_names(owner) == [owner.jm_device.jm_bdev, f"remote_jm_{nodes[1].get_id()}n1",
+                                                f"remote_jm_{nodes[2].get_id()}n1"]
+
+    def test_stretched_names_are_cut_to_ha_jm_count(self, db):
+        owner, a, b = _stretched_owner_with_long_journal(db)
+        assert ops.get_node_jm_names(owner) == [
+            _bdev(owner), f"remote_xs_{_bdev(b[1])}n1", f"remote_{_bdev(a[2])}n1", f"remote_xs_{_bdev(b[2])}n1"]
+
+    def test_replica_names_are_cut_to_owners_count(self, db):
+        owner, a, b = _stretched_owner_with_long_journal(db)
+        # A replica host whose own journal is shorter: the owner's journal
+        # keeps the owner's count. The host is read back and never stored.
+        host = db.get_storage_node_by_id(b[1].get_id())
+        host.ha_jm_count = 3
+        assert ops.get_node_jm_names(owner, remote_node=host) == [
+            f"remote_xs_{_bdev(owner)}n1", _bdev(b[1]), f"remote_xs_{_bdev(a[2])}n1", f"remote_{_bdev(b[2])}n1"]
+
+
+class TestDeletedVuidCleanup:
+
+    def _released(self, rpcs, host):
+        return [c.args[0] for c in rpcs[host.get_id()].jc_remove_jm.call_args_list]
+
+    def test_stretched_host_offers_every_member(self, db, rpcs):
+        # A site-bearing stack can open members beyond the creation limit.
+        # Cleanup includes those members when the vuid is deleted.
+        owner, a, b = _stretched_owner_with_long_journal(db)
+        ops._release_jm_contexts_of_deleted_vuid(b[1], owner)
+        released = self._released(rpcs, b[1])
+        assert sorted(released) == sorted([
+            f"remote_xs_{_bdev(owner)}n1", f"remote_xs_{_bdev(a[2])}n1", f"remote_{_bdev(b[2])}n1",
+            f"remote_xs_{_bdev(a[3])}n1", f"remote_{_bdev(b[3])}n1"])
+        assert _bdev(b[1]) not in released
+
+    def test_plain_host_offers_bounded_journal(self, db, rpcs):
+        cluster = _seed_cluster(db)
+        nodes = [_seed_node(db, cluster, f"n{i}") for i in range(1, 5)]
+        owner = nodes[0]
+        owner.jm_vuid = 7
+        owner.jm_ids = [_jm(n) for n in nodes[1:]]
+        owner.write_to_db(db.kv_store)
+        host = nodes[1]
+        ops._release_jm_contexts_of_deleted_vuid(host, owner)
+        # owner's journal on host: owner's JM, host's own, n3 (ha_jm_count 3); n4 is not a member
+        assert sorted(self._released(rpcs, host)) == sorted([
+            f"remote_{_bdev(owner)}n1", f"remote_{_bdev(nodes[2])}n1"])
 
 
 def _distr_stack():

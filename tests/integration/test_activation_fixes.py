@@ -614,7 +614,7 @@ class _ActivationBoundary:
         layout._update(self.db, snode, lvstore=f"LVS_{snode.get_id()[:6]}")
         return True
 
-    def _leader(self, snode, force=False, lvs_primary=None, activation_mode=False, **kwargs):
+    def _leader(self, snode, force=False, lvs_primary=None, activation_mode=False):
         """The leader rebuild, with its own status write: the owner ``ready``."""
         owner = lvs_primary if lvs_primary is not None else snode
         self._primitive("p1", snode.get_id(), owner.get_id())
@@ -692,7 +692,7 @@ def _distinct(db, cluster_id, field, count, timeout=10.0):
 
 class TestActivationOnTheDatabase:
 
-    def test_cluster_without_sites_passes_the_activation_guards(self, db):
+    def test_cluster_without_sites_passes_activation_guards(self, db):
         cluster = layout._seed_cluster(db, ftt=1, status=Cluster.STATUS_UNREADY, cluster_vip="10.0.0.1")
         for i in range(3):
             layout._seed_node(db, cluster, f"n{i}", "")
@@ -721,9 +721,10 @@ class TestActivationOnTheDatabase:
             assert len(_distinct(db, s.cid, "activation_heartbeat", 3)) >= 3
         assert held.errors == []
 
-    def test_wait_without_checkpoint_ignores_status(self, db):
-        # The repair suspends the cluster on its first call; without a
-        # checkpoint the wait runs on until its stalled-round limit.
+    def test_wait_continues_after_cluster_status_changes(self, db):
+        # The repair suspends the cluster on its first call; the wait does
+        # not look at the cluster status and runs on until its stalled-round
+        # limit.
         cluster = layout._seed_cluster(db, ftt=1)
         a, b = layout._sites(db, cluster, sited=False)
         suspend = lambda node, **kwargs: (  # noqa: E731

@@ -9,7 +9,7 @@ from tests.integration import stretched_layout as layout
 db = layout.db
 
 
-def test_without_a_site_every_online_node_is_a_candidate(db):
+def test_without_site_every_online_node_is_candidate(db):
     cluster, a, b, owner = layout._layout(db)
     seen = set()
     for _ in range(10):

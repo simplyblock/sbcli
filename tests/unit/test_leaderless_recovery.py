@@ -217,7 +217,7 @@ class TestTakerJournalQuorum(unittest.TestCase):
         self.assertIs(storage_node_ops._taker_jm_quorum_ok(taker), True)
         rpc.jc_get_jm_status.assert_called_once_with(7)
 
-    def test_named_journal_is_asked_instead_of_the_takers_own(self):
+    def test_named_journal_is_asked_instead_of_takers_own(self):
         """The owner-aware recovery passes the LVS owner's journal vuid."""
         taker, rpc = self._taker({"jm_b0": True, "remote_jm_b1n1": True})
         self.assertIs(storage_node_ops._taker_jm_quorum_ok(taker, 42), True)

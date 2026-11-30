@@ -3063,7 +3063,7 @@ commands:
             type: bool
             action: store_true
       - name: set-leader-site
-        help: "Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, the site recorded lost, a site activation, sync replication not settled, tasks running) unless --force."
+        help: "Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, tasks running) unless --force."
         arguments:
           - name: "cluster_id"
             help: "The cluster id."

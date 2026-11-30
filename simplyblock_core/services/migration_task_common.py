@@ -10,11 +10,7 @@ import errno
 from datetime import UTC, datetime
 
 from simplyblock_core import db_controller, floors, storage_node_ops, utils
-from simplyblock_core.controllers import (
-    activation_gate,
-    sync_replication_controller,
-    tasks_controller,
-)
+from simplyblock_core.controllers import tasks_controller
 from simplyblock_core.models.job_schedule import JobSchedule
 from simplyblock_core.models.nvme_device import NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
@@ -84,12 +80,6 @@ def defer_unless_operable(cluster):
     FAILED_AND_MIGRATED — which only this family sets. Refusing here would
     deadlock the removal against the status it set itself.
     """
-    # A running sync-replication site activation holds every migration. A hold,
-    # not a failure: no retry consumed and no backoff, so the migration resumes
-    # on the first pass after the activation ends.
-    site_activation = activation_gate.site_activation_blocks(cluster)
-    if site_activation:
-        raise TaskDefer(site_activation)
     if not cluster.allows_operation():
         raise TaskDefer(f"cluster is {cluster.status}, deferring until it allows operations")
 
@@ -117,33 +107,32 @@ def require_node(task):
 
 
 def place_on_role_node(task, snode):
-    """Make sure that a sync-replication migration task that has not started
-    is on the node that must run it.
+    """Make sure that a migration task queued for a node with a site that
+    has not started is on the node that must run it.
 
-    That node is the primary of the LVS's active triplet
-    (tasks_controller.migration_role_node). A promote can change it after
-    the task was queued. When this function returns, ``task`` is on the
-    right node, and the runner continues on ``snode`` (the task's node) in
-    the same way as on a cluster without sync replication.
+    That node is the primary of the LVS's triplet, or the next member while a
+    removal has shut the primary down (tasks_controller.migration_role_node).
+    The removal can change it after the task was queued. When this function
+    returns, ``task`` is on the right node, and the runner continues on
+    ``snode`` (the task's node) in the same way as for a node without a site.
 
     - A task on another node is moved to the right node and deferred. The
       next runner pass checks it against the new node's start conditions.
-    - While the LVS is being moved, the task is deferred and stays where it is.
     - When the primary is departing, a re-balance or new-device task is
       skipped (it ends DONE). A failed-device task waits while every member of
-      the active triplet is departing.
+      the triplet is departing.
     - A started task stays on its node, and the runner polls it there.
 
-    A sync-replication task holds the LVS name and its owner (``lvs_name``,
-    ``lvs_owner``). A task on a sync-replication node without them is
-    aborted. All other tasks are not changed.
+    Such a task holds the LVS name and its owner (``lvs_name``,
+    ``lvs_owner``). A task on a node with a site without them is aborted.
+    All other tasks are not changed.
     """
     params = task.function_params
     distr_name = params.get("distr_name")
     if "lvs_owner" not in params:
-        if storage_node_ops._sync_site(snode):
+        if storage_node_ops.node_site(snode):
             raise TaskAbort(f"{task.function_name} of {distr_name} on {task.node_id} has no lvs_owner: "
-                            f"a sync-replication migration task must name its LVS owner")
+                            f"a migration task of a node with a site must name its LVS owner")
         return
     if migration_started(task):
         return
@@ -155,13 +144,10 @@ def place_on_role_node(task, snode):
     except KeyError as e:
         raise TaskAbort(str(e))
 
-    if placement.reason == tasks_controller.PLACEMENT_MOVING:
-        raise TaskDefer(f"{lvs_name} (owner {owner.get_id()}) is being moved ({owner.lvs_active_site}); "
-                        f"placing {task.function_name} of {distr_name} once the move settles")
     if placement.node is None:
-        members = storage_node_ops.lvs_active_triplet(owner).node_ids
+        members = storage_node_ops.lvs_triplet_ids(owner)
         if task.function_name == JobSchedule.FN_FAILED_DEV_MIG:
-            raise TaskDefer(f"every member of the active triplet of {lvs_name} ({', '.join(members)}) "
+            raise TaskDefer(f"every member of the triplet of {lvs_name} ({', '.join(members)}) "
                             f"is departing; waiting")
         raise TaskAbort(f"skipped: primary {members[0]} of {lvs_name} is departing")
 
@@ -170,41 +156,17 @@ def place_on_role_node(task, snode):
         return
     if move_unstarted_task(task, target_id):
         raise TaskDefer(f"moved {task.function_name} of {distr_name} ({lvs_name}) from {task.node_id} "
-                        f"to {target_id}, the primary of its active triplet")
+                        f"to {target_id}, the member of its triplet that runs it")
     raise TaskDefer(f"{task.function_name} of {distr_name} ({lvs_name}) changed on {task.node_id} "
                     f"while being moved to {target_id}")
 
 
 def _lvs_owner(params):
-    """The owner of the LVS a sync-replication migration task names."""
+    """The owner of the LVS a migration task names (``lvs_owner``)."""
     try:
         return db.get_storage_node_by_id(params["lvs_owner"])
     except KeyError:
         raise TaskAbort(f"Owner {params['lvs_owner']} of {params['lvs_name']} not found")
-
-
-def defer_for_sync_resync(task):
-    """Raise :class:`TaskDefer` while a not-yet-started re-balance or
-    new-device migration of a sync-replication LVS must leave the migration
-    slot to the LVS's zone catch-up.
-
-    A distrib has one migration slot, shared in the order failure > resync >
-    re-balance. Only a catch-up that can run now holds the task
-    (sync_replication_controller.resync_holding_rebalance). A started
-    migration already holds the slot and is polled on; a task without
-    ``lvs_owner`` (no sync replication) is not affected. The failed-device
-    runner does not call this: a failed-device migration never waits for a
-    catch-up.
-    """
-    params = task.function_params
-    if "lvs_owner" not in params or migration_started(task):
-        return
-    resync = sync_replication_controller.resync_holding_rebalance(
-        db.get_cluster_by_id(task.cluster_id), _lvs_owner(params),
-        db.get_storage_nodes_by_cluster_id(task.cluster_id))
-    if resync:
-        raise TaskDefer(f"{params.get('distr_name')} ({params['lvs_name']}): "
-                        f"waiting for the zone catch-up {resync} to finish first")
 
 
 def move_unstarted_task(task, node_id):
@@ -388,11 +350,11 @@ def start_migration(task, start, **params):
     ``params`` are recorded in the same commit, so a marker can never land
     without the context written alongside it.
 
-    A sync-replication task (``lvs_owner``) whose start is answered EBUSY
-    defers: the distrib's migration slot is held by another migration (a
-    zone catch-up, or a migration of another task), and the task waits for
-    it without consuming a retry. Every other failure, and EBUSY of a task
-    without sync replication, is a failed attempt (``TaskRetry``).
+    A task with ``lvs_owner`` (queued for a node with a site) whose start is
+    answered EBUSY defers: the distrib's migration slot is held by another
+    migration, and the task waits for it without consuming a retry. Every
+    other failure, and EBUSY of a task without ``lvs_owner``, is a failed
+    attempt (``TaskRetry``).
     """
     try:
         started = start()
@@ -535,7 +497,7 @@ def report_migration_status(task, res, allow_all_errors=False, allowed_error_cod
 
 def no_sibling_migration(task):
     """Eligibility: only one migration of a distr runs at a time on a node.
-    For a sync-replication task, only one runs at a time on all nodes
+    For a task with ``lvs_owner``, only one runs at a time on all nodes
     together (tasks_controller.mig_scope_node).
 
     Only gates a task that has not started yet — once its own migration is

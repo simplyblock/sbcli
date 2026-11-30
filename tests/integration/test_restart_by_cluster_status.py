@@ -109,7 +109,7 @@ def _took_the_lvs_path(r):
     return r.reconnect.called and r.recreate.called
 
 
-def test_node_of_a_stretched_cluster_rebuilds_its_lvstores(db, rpcs, restart):
+def test_node_of_stretched_cluster_rebuilds_its_lvstores(db, rpcs, restart):
     """3 + 3 nodes on two sites, a0 owning LVS_1 over a0 a1 a2 and b0 owning
     LVS_2 over b0 b1 b2; the nodes of the first site are OFFLINE without
     lvstores. The restart of a1 on the degraded cluster takes the LVS path."""

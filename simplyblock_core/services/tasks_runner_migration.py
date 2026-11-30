@@ -49,7 +49,6 @@ def _wait_for_cluster_recovery(task, reason):
 def task_runner(task):
     snode = mig.require_node(task)
     mig.place_on_role_node(task, snode)
-    mig.defer_for_sync_resync(task)
 
     # Ahead of the online gate, which REMOVED also fails: a removed node never
     # comes back, so deferring on it would keep the task alive forever.
@@ -90,17 +89,17 @@ def task_runner(task):
             raise TaskRetry(f"Node {snode.get_id()} is not the leader for {snode.lvstore}, "
                             f"deferring migration")
     elif not mig.migration_started(task):
-        # Sync replication: the task's node can be the primary of the remote
-        # triplet. That node has its own LVS in ``snode.lvstore``. The distrib
-        # of this task belongs to the owner's LVS, so check the leadership of
-        # the LVS named in the task.
+        # A task with ``lvs_owner`` can run on another member than the owner
+        # (a removal shut the owner down). That node has its own LVS in
+        # ``snode.lvstore``. The distrib of this task belongs to the owner's
+        # LVS, so check the leadership of the LVS named in the task.
         lvs_name = task.function_params["lvs_name"]
         if not snode.is_secondary_node and not lvol_controller.is_node_leader(snode, lvs_name):
             raise TaskRetry(f"Node {snode.get_id()} is not the leader for {lvs_name}, "
                             f"deferring migration")
-    # A started sync-replication migration is polled on its node, even when
-    # that node does not lead the LVS. A promote can move the LVS to another
-    # node, but the running migration continues until it ends.
+    # A started migration with ``lvs_owner`` is polled on its node, even when
+    # that node does not lead the LVS: the running migration continues until
+    # it ends.
 
     if not mig.migration_started(task):
         # Recorded alongside the start, in the same commit, so a later poll can
@@ -123,8 +122,8 @@ def task_runner(task):
 
 
 def _is_eligible(task, cluster):
-    """Only one migration of a distr runs at a time on a node. For a
-    sync-replication task, only one runs at a time on all nodes together
+    """Only one migration of a distr runs at a time on a node. For a task
+    with ``lvs_owner``, only one runs at a time on all nodes together
     (tasks_controller.mig_scope_node).
 
     Beyond the shared sibling rule, a device migration also waits behind a

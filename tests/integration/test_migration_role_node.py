@@ -323,7 +323,7 @@ def _unstarted_on_a1(db):
     """An open, unstarted re-balance task of LVS_1 that names its owner,
     stored on a1."""
     cluster, a, b, owner_a, _ = _layout(db)
-    params = tasks_controller._sync_mig_params(owner_a, "distrib_11")
+    params = tasks_controller._lvs_mig_params(owner_a, "distrib_11")
     return a, _write_task(db, cluster, JobSchedule.FN_DEV_MIG, a[1].get_id(), params)
 
 
@@ -380,7 +380,7 @@ class TestSiblings:
         """A task that names its owner is held back by a running or suspended
         sibling of its distrib on any node."""
         cluster, a, b, owner_a, _ = _layout(db)
-        params = tasks_controller._sync_mig_params(owner_a, "distrib_11")
+        params = tasks_controller._lvs_mig_params(owner_a, "distrib_11")
         task = _write_task(db, cluster, waiting_fn, a[0].get_id(), params)
         sibling = _write_task(db, cluster, sibling_fn, b[0].get_id(),
                               dict(params, migration={"name": "distrib_11"}), status=status)

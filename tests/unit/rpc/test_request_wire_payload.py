@@ -105,7 +105,7 @@ def test_distrib_create_sends_jm_names_and_vuid():
 
 
 @pytest.mark.parametrize("method", ["distr_add_nodes", "distr_add_devices"])
-def test_cluster_map_update_posts_the_payload_unchanged(method):
+def test_cluster_map_update_posts_payload_unchanged(method):
     client, session = _answering_client(True)
     payload = {"map_cluster": {"n1": {"status": "online"}}}
     getattr(client, method)(payload)

@@ -140,7 +140,7 @@ def env(request):
             patch.object(ops, "_connect_to_remote_jm_devs", return_value=[]), \
             patch.object(ops.distr_controller, "send_cluster_map_to_distr", return_value=True), \
             patch.object(ops, "_check_peer_disconnected",
-                         side_effect=lambda node, lvs_peer_ids=None, fresh=False: node.get_id() in e.down), \
+                         side_effect=lambda node, lvs_peer_ids=None: node.get_id() in e.down), \
             patch.object(ops, "tcp_ports_events"), \
             patch.object(ops, "storage_events"), \
             patch.object(ops, "set_node_status", e.set_node_status), \

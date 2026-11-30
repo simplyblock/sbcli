@@ -467,7 +467,7 @@ def _deferred(task):
     return not handler_reached(restart_runner.SPEC, task)
 
 
-def test_runner_with_task_of_missing_node_waits_for_the_suspend_drain(db):
+def test_runner_with_task_of_missing_node_waits_for_suspend_drain(db):
     # the cluster-wide pause of an undrained suspension holds a task whose
     # node is gone as well
     cluster, _, _ = _stretched(db, Cluster.STATUS_SUSPENDED, suspend_drain_complete=False)

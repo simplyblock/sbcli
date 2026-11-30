@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, create_autospec
 import pytest
 
 from simplyblock_core import storage_node_ops as ops
-from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.iface import IFace
 from simplyblock_core.models.lvol_model import LVol
 from simplyblock_core.models.storage_node import StorageNode
@@ -55,7 +54,7 @@ def _lvol(**fields):
 
 
 def _ctx(owner=None, primary_status=""):
-    return ops.SyncAnaContext(Cluster(), owner or _owner(), primary_status)
+    return ops.SiteAnaContext(owner or _owner(), primary_status)
 
 
 MEMBERS = [("p", FIRST_SITE), ("s", FIRST_SITE), ("t", FIRST_SITE)]
@@ -68,7 +67,7 @@ def _states(lvol, ctx, state="non_optimized", **kwargs):
 
 class TestAnaRule:
 
-    def test_paths_on_the_owner_site(self):
+    def test_paths_on_owner_site(self):
         # The volume names no site of its own: it is served from its owner's.
         assert _states(_lvol(), _ctx()) == {
             "p": "optimized", "s": "non_optimized", "t": "non_optimized"}
@@ -236,19 +235,19 @@ class TestAnaDrift:
         return ops.lvol_ana_drift(rpc, _lvol(nqn="nqn:1", ns_id=1, **fields),
                                   node or self._node(), ctx=_ctx())
 
-    @pytest.mark.parametrize("state", ["optimized", "non_optimized"])
-    def test_owner_site_accepts_either_accessible_state(self, state):
-        assert self._drift(self._rpc(state)) is None
-
-    def test_owner_site_left_inaccessible_is_drift(self):
-        assert "inaccessible" in self._drift(self._rpc("inaccessible"))
-
-    def test_other_site_reported_open_is_drift(self):
-        assert "wants it inaccessible" in self._drift(self._rpc("optimized"),
-                                                      node=self._node("x", SECOND_SITE))
-
-    def test_other_site_inaccessible_is_right(self):
-        assert self._drift(self._rpc("inaccessible"), node=self._node("x", SECOND_SITE)) is None
+    @pytest.mark.parametrize("node_id, site, state, expected_message", [
+        ("s", FIRST_SITE, "optimized", None),
+        ("s", FIRST_SITE, "non_optimized", None),
+        ("s", FIRST_SITE, "inaccessible", "inaccessible"),
+        ("x", SECOND_SITE, "optimized", "wants it inaccessible"),
+        ("x", SECOND_SITE, "inaccessible", None),
+    ])
+    def test_drift_follows_site_accessibility(self, node_id, site, state, expected_message):
+        drift = self._drift(self._rpc(state), node=self._node(node_id, site))
+        if expected_message is None:
+            assert drift is None
+        else:
+            assert expected_message in drift
 
     @pytest.mark.parametrize("rpc_kwargs", [{"port": "4499"}, {"group": 7}])
     def test_other_listeners_and_groups_are_not_judged(self, rpc_kwargs):

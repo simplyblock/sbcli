@@ -484,7 +484,7 @@ class TestStalePortBlock:
 
     @_both_layouts
     @pytest.mark.parametrize("slot", [0, 1])
-    def test_block_stays_while_the_hublvol_is_missing(self, db, spdk, blocked_since, sited, slot):
+    def test_block_stays_while_hublvol_is_missing(self, db, spdk, blocked_since, sited, slot):
         layout = _missing_hublvol(db, spdk, sited)
 
         _remediate(db, blocked_since, layout.a[slot], _fresh(db, layout.a[0]))

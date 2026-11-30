@@ -7,7 +7,6 @@ b) Listeners: a new one is created in its intended ANA state; an existing
    nvmf_subsystem_listener_set_ana_state (ensure_listener,
    demote_old_leader_listeners, publish_lvol_listeners).
 """
-import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec
@@ -173,43 +172,12 @@ class PublishLvolListenersTest(unittest.TestCase):
 
 class PresumedActingLeaderTest(unittest.TestCase):
 
-    def _lvs(self, owner="prim", sec="sec", ter="ter", remote=("", "", "")):
+    def _lvs(self, owner="prim", sec="sec", ter="ter"):
         lvs = MagicMock()
         lvs.get_id.return_value = owner
         lvs.secondary_node_id = sec
         lvs.tertiary_node_id = ter
-        (lvs.remote_primary_node_id, lvs.remote_secondary_node_id,
-         lvs.remote_tertiary_node_id) = remote
         return lvs
-
-    def test_sync_remote_primary_presumes_its_triplets_secondary(self):
-        # The active remote primary rebuilding the leader: the peer that took
-        # over is the remote triplet's secondary, not the owner's home one.
-        snode = _node("rprim")
-        rsec, rter = _node("rsec"), _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, rter], set(), snode)
-        self.assertIs(got, rsec)
-
-    def test_sync_remote_primary_presumes_the_tertiary_when_the_secondary_is_out(self):
-        snode = _node("rprim")
-        rsec, rter = _node("rsec"), _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, rter], {"rsec"}, snode)
-        self.assertIs(got, rter)
-
-    def test_sync_remote_secondary_is_not_a_rebuilding_primary(self):
-        snode = _node("rsec")
-        rter = _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        self.assertIsNone(storage_node_ops._presumed_acting_leader(lvs, [rter], set(), snode))
-
-    def test_sync_owner_keeps_its_home_peers(self):
-        snode = _node("prim")
-        sec, rsec = _node("sec"), _node("rsec")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, sec], set(), snode)
-        self.assertIs(got, sec)
 
     def test_secondary_is_presumed_when_connected(self):
         snode = _node("prim")
@@ -272,12 +240,11 @@ class RecreateUsesPresumedLeaderTest(unittest.TestCase):
         i_disable = fence.index(".jc_disable_replication(lvs_jm_vuid)")
         self.assertLess(i_block, i_disable)
 
-        # both branches (the caller's fence, a fence of its own) demote first
+        # the hand-off demotes before the examine
         transfer = self._src(storage_node_ops.transfer_lvs_leadership)
-        demotes = [m.start() for m in re.finditer(r"_fence_and_demote_leader\(", transfer)]
-        self.assertEqual(len(demotes), 2)
-        for i_demote in demotes:
-            self.assertLess(i_demote, transfer.index("before_grant()", i_demote))
+        i_demote = transfer.index("_fence_and_demote_leader(")
+        self.assertEqual(transfer.count("_fence_and_demote_leader("), 1)
+        self.assertLess(i_demote, transfer.index("before_grant()", i_demote))
 
     def test_fallback_only_when_the_probe_found_no_leader(self):
         src = self._src()

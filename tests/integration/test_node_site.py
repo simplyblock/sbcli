@@ -1,10 +1,11 @@
-"""The site of a storage node on add-node, against the real FoundationDB: a
-cluster with a stretched control plane needs a well-formed site for every
-node and keeps one host on one site; any other cluster refuses a site. The
-check runs before any host setup, persists the site with the node's first
-write, ends a node-add task with an invalid site, and answers the v2 route
-before a task is queued. Storage nodes and every other external side effect
-are mocked; the database never is.
+"""Storage-node admission against FoundationDB.
+
+A stretched control plane requires a valid site for each node, with one
+site per host; any other cluster refuses a site. Site validation precedes host setup and the first node
+record includes the site. The worker ends tasks with an invalid site.
+The v2 route checks the site before queuing a task.
+
+Storage nodes and other external side effects are mocked.
 """
 import uuid
 from unittest.mock import MagicMock, patch
@@ -337,9 +338,10 @@ class TestStorageNodeRoute:
         assert task.function_params["site"] == "site-a"
         assert response.json() == task.uuid
 
-    def test_plain_cluster_without_site_reaches_task(self, db, client):
+    def test_plain_cluster_add_reaches_task(self, db, client):
         cluster = _seed_cluster(db)
         response = _post_node(client, cluster)
         assert response.status_code == 201
         (task,) = _node_add_tasks(db, cluster)
         assert task.function_params["site"] is None
+        assert response.json() == task.uuid

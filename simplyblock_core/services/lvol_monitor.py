@@ -521,7 +521,7 @@ def _subsys_sweep_due() -> bool:
     return True
 
 
-#: Cluster states in which the sync ANA-drift repair runs (check_node).
+#: Cluster states in which the ANA-drift repair runs (check_node).
 _ANA_REPAIR_CLUSTER_STATES = (Cluster.STATUS_ACTIVE, Cluster.STATUS_DEGRADED, Cluster.STATUS_READONLY)
 
 
@@ -842,13 +842,13 @@ def check_node(cluster, snode, all_lvols, subsys_check=False):
             continue
 
         from simplyblock_core import storage_node_ops
-        # Sync replication: the site-rule context, read once per volume. No
+        # A node with a site: the site-rule context, read once per volume. No
         # ANA-drift repair on a cluster that is not serving (a suspended one,
         # e.g. after a failed re-activation): opening paths is the
         # activation's Pass 4 there (the precedent of _check_node_lvstore's
         # auto_fix outside ACTIVE / DEGRADED / READONLY).
-        sync_ctx = (storage_node_ops.sync_ana_context(lvol)
-                    if lvol.ha_type == "ha" and storage_node_ops._sync_site(snode)
+        site_ctx = (storage_node_ops.site_ana_context(lvol)
+                    if lvol.ha_type == "ha" and storage_node_ops.node_site(snode)
                     and cluster.status in _ANA_REPAIR_CLUSTER_STATES else None)
         passed = True
         try:
@@ -860,11 +860,11 @@ def check_node(cluster, snode, all_lvols, subsys_check=False):
             owner_ok = health_controller.check_subsystem(
                 lvol.nqn, rpc_client=owner_rpc, ns_uuid=lvol.get_ns_uuid())
             passed &= owner_ok
-            # Sync replication: the owner's path, too, must carry the ANA
-            # state of the site rule (on a remote-led LVS it is a fenced
-            # non-leader); a drift is repaired like a non-leader's below.
-            drift = (storage_node_ops.lvol_ana_drift(owner_rpc, lvol, snode, ctx=sync_ctx)
-                     if owner_ok and sync_ctx is not None else None)
+            # A node with a site: the owner's path, too, must carry the ANA
+            # state of the site rule; a drift is repaired like a non-leader's
+            # below.
+            drift = (storage_node_ops.lvol_ana_drift(owner_rpc, lvol, snode, ctx=site_ctx)
+                     if owner_ok and site_ctx is not None else None)
             if drift:
                 passed = False
                 logger.error("ANA DRIFT: lvol %s (%s) path on owner %s: %s",
@@ -884,23 +884,18 @@ def check_node(cluster, snode, all_lvols, subsys_check=False):
                     sec_node = db.get_storage_node_by_id(sec_id)
                 except KeyError:
                     continue
-                # Sync replication: an ONLINE node of the site the cluster
-                # records lost holds no instance until its site activation
-                # builds them - an absent path, like an OFFLINE member's, and
-                # nothing to repair on it.
-                if (sec_node and sec_node.status == StorageNode.STATUS_ONLINE
-                        and not storage_node_ops.member_absent_on_recorded_site(cluster, sec_node)):
+                if sec_node and sec_node.status == StorageNode.STATUS_ONLINE:
                     try:
                         sec_rpc = sec_node.rpc_client()
                         ret = health_controller.check_subsystem(
                             lvol.nqn, rpc_client=sec_rpc,
                             ns_uuid=lvol.get_ns_uuid())
-                        # Sync replication: present is not enough - the
+                        # A node with a site: present is not enough - the
                         # volume's ANA group must follow the site rule (a
                         # group left inaccessible where the site is open is a
                         # path the host cannot use).
-                        drift = (storage_node_ops.lvol_ana_drift(sec_rpc, lvol, sec_node, ctx=sync_ctx)
-                                 if ret and sync_ctx is not None else None)
+                        drift = (storage_node_ops.lvol_ana_drift(sec_rpc, lvol, sec_node, ctx=site_ctx)
+                                 if ret and site_ctx is not None else None)
                         if drift:
                             passed = False
                             logger.error("ANA DRIFT: lvol %s (%s) path on node %s: %s",
@@ -924,7 +919,7 @@ def check_node(cluster, snode, all_lvols, subsys_check=False):
                             # Self-heal: a missing registration on an online
                             # non-leader never fixes itself (the create-time
                             # deferral queue is lossy) — re-register now; on a
-                            # sync node the re-registration also sets the ANA
+                            # node with a site the re-registration also sets the ANA
                             # group by the site rule. The next monitor cycle
                             # re-checks and restores health_check once the
                             # repair sticks.

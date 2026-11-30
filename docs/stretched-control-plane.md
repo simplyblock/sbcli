@@ -12,16 +12,15 @@ the design document *Multi-Site Control Plane for Stretched Clusters*.
 |---|---|
 | Site | A name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`) carried by every storage node (`StorageNode.site`) and, on a stretched control plane, by every management node (`MgmtNode.site`). |
 | Control-plane site | A site with a management node. Exactly two per cluster. |
-| Leader site | `Cluster.leader_site`: the site whose control plane should lead. Moved only by an operator (`set-leader-site`, `takeover`); on a sync-replication cluster it is also the site whose Kubernetes operator leads, as before. |
+| Leader site | `Cluster.leader_site`: the site whose control plane should lead. Moved only by an operator (`set-leader-site`, `takeover`). |
 | Lease | `ControlPlaneLease`, one record per cluster in FDB: the site and host that hold the lead, an `epoch`, a `state` (`held`, `draining`, `released`) and an expiry. Written only by the lease agent and the two operator commands. |
 | Mode | What a control plane is right now: `single` (the cluster is not stretched), `leader`, `standby`, `draining`, `disconnected` (FoundationDB does not answer). |
 
-The data plane is unchanged. A stretched control plane is allowed with exactly three data-plane
+The data plane is unchanged. A stretched control plane is allowed with exactly two data-plane
 schemes, and `cluster create` refuses every other combination:
 
 | Scheme | Flags | Storage sites | What the site does for placement |
 |---|---|---|---|
-| any n+k with two-side synchronous replication | `--sync-replication` | 2 | names the replication side |
 | 1+1 with failure domains across two sites | `--enable-failure-domain`, `--distr-ndcs 1 --distr-npcs 1` | 2 | a node's failure domain **is** its site (assigned per site at the first add-node, `Cluster.site_failure_domains`) |
 | 1+2 with failure domains across three sites | `--enable-failure-domain`, `--distr-ndcs 1 --distr-npcs 2` | 3 (control planes on two of them) | as above; the third site runs storage nodes only |
 
@@ -94,9 +93,7 @@ cluster events). The gates, also shown per site by `control-plane status` as `pr
 |---|---|
 | Management node | at least one management node of the site is `online` |
 | Storage nodes | every storage node of the site is `online` |
-| Lost site | the site is not recorded lost (`Cluster.lost_site`) and no site activation runs |
 | Cluster | status `active` |
-| Sync replication (scheme a) | the cluster-wide sync status is settled: not degraded, not resyncing, not diverged, peer ready |
 | FoundationDB | `status json` reports `datacenter_lag` at most `CONTROL_PLANE_MAX_FDB_LAG_SEC` (1 s) and a healthy data-distribution state |
 | Leader quiescent | no task is `running` |
 
@@ -127,15 +124,14 @@ recovery (the FDB operator's multi-region recovery to the surviving region, then
 `force_recovery_with_data_loss`; with synchronous satellite logs the discarded window is empty)
 comes **first**, and the survivor's control plane leaves `disconnected` by itself once FoundationDB
 answers. With a third coordinator site FoundationDB survives and the command is only the lease
-move. Afterwards the data plane is failed over as today (on a sync-replication cluster: the site
-fence and forced promotes).
+move. Once the survivor holds the lease, its monitors resume node-outage handling.
 
 ### Return of the lost site
 
 Automatic at every layer. FoundationDB catches the returning region up on its own; the returning
 control plane obtains a read version, leaves `disconnected`, and stands by; the leader's monitors
-reach the returning nodes again on their next tick, and the existing site-return / fail-back paths
-of the data plane apply. Nothing is merged: the cut-off site wrote nothing. When
+reach the returning nodes again on their next tick, and the data plane's restart / fail-back paths
+apply. Nothing is merged: the cut-off site wrote nothing. When
 `control-plane status` shows the returned site `failback_ready`, `set-leader-site` moves the lead
 back.
 
@@ -146,7 +142,7 @@ back.
 | `GET /api/v2/clusters/{id}/control-plane/` | mode of the answering control plane, lease, per-site readiness, FDB region lag |
 | `POST /api/v2/clusters/{id}/control-plane/leader-site` `{site, force}` | planned move; 409 with `detail.problems` while a gate is red |
 | `POST /api/v2/clusters/{id}/control-plane/takeover` `{site, confirm_site_down, operator}` | unplanned move; 409 with `detail.alive` while the confirmed site answers |
-| `PUT /api/v2/clusters/{id}` `{leader_site}` | unchanged: the operators' role swap; on a stretched control plane it moves the lease too, **without** the readiness gates |
+| `PUT /api/v2/clusters/{id}` `{leader_site}` | moves the leader site and with it the lease, **without** the readiness gates |
 
 `ClusterDTO.stretched_control_plane` and `ManagementNodeDTO.site` expose the new fields.
 

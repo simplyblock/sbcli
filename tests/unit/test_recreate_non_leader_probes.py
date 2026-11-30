@@ -22,7 +22,7 @@ def _owner(**fields):
 
 class TestRebuildCandidates:
 
-    def test_members_without_the_rebuilding_node(self):
+    def test_members_without_rebuilding_node(self):
         assert ops.non_leader_rebuild_candidates(_owner(), "s") == ["p", "t"]
 
 
@@ -54,7 +54,6 @@ class TestLvsLeadershipVerdict:
         verdict = ops._lvs_leadership_verdict("LVS_1", members)
         assert verdict.leading == ["leads"]
         assert verdict.silent == ["no_lvs", "remote_err", "down"]
-        assert verdict.skipped == set()
         for rpc in rpcs.values():
             rpc.get_lvstore.assert_called_once_with("LVS_1")
 

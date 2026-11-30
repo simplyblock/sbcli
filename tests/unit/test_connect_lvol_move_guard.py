@@ -22,7 +22,7 @@ NQN = "nqn.2023-02.io.simplyblock:cluster:lvol:src"
 def _lvol():
     return SimpleNamespace(
         status=LVol.STATUS_ONLINE, nqn=NQN, node_id="node-1",
-        sync_never_connected=False, ns_uuid="", get_id=lambda: "vol-1")
+        ns_uuid="", get_id=lambda: "vol-1")
 
 
 @pytest.fixture()
@@ -30,12 +30,9 @@ def world(monkeypatch):
     db = MagicMock()
     db.get_lvol_by_id.return_value = _lvol()
     monkeypatch.setattr(lvol_controller, "DBController", lambda: db)
-    monkeypatch.setattr(lvol_controller, "_connect_site", lambda *_: None)
     monkeypatch.setattr(lvol_controller.HostConnectAuth, "resolve", staticmethod(lambda *_: None))
     monkeypatch.setattr(lvol_controller, "_connect_path_volumes", lambda *_: [])
-    marked = MagicMock()
-    monkeypatch.setattr(lvol_controller, "_mark_connected", marked)
-    return SimpleNamespace(db=db, marked=marked)
+    return SimpleNamespace(db=db)
 
 
 def test_a_moving_subsystem_refuses_the_connect_before_any_side_effect(world):
@@ -45,7 +42,6 @@ def test_a_moving_subsystem_refuses_the_connect_before_any_side_effect(world):
     moving.assert_called_once()
     node_id, db = moving.call_args.args
     assert node_id == "node-1" and db is world.db, "the guard reads through the connect's own DB controller"
-    world.marked.assert_not_called()
 
 
 def test_a_subsystem_no_move_holds_connects_as_before(world):

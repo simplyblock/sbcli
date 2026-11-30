@@ -55,7 +55,7 @@ class TestDistribRecreateRetry(unittest.TestCase):
     def _wire(self, MockDB, mock_distr, *, create_effects, map_effects=None):
         import simplyblock_core.storage_node_ops as ops
         self.ops = ops
-        cluster = MagicMock(full_page_unmap=False, sync_replication=False)
+        cluster = MagicMock(full_page_unmap=False)
         MockDB.return_value.get_cluster_by_id.return_value = cluster
         rpc = MagicMock()
         rpc.bdev_get.return_value = None

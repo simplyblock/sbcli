@@ -81,8 +81,8 @@ def _quiesced(env, nodes):
 
 def _verdicts_asked():
     """The disconnected verdicts asked of the ``env`` double, as ``(peer id,
-    lvs_peer_ids, fresh)``."""
-    return [(c.args[0].get_id(), c.kwargs.get("lvs_peer_ids"), c.kwargs.get("fresh", False))
+    lvs_peer_ids)``."""
+    return [(c.args[0].get_id(), c.kwargs.get("lvs_peer_ids"))
             for c in ops._check_peer_disconnected.call_args_list]
 
 
@@ -139,7 +139,7 @@ class TestLeaderRebuildGuard:
         with pytest.raises(ops.LVSLeadershipElsewhereError, match=match):
             self._rebuild(db, node, owner, **kwargs)
 
-    def test_only_a_member_rebuilds_the_leader(self, db, env, impl):
+    def test_only_member_rebuilds_leader(self, db, env, impl):
         # b0 b1 b2 are nodes of the other site that hold no instance of LVS_1
         _, a, b, owner = layout._one_owner_layout(db)
         for node in b:
@@ -160,7 +160,7 @@ class TestLeaderRebuildGuard:
         assert [c.args[0].get_id() for c in impl.call_args_list] == [a[1].get_id(), a[2].get_id()]
         assert _verdicts_asked() == []
 
-    def test_activation_builds_on_the_owner_only(self, db, env, impl):
+    def test_activation_builds_on_owner_only(self, db, env, impl):
         _, a, b, owner = layout._one_owner_layout(db)
         self._refused(db, a[1], owner, match="activation", activation_mode=True)
         impl.assert_not_called()

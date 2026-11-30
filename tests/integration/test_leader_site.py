@@ -16,10 +16,10 @@ from fastapi.testclient import TestClient
 
 import simplyblock_web.api.v2 as v2
 import simplyblock_web.api.v2._auth as auth_module
-from simplyblock_core.controllers import sync_replication_controller as src
+from simplyblock_core.controllers import control_plane_controller as cpc
 from simplyblock_core.exceptions import (
-    SyncReplicationSiteError,
-    SyncReplicationUnsupportedError,
+    LeaderSiteError,
+    StretchedControlPlaneRequiredError,
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.storage_node import StorageNode
@@ -73,7 +73,7 @@ class TestCreate:
         cluster_id = _add_cluster("stretched", leader_site=SECOND_SITE, **STRETCHED)
         assert db.get_cluster_by_id(cluster_id).leader_site == SECOND_SITE
 
-    def test_stretched_create_without_a_leader_site_is_led_by_the_creating_site(self, db):
+    def test_stretched_create_without_leader_site_is_led_by_creating_site(self, db):
         _not_first_cluster(db)
         cluster_id = _add_cluster("stretched", **STRETCHED)
         assert db.get_cluster_by_id(cluster_id).leader_site == FIRST_SITE
@@ -83,10 +83,10 @@ class TestCreate:
         cluster_id = _add_cluster("plain")
         assert db.get_cluster_by_id(cluster_id).leader_site == ""
 
-    def test_a_leader_site_without_a_stretched_control_plane_is_refused_and_creates_nothing(self, db):
+    def test_leader_site_without_stretched_control_plane_is_refused_and_creates_nothing(self, db):
         _not_first_cluster(db)
         before = {c.get_id() for c in db.get_clusters()}
-        with pytest.raises(SyncReplicationSiteError, match="stretched_control_plane"):
+        with pytest.raises(LeaderSiteError, match="stretched_control_plane"):
             _add_cluster("plain", leader_site=FIRST_SITE)
         assert {c.get_id() for c in db.get_clusters()} == before
 
@@ -101,7 +101,7 @@ class TestCreate:
         assert detail.status_code == 200
         assert detail.json()["leader_site"] == SECOND_SITE
 
-    def test_route_refuses_a_leader_site_without_a_stretched_control_plane(self, db, client):
+    def test_route_refuses_leader_site_without_stretched_control_plane(self, db, client):
         _not_first_cluster(db)
         before = {c.get_id() for c in db.get_clusters()}
         response = client.post('/api/v2/clusters/', json={"name": "plain", "leader_site": FIRST_SITE, **SIZING})
@@ -118,48 +118,48 @@ class TestSetLeaderSite:
 
     def test_moves_the_leader_site(self, db):
         cluster = _stretched(db, leader=FIRST_SITE)
-        src.check_leader_site(cluster, SECOND_SITE)
-        src.set_leader_site(cluster.get_id(), SECOND_SITE)
+        cpc.check_leader_site(cluster, SECOND_SITE)
+        cpc.set_leader_site(cluster.get_id(), SECOND_SITE)
         assert _stored(db, cluster).leader_site == SECOND_SITE
 
     def test_sets_an_unset_leader_site(self, db):
         cluster = _stretched(db)
-        src.set_leader_site(cluster.get_id(), FIRST_SITE)
+        cpc.set_leader_site(cluster.get_id(), FIRST_SITE)
         assert _stored(db, cluster).leader_site == FIRST_SITE
 
     def test_is_idempotent(self, db):
         cluster = _stretched(db, leader=FIRST_SITE)
         events_before = len(db.get_events(cluster.get_id()))
-        src.check_leader_site(cluster, FIRST_SITE)
-        src.set_leader_site(cluster.get_id(), FIRST_SITE)
+        cpc.check_leader_site(cluster, FIRST_SITE)
+        cpc.set_leader_site(cluster.get_id(), FIRST_SITE)
         assert _stored(db, cluster).leader_site == FIRST_SITE
         assert len(db.get_events(cluster.get_id())) == events_before
 
     def test_a_move_is_logged_as_a_cluster_event(self, db):
         cluster = _stretched(db, leader=FIRST_SITE)
-        src.set_leader_site(cluster.get_id(), SECOND_SITE)
+        cpc.set_leader_site(cluster.get_id(), SECOND_SITE)
         messages = [e.message for e in db.get_events(cluster.get_id())]
         assert any(FIRST_SITE in m and SECOND_SITE in m and "leader site" in m for m in messages)
 
-    def test_refused_on_a_cluster_without_a_stretched_control_plane(self, db):
+    def test_refused_on_cluster_without_stretched_control_plane(self, db):
         cluster = node_site._seed_cluster(db)
-        with pytest.raises(SyncReplicationUnsupportedError, match="has no leader site"):
-            src.check_leader_site(cluster, FIRST_SITE)
-        with pytest.raises(SyncReplicationUnsupportedError):
-            src.set_leader_site(cluster.get_id(), FIRST_SITE)
+        with pytest.raises(StretchedControlPlaneRequiredError, match="has no leader site"):
+            cpc.check_leader_site(cluster, FIRST_SITE)
+        with pytest.raises(StretchedControlPlaneRequiredError):
+            cpc.set_leader_site(cluster.get_id(), FIRST_SITE)
         assert _stored(db, cluster).leader_site == ""
 
     def test_refuses_an_empty_site(self, db):
         cluster = _stretched(db, leader=FIRST_SITE)
-        with pytest.raises(SyncReplicationSiteError, match="empty"):
-            src.check_leader_site(cluster, "")
+        with pytest.raises(LeaderSiteError, match="empty"):
+            cpc.check_leader_site(cluster, "")
 
     def test_refuses_a_site_the_cluster_does_not_have(self, db):
         cluster = _stretched(db, leader=FIRST_SITE)
-        with pytest.raises(SyncReplicationSiteError, match="site-x"):
-            src.check_leader_site(cluster, "site-x")
-        with pytest.raises(SyncReplicationSiteError):
-            src.set_leader_site(cluster.get_id(), "site-x")
+        with pytest.raises(LeaderSiteError, match="site-x"):
+            cpc.check_leader_site(cluster, "site-x")
+        with pytest.raises(LeaderSiteError):
+            cpc.set_leader_site(cluster.get_id(), "site-x")
         assert _stored(db, cluster).leader_site == FIRST_SITE
 
     def test_a_site_with_only_removed_nodes_is_not_a_site_of_the_cluster(self, db):
@@ -168,15 +168,15 @@ class TestSetLeaderSite:
         cluster = _stretched(db, leader=FIRST_SITE)
         node_site._seed_node(db, cluster, "site-c", status=StorageNode.STATUS_REMOVED)
         assert all(m.site != "site-c" for m in db.get_mgmt_nodes(cluster.get_id()))
-        with pytest.raises(SyncReplicationSiteError, match="site-c"):
-            src.check_leader_site(cluster, "site-c")
+        with pytest.raises(LeaderSiteError, match="site-c"):
+            cpc.check_leader_site(cluster, "site-c")
 
     def test_the_write_keeps_fields_written_since_the_caller_read(self, db):
         """No stale full-object write: a field another writer changes after
         the setter read the cluster (here: right after its check passed)
         survives the move."""
         cluster = _stretched(db, leader=FIRST_SITE)
-        real_check = src.check_leader_site
+        real_check = cpc.check_leader_site
 
         def _check_then_rename(checked, site):
             real_check(checked, site)
@@ -184,8 +184,8 @@ class TestSetLeaderSite:
             meanwhile.cluster_name = "renamed-meanwhile"
             meanwhile.write_to_db(db.kv_store)
 
-        with patch.object(src, "check_leader_site", side_effect=_check_then_rename) as check:
-            src.set_leader_site(cluster.get_id(), SECOND_SITE)
+        with patch.object(cpc, "check_leader_site", side_effect=_check_then_rename) as check:
+            cpc.set_leader_site(cluster.get_id(), SECOND_SITE)
 
         assert check.call_count == 1
         stored = _stored(db, cluster)

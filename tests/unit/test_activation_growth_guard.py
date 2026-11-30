@@ -21,9 +21,8 @@ def _cluster(status=Cluster.STATUS_SUSPENDED, activated=()):
     cluster = MagicMock()
     cluster.status = status
     cluster.activated_node_ids = list(activated)
-    # Model defaults: as child mocks these read truthy and steer activation
-    # into the sync-replication / failure-domain branches.
-    cluster.sync_replication = False
+    # Model default: as a child mock it reads truthy and steers activation
+    # into the failure-domain branch.
     cluster.enable_failure_domain = False
     cluster.get_id.return_value = "cl-1"
     return cluster

@@ -36,7 +36,7 @@ def _layout(db):
 
 class TestAdmission:
 
-    def test_the_drain_takes_the_volumes(self, db, rpcs, admissible):
+    def test_drain_takes_volumes(self, db, rpcs, admissible):
         cluster, a, b, owner = _layout(db)
         layout._volume(db, cluster, owner, layout._pool(db, cluster))
         assert ops.check_removal_admission(_fresh(db, owner), db) == (True, "")
@@ -44,7 +44,7 @@ class TestAdmission:
 
 class TestDrainStart:
 
-    def test_the_drain_starts(self, db, rpcs, admissible):
+    def test_drain_starts(self, db, rpcs, admissible):
         # b1 is LVS_2's secondary and owns nothing.
         cluster, a, b, owner = _layout(db)
         with patch.object(ops, "shutdown_storage_node", return_value=True) as shutdown, \

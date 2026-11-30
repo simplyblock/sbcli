@@ -90,14 +90,6 @@ def _node_limit(node):
     return lvol_controller.max_subsystems_for_node(node)
 
 
-def _is_stretched(node) -> bool:
-    """Whether the node's subsystems are also published on a second site. A
-    move there has to reach both sites inside one window, which this path does
-    not do yet (design P0-9)."""
-    return bool(getattr(node, "remote_primary_node_id", "")
-                or getattr(node, "remote_secondary_node_id", ""))
-
-
 def _publish_listeners(lvol, snode, is_primary):
     from simplyblock_core.controllers import lvol_controller
     ok, err = lvol_controller.publish_lvol_listeners(lvol, snode, is_primary=is_primary)
@@ -216,10 +208,9 @@ def create_subsystem_move(group, lvol_id, request_id, purpose="join"):
     would take a namespace out of or into, cg_colocation.SubsystemLimitReached when the
     node cannot take a fresh subsystem, ColocationError for a volume that is
     not an open member or has no live record, a moving volume not on the
-    group's node, a stretched cluster, or volumes that would share the
-    target but allow different hosts (a subsystem has one host list, so the
-    move would open or close a namespace nobody asked to), and ValueError for
-    an unknown ``purpose``.
+    group's node, or volumes that would share the target but allow different
+    hosts (a subsystem has one host list, so the move would open or close a
+    namespace nobody asked to), and ValueError for an unknown ``purpose``.
     """
     if purpose not in PURPOSES:
         raise ValueError(f"subsystem move purpose must be one of {PURPOSES}, not {purpose!r}")
@@ -239,10 +230,6 @@ def create_subsystem_move(group, lvol_id, request_id, purpose="join"):
             f"volume {lvol_id} is not a member of consistency group {group.get_id()}")
 
     node = db.get_storage_node_by_id(group.node_id)
-    if _is_stretched(node):
-        raise cg_colocation.ColocationError(
-            f"consistency group {group.get_id()} is on a stretched cluster; moving its "
-            f"namespaces between subsystems is not supported there yet")
 
     lvols = db.get_lvols(group.cluster_id)
     by_id = {lv.get_id(): lv for lv in lvols if cg_colocation._alive(lv)}

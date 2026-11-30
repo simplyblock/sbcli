@@ -288,22 +288,11 @@ class StorageNode(BaseNodeObject):
     # ("" = its journal is local). Released with the node, deleted with the
     # cluster, like its data LUN.
     array_journal_lun_id: str = ""
-    # Sync-replication site of the node (operator-supplied at add-node).
-    # Mandatory on a cluster with sync_replication, empty everywhere else.
+    # The node's site (operator-supplied at add-node, validate_node_site):
+    # required on a cluster with a stretched control plane, where it is also
+    # the node's failure domain (Cluster.site_failure_domains); empty on any
+    # other cluster.
     site: str = ""
-    # Sync replication: the remote triplet of the LVS this node owns (the
-    # primary of an LVS stores them, like secondary_node_id /
-    # tertiary_node_id for the home triplet). Empty on non-sync clusters.
-    remote_primary_node_id: str = ""
-    remote_secondary_node_id: str = ""
-    remote_tertiary_node_id: str = ""
-    # Sync replication, on the owner node of an LVS: the remote-triplet
-    # members whose instance of this LVS has not been built since the refs
-    # above named them. Written together with the refs, cleared by the build.
-    remote_instances_pending: list[str] = default_factory(list)
-    # Sync replication, on the owner node of an LVS: the site whose triplet
-    # currently leads the LVS. Empty means the home site (this node's site).
-    lvs_active_site: str = ""
     hublvol: HubLVol = None  # type: ignore[assignment]
     active_tcp: bool = True
     active_rdma: bool = False

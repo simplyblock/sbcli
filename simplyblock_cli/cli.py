@@ -1113,7 +1113,7 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('--json', help='Print outputs in json format.', dest='json', action='store_true')
 
     def init_control_plane__set_leader_site(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'set-leader-site', 'Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, the site recorded lost, a site activation, sync replication not settled, tasks running) unless --force.')
+        subcommand = self.add_sub_command(subparser, 'set-leader-site', 'Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, tasks running) unless --force.')
         subcommand.add_argument('cluster_id', help='The cluster id.', type=str).completer = self._completer_get_cluster_list
         subcommand.add_argument('site', help='The site whose control plane should lead.', type=str)
         subcommand.add_argument('--force', help='Move even while a readiness gate is red (audited).', dest='force', action='store_true')

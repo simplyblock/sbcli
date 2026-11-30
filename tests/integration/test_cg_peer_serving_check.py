@@ -36,7 +36,7 @@ def peer(db, rpcs):
 
 
 @pytest.mark.parametrize("member", range(3))
-def test_a_host_on_any_member_means_served(db, rpcs, peer, member):
+def test_host_on_any_member_means_served(db, rpcs, peer, member):
     _, members, _, vol = peer
     rpcs[members[member].get_id()].nvmf_subsystem_get_controllers.return_value = CONTROLLER
     assert cgc._peer_group_is_being_served([vol]) is True
@@ -51,7 +51,7 @@ def test_no_host_anywhere_is_not_served_and_every_member_was_asked(db, rpcs, pee
         rpcs[node.get_id()].nvmf_subsystem_get_controllers.assert_not_called()
 
 
-def test_a_member_that_cannot_be_asked_counts_as_served(db, rpcs, peer):
+def test_member_that_cannot_be_asked_counts_as_served(db, rpcs, peer):
     _, members, _, vol = peer
     rpcs[members[2].get_id()].nvmf_subsystem_get_controllers.side_effect = RPCConnectionError("down")
     assert cgc._peer_group_is_being_served([vol]) is True
@@ -74,7 +74,7 @@ def test_an_owner_without_a_site_is_asked_alone(db, rpcs, peer):
     assert cgc._peer_group_is_being_served([vol]) is True
 
 
-def test_a_group_demote_leaves_a_served_peer_untouched(db, rpcs, peer, monkeypatch):
+def test_group_demote_leaves_served_peer_untouched(db, rpcs, peer, monkeypatch):
     """A re-protect toward a peer whose volume is served from a member other
     than its owner: the origin group's members are superseded sources. The
     demote fences the origin's own members and leaves the peer alone - no

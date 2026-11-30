@@ -558,7 +558,7 @@ class TestCutover:
         assert response.status_code == 200
         assert response.json() == {'warnings': ['member x left']}
 
-    def test_failover_documents_the_warnings_body(self, client):
+    def test_failover_documents_warnings_body(self, client):
         path = (REPLICATION_URL.replace(VOLUME_ID, '{volume_id}').replace(CLUSTER_ID, '{cluster_id}')
                 .replace(POOL_ID, '{pool_id}') + 'failover')
         responses = client.app.openapi()['paths'][path]['post']['responses']

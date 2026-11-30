@@ -25,15 +25,16 @@ from simplyblock_core.models.storage_node import StorageNode
 db = DBController()
 
 
-def _cluster(*, stretched=True, leader_site="a", sync_replication=True, ndcs=1, npcs=1, fd=False):
+def _cluster(*, stretched=True, leader_site="a", ndcs=1, npcs=1, fd=None):
     cluster = Cluster()
     cluster.uuid = str(uuid.uuid4())
     cluster.cluster_name = f"stretch-{cluster.uuid[:8]}"
     cluster.status = Cluster.STATUS_ACTIVE
     cluster.ha_type = "ha"
     cluster.distr_ndcs, cluster.distr_npcs = ndcs, npcs
-    cluster.sync_replication = sync_replication
-    cluster.enable_failure_domain = fd
+    # A stretched cluster runs a supported scheme (1+1 / 1+2 with failure
+    # domains) unless a case says otherwise.
+    cluster.enable_failure_domain = stretched if fd is None else fd
     cluster.stretched_control_plane = stretched
     cluster.leader_site = leader_site
     cluster.site_api_endpoints = {"a": "https://a.example:443", "b": "https://b.example:443"}
@@ -176,7 +177,7 @@ class TestApiOnAStandby:
 class TestPlannedMoveGates:
 
     def test_a_site_with_an_offline_node_is_refused_and_force_overrides(self):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a"), _mgmt(cluster, "b")
         _snode(cluster, "a"), _snode(cluster, "b", status=StorageNode.STATUS_OFFLINE)
         _cycle("a")
@@ -189,16 +190,18 @@ class TestPlannedMoveGates:
         assert db.get_cluster_by_id(cluster.get_id()).leader_site == "b"
 
     def test_a_ready_site_is_accepted(self):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        # Site b has a management node and no storage node: it qualifies as
+        # a leader site by its control plane alone.
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a"), _mgmt(cluster, "b")
-        _snode(cluster, "a"), _snode(cluster, "b")
+        _snode(cluster, "a")
         _cycle("a")
         readiness = cpc.move_leader_site(cluster.get_id(), "b")
         assert readiness.ready
         assert db.get_cluster_by_id(cluster.get_id()).leader_site == "b"
 
     def test_a_site_without_a_control_plane_is_refused(self):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a")
         _snode(cluster, "c")
         with pytest.raises(cpc.ControlPlaneError, match="no control plane"):
@@ -208,7 +211,7 @@ class TestPlannedMoveGates:
 class TestTakeover:
 
     def test_refused_while_the_declared_dead_site_answers(self, monkeypatch):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a"), _mgmt(cluster, "b")
         _snode(cluster, "a")
         _cycle("a")
@@ -219,7 +222,7 @@ class TestTakeover:
         assert db.get_control_plane_lease(cluster.get_id()).holder_site == "a"
 
     def test_moves_the_lease_once_nothing_answers(self, monkeypatch):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a"), _mgmt(cluster, "b")
         _snode(cluster, "a"), _snode(cluster, "b")
         _cycle("a")
@@ -238,7 +241,7 @@ class TestTakeover:
         assert db.get_control_plane_lease(cluster.get_id()).holder_site == "b"
 
     def test_the_confirmation_must_name_the_leading_site(self, monkeypatch):
-        cluster = _cluster(leader_site="a", sync_replication=False, fd=True)
+        cluster = _cluster(leader_site="a", fd=True)
         _mgmt(cluster, "a"), _mgmt(cluster, "b")
         _cycle("a")
         monkeypatch.setattr(utils, "ping_host", lambda ip: False)
@@ -251,7 +254,7 @@ class TestTakeover:
 class TestSiteBoundFailureDomains:
 
     def test_sites_get_distinct_domains_up_to_the_scheme(self):
-        cluster = _cluster(sync_replication=False, fd=True, ndcs=1, npcs=1)
+        cluster = _cluster(fd=True, ndcs=1, npcs=1)
         assert cpc.site_failure_domain(cluster.get_id(), "a") == 0
         assert cpc.site_failure_domain(cluster.get_id(), "b") == 1
         assert cpc.site_failure_domain(cluster.get_id(), "a") == 0
@@ -259,7 +262,7 @@ class TestSiteBoundFailureDomains:
             cpc.site_failure_domain(cluster.get_id(), "c")
 
     def test_one_plus_two_spans_three_sites(self):
-        cluster = _cluster(sync_replication=False, fd=True, ndcs=1, npcs=2)
+        cluster = _cluster(fd=True, ndcs=1, npcs=2)
         for site, fd in (("a", 0), ("b", 1), ("c", 2)):
             assert cpc.site_failure_domain(cluster.get_id(), site) == fd
         with pytest.raises(ValueError, match="spans 3"):

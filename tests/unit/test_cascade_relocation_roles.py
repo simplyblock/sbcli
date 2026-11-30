@@ -49,7 +49,7 @@ class TestNonLeaderRole(unittest.TestCase):
             sno._non_leader_role(_node("a"), _node("p"), "primary")
 
 
-def _home_owner(**fields):
+def _lvs_owner(**fields):
     """The owner p of LVS_1 with its secondary s and tertiary t."""
     node = StorageNode()
     node.uuid = "p"
@@ -69,7 +69,7 @@ def test_non_leader_role_by_position(node_id, role):
     """Without a named role the node's slot decides; never "primary"."""
     node = StorageNode()
     node.uuid = node_id
-    assert sno._non_leader_role(node, _home_owner()) == role
+    assert sno._non_leader_role(node, _lvs_owner()) == role
 
 
 @pytest.mark.parametrize("node_id, leading, role", [
@@ -78,19 +78,13 @@ def test_non_leader_role_by_position(node_id, role):
     ("t", True, "tertiary"), ("t", False, "tertiary"),
 ])
 def test_instance_role_follows_slot_but_primary_must_lead(node_id, leading, role):
-    assert sno.lvs_instance_role(_home_owner(), node_id, leading=leading) == role
+    assert sno.lvs_instance_role(_lvs_owner(), node_id, leading=leading) == role
 
 
-def test_lvs_members_of_an_owner_are_its_slots_for_any_node():
+@pytest.mark.parametrize("tertiary_node_id, expected", [("t", ("p", "s", "t")), ("", ("p", "s", ""))])
+def test_lvs_triplet_preserves_slots(tertiary_node_id, expected):
     """The position source of the roles above: (owner, secondary, tertiary)."""
-    owner = _home_owner()
-    assert sno.lvs_triplet_of(owner, "x") == ("p", "s", "t")
-    assert sno.lvs_triplet_of(owner, "") == ("p", "s", "t")
-
-
-def test_lvs_members_without_a_tertiary():
-    owner = _home_owner(tertiary_node_id="")
-    assert sno.lvs_triplet_of(owner, "s") == ("p", "s", "")
+    assert sno.lvs_triplet(_lvs_owner(tertiary_node_id=tertiary_node_id)) == expected
 
 
 class TestNonLeaderCntlidWindow(unittest.TestCase):
@@ -165,7 +159,7 @@ class TestTheBuildUsesTheNamedRole(unittest.TestCase):
         db = MagicMock()
         db.get_storage_node_by_id = MagicMock(return_value=snode)
         db.get_lvols_by_node_id = MagicMock(return_value=[])
-        # A real (non-sync) Cluster: a MagicMock one reads as sync-replication.
+        # A real Cluster: a MagicMock one reads every flag as set.
         db.get_cluster_by_id = MagicMock(return_value=_cluster())
 
         with patch.object(sno, "DBController", return_value=db), \

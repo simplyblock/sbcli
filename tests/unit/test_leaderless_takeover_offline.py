@@ -50,7 +50,7 @@ class TestLeaderlessTakeover(unittest.TestCase):
         self.two = MagicMock(return_value=False)
         self.find = MagicMock(return_value=(self.b, []))
         self.ops = patch.multiple(
-            storage_node_ops, _sync_site=self.sync,
+            storage_node_ops, node_site=self.sync,
             _cluster_two_node_arbitrated=self.two, find_leader_with_failover=self.find)
         self.ops.start()
         self.addCleanup(self.ops.stop)
@@ -94,7 +94,7 @@ class TestLeaderlessTakeover(unittest.TestCase):
         for c in self.find.call_args_list:
             self.assertEqual(c.kwargs, {"pre_handoff_restart_of": "A"})
 
-    def test_not_on_sync_replication_clusters(self):
+    def test_not_on_node_with_site(self):
         self.sync.return_value = "site-a"
         mon._take_over_leaderless_lvstores(self.a)
         self.find.assert_not_called()

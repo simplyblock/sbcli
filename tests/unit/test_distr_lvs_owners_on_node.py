@@ -1,6 +1,5 @@
-"""Which LVS instances (and so which distribs) a node hosts: the node's own
-LVS, then the owners it holds as secondary / tertiary - pure logic over node
-records.
+"""Which LVS instances a node hosts: the node's own LVS, then the owners it
+holds as secondary / tertiary - pure logic over node records.
 """
 import logging
 
@@ -20,7 +19,7 @@ def _node(node_id, distribs=(), secondary_of="", tertiary_of="", status=StorageN
     return node
 
 
-def test_owners_are_the_node_itself_then_the_owners_it_hosts():
+def test_owners_are_node_itself_then_owners_it_hosts():
     a1 = _node("a1", distribs=["d_a1"])
     b1 = _node("b1", distribs=["d_b1"])
     a2 = _node("a2", distribs=["d_a2"], secondary_of="a1")
@@ -41,10 +40,3 @@ def test_missing_and_removed_owners_are_skipped(caplog):
     with caplog.at_level(logging.WARNING):
         assert distr_controller.lvs_owners_on_node(host, [gone, host]) == []
     assert "ghost" in caplog.text
-
-
-def test_distribs_are_the_nodes_own_then_those_of_the_owners_it_hosts():
-    a1 = _node("a1", distribs=["d_a1_1", "d_a1_2"])
-    b1 = _node("b1", distribs=["d_b1"])
-    b2 = _node("b2", distribs=["d_b2"], secondary_of="b1")
-    assert distr_controller.distribs_on_node(b2, [a1, b1, b2]) == [("d_b2", ""), ("d_b1", "")]
