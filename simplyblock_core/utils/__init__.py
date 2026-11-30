@@ -796,6 +796,37 @@ def _hp_memory_for_node(small_pool_count, large_pool_count, lvol_count, cpu_coun
     return int(total * constants.HP_OVERHEAD_FACTOR) + constants.HP_RESERVE_BYTES
 
 
+HUGEPAGE_2MI_BYTES = 2 * 1024 * 1024
+
+
+def hugepages_2mi_pages(huge_page_memory) -> int:
+    """The 2 MiB huge pages a storage node needs: its huge-page memory (the
+    figure calculate_minimum_hp_memory and the max_prov floor give), rounded up
+    to whole pages and nothing more. That figure already carries its overhead
+    factor and reserve.
+
+    The host's reservation and the SPDK pod's hugepages-2Mi request are both
+    this number of pages, so they cannot drift apart: the kubelet caps a
+    container's huge pages at its request, and a page reserved beyond it is
+    taken from the node's ordinary memory without ever being used."""
+    return math.ceil(int(huge_page_memory) / HUGEPAGE_2MI_BYTES)
+
+
+def hugepages_per_numa(nodes) -> dict:
+    """2 MiB pages to reserve on each NUMA node for a host's node configs: the
+    sum of hugepages_2mi_pages over the storage nodes on it, each rounded up on
+    its own so that each SPDK pod's request fits. A node config's max_size
+    raises its figure where larger."""
+    pages: dict = {}
+    for node_config in nodes:
+        hg_memory = int(node_config["huge_page_memory"])
+        if int(node_config.get("max_size") or 0) > 0:
+            hg_memory = max(hg_memory, int(node_config["max_size"]))
+        numa = node_config["socket"]
+        pages[numa] = pages.get(numa, 0) + hugepages_2mi_pages(hg_memory)
+    return pages
+
+
 def sys_memory_for_capacity(raw_capacity_bytes) -> int:
     """System (non-hugepage) memory of the SPDK container for a node with this
     much raw device capacity: SYS_MEMORY_BASE_BYTES + SYS_MEMORY_PER_TIB_BYTES
@@ -1184,7 +1215,7 @@ def _get_active_port_reservations(cluster_id):
         for res in PortReservation().read_from_db(db_controller.kv_store, id=cluster_id):
             if res.cluster_id != cluster_id:
                 continue
-            if (now - res.created_at) > constants.PORT_RESERVATION_TTL_SEC:
+            if res.expired(now):
                 continue
             reserved.add(res.port)
     except Exception:
@@ -4133,8 +4164,18 @@ def user_hugepages_baseline(node, current_hugepages, state_dir: str | None = Non
     return max(current_user, 0)
 
 
-def set_hugepages_if_needed(node, hugepages_needed, page_size_kb=2048):
-    """Set hugepages for a specific NUMA node, adjusting up or down based on previous allocation."""
+def set_hugepages_if_needed(node, hugepages_needed, page_size_kb=2048, claimed_by_others=None):
+    """Set hugepages for a specific NUMA node, adjusting up or down based on previous allocation.
+
+    ``claimed_by_others`` is the 2 MiB pages other workloads are known to use,
+    where something accounts for them: on Kubernetes, the hugepages-2Mi the
+    node's pods request (a pod can use no more). The host's share is then
+    exactly that many pages, and a pool that already holds them beside
+    simplyblock's is left as it is -- grown only by the shortfall, never
+    shrunk. A claim above the recorded baseline raises the baseline, so
+    release_hugepages leaves those pages to the host. Without it the whole
+    pool the host carried before simplyblock is the host's, and simplyblock's
+    pages go on top."""
     hugepage_path = _nr_hugepages_path(node, page_size_kb)
 
     try:
@@ -4142,10 +4183,19 @@ def set_hugepages_if_needed(node, hugepages_needed, page_size_kb=2048):
             current_hugepages = int(f.read().strip())
 
         current_user = user_hugepages_baseline(node, current_hugepages)
+        if claimed_by_others is not None:
+            if claimed_by_others > current_user:
+                _save_user_hugepages_baseline(node, claimed_by_others)
+                logger.info(f"Node {node}: user hugepage baseline raised {current_user} -> {claimed_by_others} "
+                            f"to the pages other pods request")
+            current_user = claimed_by_others
 
-        # The final total can never drop below what simplyblock itself needs.
-        required = adjust_hugepages(current_user + hugepages_needed)
-        required = max(required, hugepages_needed)
+        if claimed_by_others is not None and current_hugepages >= current_user + hugepages_needed:
+            required = current_hugepages
+        else:
+            # The final total can never drop below what simplyblock itself needs.
+            required = adjust_hugepages(current_user + hugepages_needed)
+            required = max(required, hugepages_needed)
         logger.debug(f"Node {node}: setting to {required} (user={current_user} + simplyblock={hugepages_needed})")
 
         if current_hugepages != required:
@@ -5797,7 +5847,10 @@ def configure_kms_on_k8s(cluster):
 
 
 def calculate_hp_only(max_lvol, number_of_devices, sockets_to_use, nodes_per_socket, vcpu_count=0):
-    minimum_hp_memory = 0
+    """The 2 MiB huge pages the host needs for the storage nodes it would be
+    configured with: hugepages_2mi_pages per storage node, the same figure
+    apply_config reserves."""
+    hp_pages = 0
     cores_by_numa = get_numa_cores()
     node_cores = generate_core_allocation(cores_by_numa, sockets_to_use, nodes_per_socket, vcpu_count)
     node_index = 0
@@ -5820,11 +5873,11 @@ def calculate_hp_only(max_lvol, number_of_devices, sockets_to_use, nodes_per_soc
                                                                       number_of_poller_cores or len(
                                                                           core_group["isolated"]),
                                                                       max_lvol)
-            minimum_hp_memory += calculate_minimum_hp_memory(small_pool_count, large_pool_count, max_lvol,
-                                                            0, len(core_group["isolated"])) + 1000000000
+            hp_pages += hugepages_2mi_pages(calculate_minimum_hp_memory(
+                small_pool_count, large_pool_count, max_lvol, 0, len(core_group["isolated"])))
 
             node_index += 1
-    return convert_size(minimum_hp_memory, 'MB')
+    return hp_pages
 
 def recalculate_cores_distribution(cores, number_of_alcemls):
     distribution = calculate_core_allocations(cores, number_of_alcemls)
