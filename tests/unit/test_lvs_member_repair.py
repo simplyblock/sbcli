@@ -15,7 +15,7 @@ from simplyblock_core import constants
 from simplyblock_core.controllers import lvs_member_repair as rep
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.storage_node import StorageNode
-from simplyblock_core.services import snapshot_replication as sr
+from simplyblock_core.peer import service as svc
 from simplyblock_core.services import tasks_runner_sync_lvol_del as runner
 
 ONLINE = StorageNode.STATUS_ONLINE
@@ -225,21 +225,24 @@ def test_a_failed_repair_keeps_the_alert_count(clean_runner):
 
 # ---------------- replication: the full copies are reported ----------------
 
+# The chain runs on the destination (peer.service.chain_landing), so the
+# report does too: across a control-plane split it is the destination's event.
+
 @pytest.fixture
-def clean_sr():
-    sr._member_blocks_delta.clear()
+def clean_svc():
+    svc._member_blocks_delta.clear()
     yield
-    sr._member_blocks_delta.clear()
+    svc._member_blocks_delta.clear()
 
 
-def test_full_copies_caused_by_a_member_are_reported_once_per_period(clean_sr):
+def test_full_copies_caused_by_a_member_are_reported_once_per_period(clean_svc):
     node = SimpleNamespace(get_id=lambda: "T", cluster_id="C")
     period = constants.LVS_MEMBER_BLOCKS_DELTA_REPORT_SEC
-    with patch.object(sr.storage_events, "snode_lvs_member_blocks_delta") as ev:
+    with patch("simplyblock_core.controllers.storage_events.snode_lvs_member_blocks_delta") as ev:
         for i in range(10):
-            assert sr._note_member_blocks_delta(node, "LVS_19", "No such file", now=100 + i) is False
-        assert sr._note_member_blocks_delta(node, "LVS_19", "No such file", now=100 + period) is True
-        assert sr._note_member_blocks_delta(node, "LVS_19", "No such file", now=101 + period) is False
+            assert svc._note_member_blocks_delta(node, "LVS_19", "No such file", now=100 + i) is False
+        assert svc._note_member_blocks_delta(node, "LVS_19", "No such file", now=100 + period) is True
+        assert svc._note_member_blocks_delta(node, "LVS_19", "No such file", now=101 + period) is False
     ev.assert_called_once()
     _n, lvs, count, since, err = ev.call_args.args
     assert lvs == "LVS_19" and count == 11 and since == period and err == "No such file"
@@ -247,6 +250,6 @@ def test_full_copies_caused_by_a_member_are_reported_once_per_period(clean_sr):
 
 def test_the_delta_still_needs_every_member():
     # the full copy stays: an unchained member could lead (IO-driven) and read zeros
-    src = inspect.getsource(sr._prechain_landing_volume)
-    assert "_note_member_blocks_delta(node, remote_lv.lvs_name, why)" in src
-    assert "if not (primary_ok and secondary_ok):" in src
+    src = inspect.getsource(svc.chain_landing)
+    report = src.index("_note_member_blocks_delta(member, lvol.lvs_name, why)")
+    assert src.index('state="declined"', report) > report

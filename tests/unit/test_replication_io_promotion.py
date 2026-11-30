@@ -6,9 +6,10 @@ promotes a secondary (SPDK decides; the control plane grants nothing).
 """
 import inspect
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from simplyblock_core.models.storage_node import StorageNode
+from simplyblock_core.peer import service as svc
 from simplyblock_core.services import snapshot_replication as sr
 
 ONLINE = StorageNode.STATUS_ONLINE
@@ -28,8 +29,9 @@ def _run(nodes):
     db = MagicMock()
     db.get_storage_node_by_id.side_effect = lambda nid: nodes[nid]
     remote_lv = SimpleNamespace(node_id="P", lvs_name="LVS_25")
-    with patch.object(sr, "db", db):
-        return sr._io_promotion_receiver(remote_lv)
+    # The destination decides (peer.service, behind ensure_hub): across a
+    # control-plane split the source cannot read the target's nodes.
+    return svc._io_promotion_receiver(db, remote_lv)
 
 
 def test_the_secondary_receives_while_the_primary_restarts():
@@ -75,9 +77,15 @@ def test_not_without_a_secondary():
 
 
 def test_the_start_sends_to_the_secondary_instead_of_waiting():
-    src = inspect.getsource(sr.process_snap_replicate_start)
-    gate = src.index("_stable_target_leader(remote_lv)")
-    promo = src.index("_io_promotion_receiver(remote_lv)", gate)
-    wait = src.index("_wait_for_target_leader(", gate)
+    # The destination tries the secondary before it answers "unsettled" (the
+    # source's wait), and skips the leader check for it: its IO promotes it.
+    hub = inspect.getsource(svc.ensure_hub)
+    gate = hub.index("stable_leader(db, lvol)")
+    promo = hub.index("_io_promotion_receiver(db, lvol)", gate)
+    wait = hub.index('state="unsettled"', gate)
     assert promo < wait, "the secondary is tried before the transfer waits"
-    assert "not io_promotion and not _require_lvs_leader(" in src
+    assert hub.index("if io_promotion:") < hub.index("require_leader(leader")
+    # The source sends such a transfer in full: pre-chaining needs a leader.
+    src = inspect.getsource(sr.process_snap_replicate_start)
+    assert "io_promotion = hub.io_promotion" in src
+    assert 'if io_promotion and task.function_params.get("allow_partial_landing")' in src
