@@ -59,12 +59,14 @@ import sys
 
 try:
     import fdb
+    from simplyblock_core import fdb_client
 except Exception as exc:
     print(f"ERROR: failed to import fdb: {exc}", file=sys.stderr)
     sys.exit(2)
 
 cluster_id = os.environ["CLUSTER_ID_ENV"]
-fdb.api_version(730)
+# Not fdb.api_version(): see simplyblock_core/fdb_client.py.
+fdb_client.select_api_version()
 db = fdb.open()
 tr = db.create_transaction()
 

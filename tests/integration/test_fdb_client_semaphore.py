@@ -68,7 +68,16 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     Linux since Python 3.14. Under fork a multiprocessing semaphore is unlinked
     as it is created, so on an interpreter that defaults to fork this passes
     with or without the fix; it is the 3.14 job that it guards, and the test
-    above that holds on every interpreter."""
+    above that holds on every interpreter.
+
+    /dev/shm is the host's, not this process's, and a semaphore file does not
+    name its owner. Another Python 3.14 process on the same host that makes a
+    multiprocessing lock while this runs fails it for no fault of the client:
+    run one integration env at a time on a shared machine.
+
+    The tracker assertion says something only where none was running when the
+    test began, which the skip below makes the only case it runs in; the files
+    are judged either way."""
     db = DBController()
     _seed(db)
     files_before = _semaphore_files()
@@ -85,7 +94,8 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
 
     assert all(blocked_on is not None for blocked_on, _new in results)
     assert [new for _blocked_on, new in results] == [set()] * 16
-    assert resource_tracker._resource_tracker._pid == tracker_before
+    if tracker_before is None:
+        assert resource_tracker._resource_tracker._pid is None, "reading the database started a resource tracker"
 
 
 def _forget_the_open_database(monkeypatch):

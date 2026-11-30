@@ -20,7 +20,9 @@ import pytest
 from simplyblock_core import constants, fdb_client
 
 REPO = Path(__file__).resolve().parents[2]
-SOURCE_ROOTS = ("simplyblock_core", "simplyblock_web", "simplyblock_cli", "scripts")
+# Python files only: a version selected in a shell script's inline Python is
+# not seen (tests/perf/ft2_soak_test_local.sh has one, through fdb_client).
+SOURCE_ROOTS = ("simplyblock_core", "simplyblock_web", "simplyblock_cli", "scripts", "tests")
 
 
 def _client(impl=None):
@@ -69,10 +71,11 @@ def test_selecting_the_version_twice_changes_nothing(client):
 
 def test_nothing_but_the_semaphore_is_offered(client):
     """Anything else the client reached for would be a change in the client,
-    and has to fail where it happens and not fall back to a file."""
+    and has to say so where it happens and not fall back to a file."""
     fake, _selected = client
     fdb_client.select_api_version()
-    assert not hasattr(fake.impl.multiprocessing, "Lock")
+    with pytest.raises(fdb_client.FdbClientChangedError, match="multiprocessing.Lock"):
+        fake.impl.multiprocessing.Lock()
 
 
 def test_a_client_that_imports_no_multiprocessing_is_reported(monkeypatch):
@@ -83,12 +86,33 @@ def test_a_client_that_imports_no_multiprocessing_is_reported(monkeypatch):
 
 
 def test_the_unit_tiers_stub_is_left_alone(monkeypatch):
-    """The stub has no ``impl``: it selects no version and waits on nothing."""
+    """The stub has no ``impl``: it selects no version and waits on nothing.
+    It is a module made in memory, which is how it is told from a client."""
     fake, selected = _client()
     monkeypatch.setattr(fdb_client, "fdb", fake)
     fdb_client.select_api_version()
     assert selected == [constants.KVD_DB_VERSION]
     assert not hasattr(fake, "impl")
+
+
+def test_the_stub_this_tier_runs_under_is_one_the_setup_leaves_alone():
+    """The real stub, not a stand-in for it: were it to gain a ``__file__`` it
+    would be taken for a client whose layout changed, and every unit test that
+    imports the package would stop at import."""
+    import fdb
+    if hasattr(fdb, "impl"):
+        pytest.skip("the real client is installed and loaded here, not the stub")
+    assert getattr(fdb, "__file__", None) is None
+
+
+def test_an_installed_client_without_impl_is_reported(monkeypatch):
+    """A client release that moved ``fdb.impl`` would otherwise be set up as
+    the stub is: nothing replaced, and files again."""
+    fake, _selected = _client()
+    fake.__file__ = "/site-packages/fdb/__init__.py"
+    monkeypatch.setattr(fdb_client, "fdb", fake)
+    with pytest.raises(fdb_client.FdbClientChangedError, match="no fdb.impl"):
+        fdb_client.select_api_version()
 
 
 def _installed_client_sources() -> dict[str, str]:

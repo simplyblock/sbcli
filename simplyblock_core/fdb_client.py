@@ -20,12 +20,23 @@ task crashed on every attempt in the middle of a worker rollout).
 
 A ``threading.Semaphore`` does the same job with no file and no helper. The
 client's reason for a semaphore at all is that blocking in the native library
-from the main thread keeps Python from handling signals; an acquire on a
-threading semaphore is interruptible by a signal just the same.
+from the main thread keeps Python from handling signals; on POSIX, which is
+where every process of this package runs, an acquire on a threading semaphore
+is interruptible by a signal just the same.
 
 The replacement is made on the client module of this process, and that is all
 it needs to be. What it replaces is how this process's own threads wait for
 this process's own client; no other process reads it or has to agree with it.
+
+It is a replacement inside a third-party module, and it is right only for a
+client that takes ``Semaphore``, and nothing else, from ``multiprocessing`` in
+``fdb.impl``. A client that does otherwise is refused with
+``FdbClientChangedError``, and since the version is selected where the package
+is imported (models/lock/store.py), that stops everything that imports the
+package: the CLI, the web API, and every service, at start. That is the trade
+made here on purpose. A control plane that does not start is found the day the
+client is bumped, by the tests that read the client's source before that; one
+that leaks a file per read is found days later, when every read fails at once.
 """
 
 import threading
@@ -35,25 +46,34 @@ import fdb
 from simplyblock_core import constants
 
 
-class _ThreadSemaphores:
+class FdbClientChangedError(RuntimeError):
+    """The FoundationDB client no longer takes its semaphore from where it did.
+
+    Raised while the client is being set up, or where the client reaches for
+    something it did not use to, and meant to stop the process: a client that
+    waits on file-backed semaphores again works for days and then fails every
+    read at once.
+    """
+
+
+class _ThreadSemaphoresOnly:
     """What ``fdb.impl`` finds under the name ``multiprocessing``.
 
     The client reads exactly one thing from that module, ``Semaphore``. Anything
-    else it might reach for in a later release is not here, on purpose: an
-    ``AttributeError`` says the client changed, where a silent fall-back would
-    bring the files back.
+    else it might reach for in a later release is not here, on purpose, and
+    asking for it says the client changed, where a silent fall-back to the real
+    module would bring the files back.
     """
 
     Semaphore = threading.Semaphore
 
+    def __getattr__(self, name: str):
+        raise FdbClientChangedError(
+            f"fdb.impl reads multiprocessing.{name}, and only its Semaphore is replaced; "
+            "see simplyblock_core/fdb_client.py")
 
-class FdbClientChangedError(RuntimeError):
-    """The FoundationDB client no longer takes its semaphore from where it did.
 
-    Raised while the client is being set up, and meant to stop the process: a
-    client that waits on file-backed semaphores again works for days and then
-    fails every read at once.
-    """
+_ThreadSemaphores = _ThreadSemaphoresOnly()
 
 
 def select_api_version() -> None:
@@ -71,11 +91,16 @@ def wait_on_thread_semaphores() -> None:
     """Replace the semaphore the client blocks on with a ``threading`` one.
 
     ``fdb.impl`` is imported by ``fdb.api_version()``, so it exists once a
-    version has been selected. A client without it has selected no version and
-    waits on nothing, which is the unit tier's stub.
+    version has been selected. The unit tier's stub has none: it selects no
+    version and waits on nothing, and it is a module made in memory, with no
+    file. An installed client without ``impl`` is one whose layout changed.
     """
     impl = getattr(fdb, "impl", None)
     if impl is None:
+        if getattr(fdb, "__file__", None):
+            raise FdbClientChangedError(
+                "the installed fdb client has no fdb.impl after its API version was selected, so the "
+                "semaphore it blocks on cannot be replaced here; see simplyblock_core/fdb_client.py")
         return
     if getattr(impl, "multiprocessing", None) is _ThreadSemaphores:
         return
