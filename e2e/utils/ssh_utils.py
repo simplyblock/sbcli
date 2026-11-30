@@ -3544,16 +3544,77 @@ class SshUtils:
         except Exception as e:
             self.logger.error(f"Failed to update aio-max-nr on {node_ip}: {e}")
 
-    def dump_lvstore(self, node_ip, storage_node_id):
+    def _keep_lvstore_dump(self, node_ip, dump_file_path, logs_path):
+        """Copy one lvstore dump into the run directory on *node_ip*.
+
+        The dump is written asynchronously by the control plane, so it can be
+        a second or two behind the log line that names it; hence the short
+        retry. A missing file is a warning and not an exception: losing a dump
+        must never fail an outage the dump was only meant to describe.
         """
-        Runs 'sn dump-lvstore' on a given storage node and extracts the LVS dump file path.
+        dest = f"{logs_path}/lvstore_dumps"
+        base = os.path.basename(dump_file_path)
+        for attempt in range(4):
+            out, _ = self.exec_command(
+                node_ip,
+                f"test -s '{dump_file_path}' && echo PRESENT || echo ABSENT",
+                timeout=60, max_retries=1)
+            if "PRESENT" in (out or ""):
+                break
+            time.sleep(3)
+        else:
+            self.logger.warning(
+                "[node_dump] lvstore dump %s never appeared on %s; nothing to "
+                "keep. The walk ran and its output is lost.",
+                dump_file_path, node_ip)
+            return
+        self.exec_command(
+            node_ip,
+            f"sudo mkdir -p '{dest}' && sudo chmod 777 '{dest}' && "
+            f"sudo cp -f '{dump_file_path}' '{dest}/{base}'",
+            timeout=120, max_retries=1)
+        out, _ = self.exec_command(
+            node_ip, f"test -s '{dest}/{base}' && echo KEPT || echo MISSING",
+            timeout=60, max_retries=1)
+        if "KEPT" in (out or ""):
+            self.logger.info("[node_dump] kept lvstore dump %s/%s", dest, base)
+        else:
+            self.logger.warning(
+                "[node_dump] could not copy %s into %s -- is the NFS share "
+                "mounted on %s?", dump_file_path, dest, node_ip)
+
+    def dump_lvstore(self, node_ip, storage_node_id, logs_path=None):
+        """
+        Runs 'sn dump-lvstore' for a storage node and keeps the dump file.
 
         Args:
-            node_ip (str): IP address of the target node.
+            node_ip (str): the host to run sbctl on -- the management node.
             storage_node_id (str): The Storage Node ID to dump lvstore.
+            logs_path (str): run directory on the shared NFS mount. When set,
+                the dump file is copied into ``<logs_path>/lvstore_dumps/``.
+                When None the file is left where it was written, which is the
+                old behaviour and loses it (see below).
 
         Returns:
-            str: The extracted LVS dump file path, or None if not found.
+            str: the dump file path on *node_ip*, or None if not found.
+
+        The copy is the point. Without it this method ran the lvstore walk,
+        logged the path and returned, and nothing ever fetched the file:
+        ``find <run dir> -iname '*lvs*'`` came back empty for every docker run,
+        while 36 dumps had completed in longfio_nochurn_rapid_outages_v2-
+        20261130-073622 alone. The files sit in /etc/simplyblock, and bring-up
+        removes /etc/simplyblock on every node before the next run -- so each
+        run deleted the previous run's dumps. We were paying for the walk,
+        including the SPDK app-thread hold that the COLLECT_DUMP_LVSTORE notes
+        in cluster_test_base blame for a retired device, and keeping none of
+        the output.
+
+        ``dump_lvstore_k8s`` always did this: "3. kubectl cp the file from
+        spdk-container -> logs_path/<pod_name>/lvstore_dumps/". This is the
+        docker half of that contract. The two must stay in step.
+
+        No scp: logs_path is on the NFS share the nodes mount themselves, so
+        the copy runs on *node_ip*, exactly as fetch_distrib_logs does it.
         """
         self.logger.info(f"Executing '{self.base_cmd} --dev -d sn dump-lvstore' on {node_ip} for Storage Node ID: {storage_node_id}")
         try:
@@ -3574,7 +3635,16 @@ class SshUtils:
                     break
 
             if dump_file_path:
+                # The logged line is "...: INFO: LVS dump file will be here:
+                # /etc/simplyblock/LVS_dump_<node>_<port>_<lvs>_<iso>.txt".
+                # Keep only the path; the old return value was the whole line,
+                # which no caller could use as a path.
+                if "LVS dump file will be here:" in dump_file_path:
+                    dump_file_path = dump_file_path.split(
+                        "LVS dump file will be here:", 1)[1].strip()
                 self.logger.info(f"LVS dump file located: {dump_file_path}")
+                if logs_path:
+                    self._keep_lvstore_dump(node_ip, dump_file_path, logs_path)
                 return dump_file_path
             else:
                 self.logger.warning(f"No LVS dump file found in the output from {node_ip}.")

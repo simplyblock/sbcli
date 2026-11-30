@@ -2840,6 +2840,7 @@ class TestClusterBase:
                         self.ssh_obj.dump_lvstore(
                             node_ip=self.mgmt_nodes[0],
                             storage_node_id=node_id,
+                            logs_path=dump_dir,
                         )
                     except Exception as e:
                         self.logger.warning(f"[node_dump] dump_lvstore failed for {node_id}: {e}")
