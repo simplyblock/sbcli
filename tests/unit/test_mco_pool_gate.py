@@ -9,6 +9,7 @@ wait on the master pool's render, not the storage pool's, which a master never
 reaches.
 """
 
+import json
 import re
 from types import SimpleNamespace
 from unittest import mock
@@ -21,6 +22,7 @@ from simplyblock_core.utils import storage_mco_names
 from simplyblock_web.api.internal.storage_node.kubernetes import (
     _converged_on_pool,
     _kubelet_configs_owned_by,
+    _kubelet_pins_cpus,
     _mco_pool_name,
     _pool_kubelet_config_name,
     _pool_kubelet_configs,
@@ -38,11 +40,22 @@ def _pool(spec_name, status_name, sources):
     }
 
 
-def _annotations(current, state="Done"):
-    return {
+_AS_CURRENT = object()
+
+
+def _annotations(current, state="Done", desired=_AS_CURRENT):
+    """A node's MCO annotations. MCO writes the desired render on every node it
+    manages, so it is here unless a test leaves it out by name: by default the
+    render the node runs, which is a node MCO has nothing queued for."""
+    annotations = {
         "machineconfiguration.openshift.io/currentConfig": current,
         "machineconfiguration.openshift.io/state": state,
     }
+    if desired is _AS_CURRENT:
+        desired = current
+    if desired is not None:
+        annotations["machineconfiguration.openshift.io/desiredConfig"] = desired
+    return annotations
 
 
 def test_a_worker_is_gated_on_the_cluster_storage_pool():
@@ -233,9 +246,30 @@ def _node(current, state="Done", unschedulable=False, labels=None):
         spec=SimpleNamespace(unschedulable=unschedulable))
 
 
+PINNED = {"cpuManagerPolicy": "static", "topologyManagerPolicy": "single-numa-node",
+          "topologyManagerScope": "container", "reservedSystemCPUs": "0,1"}
+UNPINNED = {"cpuManagerPolicy": "none", "topologyManagerPolicy": "none"}
+
+
+def _kubelet(core, *configs):
+    """Make ``core`` answer /configz with each of ``configs`` in turn, the last
+    one from then on. An ApiException in the list is raised."""
+    answers = [c if isinstance(c, Exception)
+               else SimpleNamespace(data=json.dumps({"kubeletconfig": c}).encode()) for c in configs]
+
+    def configz(*_args, **_kwargs):
+        answer = answers[0] if len(answers) == 1 else answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    core.connect_get_node_proxy_with_path.side_effect = configz
+    return core
+
+
 def test_the_gate_waits_until_the_node_runs_the_render():
     co = _co(["99-master-generated-kubelet"], {"99-master-generated-kubelet": KC + "-master"})
-    core = mock.Mock()
+    core = _kubelet(mock.Mock(), PINNED)
     # One read for the labels that pick the pool, then one per poll.
     core.read_node.side_effect = [_node("rendered-master-old"), _node("rendered-master-old"),
                                   _node("rendered-master-old"), _node("rendered-master-new")]
@@ -267,9 +301,7 @@ ROLLING = ("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old")
 
 
 def _desiring(current, desired):
-    annotations = _annotations(current)
-    annotations["machineconfiguration.openshift.io/desiredConfig"] = desired
-    return annotations
+    return _annotations(current, desired=desired)
 
 
 def test_a_storage_pool_node_on_a_render_the_pool_moved_on_from_has_converged():
@@ -344,3 +376,103 @@ def test_the_gate_lets_an_updated_worker_through_while_its_pool_rolls():
     assert core.read_node.call_count == 1 + 3
     assert {call.kwargs["plural"] for call in co.get_cluster_custom_object.call_args_list} == {"machineconfigpools"}
     assert {call.kwargs["name"] for call in co.get_cluster_custom_object.call_args_list} == {"storage-ac85c3"}
+
+
+# What MCO has left to do to a node, in the states the pool object does not
+# tell apart.
+
+def test_a_master_mco_has_just_picked_has_not_converged():
+    """The master runs the spec's render and the spec has just moved on: the
+    pool read here is the one from before the move, and the node already
+    desires the next render. Done, on the render the pool named, and about to
+    be drained."""
+    pool = _pool("rendered-master-new", "rendered-master-old", ["99-master-generated-kubelet"])
+    picked = _desiring("rendered-master-new", "rendered-master-newer")
+    assert not _converged_on_pool("master", pool, picked, False, {"99-master-generated-kubelet"})
+    settled = _desiring("rendered-master-new", "rendered-master-new")
+    assert _converged_on_pool("master", pool, settled, False, {"99-master-generated-kubelet"})
+
+
+@pytest.mark.parametrize("desired", [None, ""])
+def test_a_node_that_reports_no_desired_render_is_judged_on_the_render_it_runs(desired):
+    """Nothing to compare the render with. Holding such a node would hold it
+    for the whole gate, on an annotation that says nothing about its config."""
+    pool = _pool(*ROLLING, [])
+    on_the_pool = _annotations("rendered-storage-ac85c3-new", desired=desired)
+    assert _converged_on_pool("storage-ac85c3", pool, on_the_pool, False, None)
+    elsewhere = _annotations("rendered-worker-zzz", desired=desired)
+    assert not _converged_on_pool("storage-ac85c3", pool, elsewhere, False, None)
+
+
+@pytest.mark.parametrize("state", ["Degraded", "Unreconcilable", "Working", "Rebooting", None])
+def test_a_node_mco_is_not_done_with_has_not_converged(state):
+    pool = _pool("rendered-storage-ac85c3-aaa", "rendered-storage-ac85c3-aaa", [])
+    annotations = _annotations("rendered-storage-ac85c3-aaa", state=state)
+    assert not _converged_on_pool("storage-ac85c3", pool, annotations, False, None)
+
+
+def test_a_node_of_a_paused_pool_has_converged_on_the_render_it_runs():
+    """A paused pool keeps rendering its spec and hands the render to no node:
+    the node goes on desiring what it runs, and MCO will not touch it."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    pool["spec"]["paused"] = True
+    held_back = _desiring("rendered-storage-ac85c3-old", "rendered-storage-ac85c3-old")
+    assert _converged_on_pool("storage-ac85c3", pool, held_back, False, None)
+
+
+def test_a_host_just_joined_from_the_worker_pool_waits_for_its_pools_render():
+    """Its desired render lags the join, so it is Done and desires what it
+    runs, on a render that is none of this pool's."""
+    pool = _pool(*ROLLING, [])
+    joined = _desiring("rendered-worker-zzz", "rendered-worker-zzz")
+    assert not _converged_on_pool("storage-ac85c3", pool, joined, False, None)
+
+
+# The settings themselves, asked of the kubelet: a render of the pool does not
+# have to carry them.
+
+def test_the_settings_of_the_pools_kubelet_config_are_recognised_on_a_kubelet():
+    assert _kubelet_pins_cpus(PINNED)
+    assert not _kubelet_pins_cpus(UNPINNED)
+    assert not _kubelet_pins_cpus(dict(PINNED, topologyManagerPolicy="best-effort"))
+    assert not _kubelet_pins_cpus({})
+
+
+def _storage_world(*kubelet_configs):
+    pool = _pool("rendered-storage-ac85c3-aaa", "rendered-storage-ac85c3-aaa", [])
+    co = mock.Mock()
+    co.get_cluster_custom_object.return_value = pool
+    core = _kubelet(mock.Mock(), *kubelet_configs)
+    core.read_node.return_value = _node("rendered-storage-ac85c3-aaa", labels={"node-role.kubernetes.io/worker": ""})
+    return co, core
+
+
+def test_the_gate_holds_a_node_whose_pool_render_has_no_kubelet_settings():
+    """The job joined the host to the pool after five minutes without the
+    generated kubelet config. The host is Done on a render of its pool, and its
+    kubelet still runs without the static CPU manager: SPDK started now is
+    unpinned, and is drained when the render that carries the settings lands."""
+    co, core = _storage_world(UNPINNED)
+    assert not _wait_converged_on_pool(co, core, "worker-1", "ac85c3", wait=wait_none(), attempts=3)
+    assert core.connect_get_node_proxy_with_path.call_count == 3
+
+
+def test_the_gate_lets_the_node_through_once_its_kubelet_has_the_settings():
+    co, core = _storage_world(UNPINNED, UNPINNED, PINNED)
+    assert _wait_converged_on_pool(co, core, "worker-1", "ac85c3", wait=wait_none(), attempts=5)
+    assert core.connect_get_node_proxy_with_path.call_count == 3
+
+
+def test_a_kubelet_that_cannot_be_asked_does_not_hold_the_node():
+    """Without ``nodes/proxy get`` the annotations are all there is, as before
+    the kubelet was asked at all."""
+    co, core = _storage_world(ApiException(status=403))
+    assert _wait_converged_on_pool(co, core, "worker-1", "ac85c3", wait=wait_none(), attempts=2)
+
+
+def test_a_node_that_has_not_converged_is_not_asked_for_its_kubelet():
+    co, core = _storage_world(PINNED)
+    core.read_node.return_value = _node("rendered-storage-ac85c3-aaa", state="Working",
+                                        labels={"node-role.kubernetes.io/worker": ""})
+    assert not _wait_converged_on_pool(co, core, "worker-1", "ac85c3", wait=wait_none(), attempts=2)
+    assert core.connect_get_node_proxy_with_path.call_count == 0
