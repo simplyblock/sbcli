@@ -2692,6 +2692,21 @@ def detect_lblk_devices(include_names=None, exclude_names=None,
     disks may be named beside partitions: the dedicated journal devices."""
     devices = node_utils.get_block_devices_info()
     split_disks = _journal_split_disks(devices)
+    # A partition that was selected and split (split_partition_for_journal)
+    # leaves, on a drive that carries nothing else, exactly what a split whole
+    # disk leaves: a simplyblock journal and data partition. The selection
+    # tells the two apart. One that names the partition gets the partition
+    # (which kept its PARTUUID, as the journal partition) and its partner
+    # below; only a drive nobody named a partition of is the whole disk it
+    # was. Read the other way, the named partition was hidden with its drive
+    # and the configure of every later pod start failed "not present".
+    named = set(include_names or [])
+    named_serials = set(include_serials or [])
+    split_disks = {
+        disk: pair for disk, pair in split_disks.items()
+        if not any((device_selectors(part) & named)
+                   or ({part.get("serial"), part.get("legacy_serial")} & named_serials)
+                   for part in pair)}
     taken: set = set()
     for jm_part, data_part in split_disks.values():
         taken.update((jm_part["name"], data_part["name"]))
@@ -2977,6 +2992,43 @@ def previous_lblk_serials(config_paths=None) -> set:
     for entries in _previous_lblk_node_entries(config_paths):
         serials |= lblk_device_serials(entries)
     return serials
+
+
+_LBLK_KNOWN_SERIALS_FILE = f"{constants.NODES_CONFIG_FILE}_lblk_known"
+
+
+def remembered_lblk_serials(path=None, config_paths=None) -> set:
+    """Every serial an lblk device of this host has answered to in a node
+    configuration: those of the configuration there is now
+    (previous_lblk_serials) and those recorded by earlier configures
+    (remember_lblk_serials).
+
+    The node configuration alone does not say it. A configure discards it
+    before it generates the new one, so that a run that fails leaves no
+    earlier deployment's file behind, and a run that fails writes nothing: the
+    configure after it would find no device it knows, and hold a node that was
+    added before the selection rules to rules it cannot meet, at every pod
+    start from then on."""
+    serials = previous_lblk_serials(config_paths)
+    try:
+        with open(path or _LBLK_KNOWN_SERIALS_FILE) as handle:
+            stored = json.load(handle)
+    except (OSError, ValueError):
+        stored = []
+    if isinstance(stored, list):
+        serials.update(s for s in stored if isinstance(s, str))
+    return serials
+
+
+def remember_lblk_serials(serials, path=None) -> None:
+    """Record ``serials`` for remembered_lblk_serials. The file is replaced
+    whole, through a rename, so a reader never finds half of it."""
+    path = path or _LBLK_KNOWN_SERIALS_FILE
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    scratch = f"{path}.tmp"
+    with open(scratch, "w") as handle:
+        json.dump(sorted(serials), handle)
+    os.replace(scratch, path)
 
 
 def _previous_lblk_node_entries(config_paths=None):
@@ -3647,7 +3699,7 @@ def generate_configs(max_lvol, max_prov, sockets_to_use, nodes_per_socket, pci_a
                 include_serials=lblk_selection.get("serials"),
                 force_format=force, min_units=1,
                 journal_device=bool(lblk_selection.get("journal_device")),
-                known_serials=(previous_lblk_serials()
+                known_serials=(remembered_lblk_serials()
                                if lblk_selection.get("known_serials") is None
                                else lblk_selection["known_serials"]))
         except ValueError as e:

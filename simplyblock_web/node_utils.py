@@ -975,11 +975,22 @@ def split_partition_for_journal(part_name: str, jm_bytes: int,
     return inventory[jm_name], inventory[data_name]
 
 
+# blkid -p reads the device. One that is present and does not answer (every
+# path down, a failing drive) blocks the read, and the inventory with it: the
+# call that tells the control plane which devices of a node are still there
+# would stop answering exactly when one of them is failing.
+_BLKID_PROBE_TIMEOUT_S = 5
+
+
 def _probe_partuuid(part_name: str) -> str:
     """PARTUUID of one partition, probed from the device (``blkid -p``), or
     "" when it cannot be read. lsblk reads PARTUUID from the udev database,
     which the storage-node container does not mount, and prints none there."""
-    out, _, rc = shell_utils.run_command(f"blkid -p -o value -s PART_ENTRY_UUID /dev/{part_name}")
+    out, _, rc = shell_utils.run_command(
+        f"blkid -p -o value -s PART_ENTRY_UUID /dev/{part_name}", timeout=_BLKID_PROBE_TIMEOUT_S)
+    if rc == shell_utils.TIMED_OUT:
+        logger.warning(f"partition {part_name}: the PARTUUID probe got no answer from the device "
+                       f"within {_BLKID_PROBE_TIMEOUT_S}s")
     return (out or "").strip() if rc == 0 else ""
 
 
@@ -987,7 +998,8 @@ def _partition_entry_fields(part_name: str) -> dict:
     """GPT entry name and type of one partition, probed from the device
     (``blkid -p``): lsblk reads PARTLABEL/PARTTYPE from the udev database,
     which the storage-node container does not mount."""
-    out, _, rc = shell_utils.run_command(f"blkid -p -o export /dev/{part_name}")
+    out, _, rc = shell_utils.run_command(
+        f"blkid -p -o export /dev/{part_name}", timeout=_BLKID_PROBE_TIMEOUT_S)
     if rc != 0:
         return {}
     fields = {}

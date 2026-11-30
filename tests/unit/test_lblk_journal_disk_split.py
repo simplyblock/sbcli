@@ -452,7 +452,7 @@ class TestPartitionDiskForJournal(unittest.TestCase):
         inventories = iter([[disk], after])
         commands = []
 
-        def fake_run(cmd):
+        def fake_run(cmd, timeout=None):
             commands.append(cmd)
             if cmd.startswith("sgdisk"):
                 return "", "", sgdisk_rc
@@ -533,7 +533,7 @@ class TestPartitionDiskForJournal(unittest.TestCase):
 
 def _blkid(entries):
     """A run_command fake answering blkid -p for the given partitions."""
-    def fake_run(cmd):
+    def fake_run(cmd, timeout=None):
         for name, (label, ptype) in entries.items():
             if cmd == f"blkid -p -o export /dev/{name}":
                 return f"DEVNAME=/dev/{name}\nPART_ENTRY_NAME={label}\nPART_ENTRY_TYPE={ptype}\n", "", 0

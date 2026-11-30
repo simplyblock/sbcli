@@ -247,7 +247,7 @@ class TestSplitPartitionForJournal(unittest.TestCase):
 
         commands = []
 
-        def fake_run(cmd):
+        def fake_run(cmd, timeout=None):
             commands.append(cmd)
             # Regression: the storage-node init container has no /run/udev, so
             # lsblk, which reads PTTYPE from the udev database, prints nothing
