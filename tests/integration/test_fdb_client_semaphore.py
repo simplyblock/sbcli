@@ -15,7 +15,7 @@ import fdb
 import pytest
 
 from simplyblock_core import fdb_client
-from simplyblock_core.db_controller import DBController
+from simplyblock_core.db_controller import DBController, Singleton
 from simplyblock_core.models.cluster import Cluster
 
 SHM = "/dev/shm"
@@ -88,6 +88,13 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     assert resource_tracker._resource_tracker._pid == tracker_before
 
 
+def _forget_the_open_database(monkeypatch):
+    """DBController is a singleton, and by the time a test runs the tier's own
+    fixtures have opened the database through it. The next ``DBController()``
+    in this test opens it again, and the one the tier holds is back after."""
+    monkeypatch.setattr(Singleton, "_instances", {})
+
+
 def test_a_client_that_changed_stops_the_process_at_the_database(monkeypatch):
     """DBController records a database it could not open as no kv_store and
     carries on. A client that would wait on files again is not that: it would
@@ -96,6 +103,7 @@ def test_a_client_that_changed_stops_the_process_at_the_database(monkeypatch):
         raise fdb_client.FdbClientChangedError("fdb.impl no longer imports multiprocessing")
 
     monkeypatch.setattr(fdb_client, "select_api_version", changed)
+    _forget_the_open_database(monkeypatch)
     with pytest.raises(fdb_client.FdbClientChangedError):
         DBController()
 
@@ -105,4 +113,5 @@ def test_a_database_that_cannot_be_opened_is_still_recorded_as_none(monkeypatch)
         raise RuntimeError("no cluster file")
 
     monkeypatch.setattr(fdb_client, "select_api_version", unreachable)
+    _forget_the_open_database(monkeypatch)
     assert DBController().kv_store is None
