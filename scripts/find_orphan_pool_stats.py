@@ -41,7 +41,7 @@ from datetime import datetime
 
 import fdb
 
-from simplyblock_core import constants
+from simplyblock_core import constants, fdb_client
 
 CHUNK_SIZE = 5000
 STATS_PREFIX = b'object/PoolStatObject/'
@@ -129,7 +129,7 @@ def main():
     if args.older_than_days is not None:
         cutoff = str(int(time.time() - args.older_than_days * 86400))
 
-    fdb.api_version(constants.KVD_DB_VERSION)
+    fdb_client.select_api_version()
     db = fdb.open(args.cluster_file)
 
     # pool_id -> counters; keys are date-ordered within a group, so the first

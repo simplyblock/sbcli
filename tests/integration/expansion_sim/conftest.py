@@ -61,6 +61,7 @@ def _ensure_real_fdb():
 
     # Rebind on modules that did `import fdb` at top level against the stub.
     for mod_name in ("simplyblock_core.db_controller",
+                     "simplyblock_core.fdb_client",
                      "simplyblock_core.utils.hublvol_reconnect"):
         mod = sys.modules.get(mod_name)
         if mod is not None and getattr(mod, "fdb", None) is not real:
@@ -116,7 +117,10 @@ def _require_fdb():
 def fdb_db():
     """Session-level real-FDB connection. Reused across tests."""
     fdb = _require_fdb()
-    fdb.api_version(730)
+    # Through the one place the version is selected, so this suite's client
+    # waits on thread semaphores as every other process's does.
+    from simplyblock_core import fdb_client
+    fdb_client.select_api_version()
     db = fdb.open(_fdb_cluster_file())
     db.options.set_transaction_timeout(10000)
     return db
