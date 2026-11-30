@@ -407,8 +407,11 @@ def main() -> None:
                 "keep_serials": sorted(utils.previous_lblk_dedicated_journal_serials()),
                 # Read before the discard as well: the devices of an existing
                 # node are not held to the selection rules that came after it.
-                "known_serials": sorted(utils.previous_lblk_serials()),
+                "known_serials": sorted(utils.remembered_lblk_serials()),
             }
+            # Kept beside the configuration, which the discard below removes
+            # and a failed generation does not write again.
+            utils.remember_lblk_serials(lblk_selection["known_serials"])
 
         _discard_previous_config()
 

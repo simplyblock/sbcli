@@ -2116,6 +2116,17 @@ def _create_jm_stack_on_raid(rpc_client, jm_nvme_bdevs, snode: StorageNode, afte
     nvme_bdev = raid_bdev
 
     jm_bdev = f"jm_{snode.get_id()}"
+    # A JM that fails to load is formatted once and resynced from its peers
+    # (wipe_on_corruption), which is right for a journal that is corrupt. With
+    # a leg missing the raid is not the device the journal was written on: the
+    # one leg that is mounted can be larger than the mirror was (three members
+    # make a leg of two and a leg of one), and a load that fails for that is
+    # not corruption. Such a restart fails as it did before, and the journal
+    # is still there for the restart that finds every member.
+    if wipe_on_corruption and missing_legs:
+        logger.warning("JM raid of %s runs without its legs %s: a JM that does not load is not "
+                       "wiped on this restart", node[:8], missing_legs)
+        wipe_on_corruption = False
     if not _create_jm_alceml_and_bdev(rpc_client, snode, cluster, alceml_name, nvme_bdev, alceml_id,
                                       jm_bdev, load=after_restart,
                                       wipe_on_corruption=wipe_on_corruption):
