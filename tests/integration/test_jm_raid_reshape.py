@@ -106,6 +106,8 @@ class Rpc:
         return {"jm_local": jm_vuid not in self.env.replicating, "remote_jm_n1": True}
 
     def _explicit_sync(self, jm_vuid):
+        if jm_vuid in self.env.failing_syncs:
+            raise RPCException("synchronisation call failed")
         self.env.synced.append((self.node_id, jm_vuid))
         return {"res": 1}
 
@@ -126,6 +128,13 @@ class Env:
         self.synced: list = []
         self.raids = {node_id: [] for node_id in NODES}
         self.leaders: dict = {}
+        # Why the JM must not be emptied, and whether waiting changes that
+        # (device_controller.jm_raid_reshape_unsafe). The nodes here are
+        # seeded without HA JM, which the cases about the other nodes'
+        # connections turn on one at a time (_ha_jm); that every journal has
+        # another online copy is taken as given unless a case says otherwise.
+        self.unsafe: tuple = ("", False)
+        self.failing_syncs: set = set()
         self.rpcs = {node_id: Rpc(self, node_id) for node_id in NODES}
 
     def node(self, index=0) -> StorageNode:
@@ -242,7 +251,12 @@ def env():
             patch.object(lvol_controller, "is_node_leader",
                          side_effect=lambda node, lvs: environment.leaders.get(lvs) == node.get_id()), \
             patch("simplyblock_core.distr_controller.send_dev_status_event"), \
+            patch.object(device_controller, "jm_raid_reshape_unsafe",
+                         side_effect=lambda node: environment.unsafe), \
+            patch.object(tasks_runner_restart.storage_events, "jm_raid_not_rebuilt") as not_rebuilt, \
+            patch.object(tasks_runner_restart.storage_events, "jm_raid_rebuild_failing") as failing, \
             patch.object(tasks_runner_restart.time, "sleep"):
+        environment.not_rebuilt_event, environment.failing_event = not_rebuilt, failing
         yield environment
 
 
@@ -618,9 +632,16 @@ def test_a_failed_build_is_retried_until_the_node_has_a_jm_again(env):
 
     task = env.drive(task_id)
 
-    assert task.status == JobSchedule.STATUS_SUSPENDED
-    assert task.retry == 1
+    # Not a retry that counts toward a ceiling: the node has no JM, and the
+    # build is repeated for as long as that is so.
+    assert task.status == JobSchedule.STATUS_RUNNING
+    assert task.retry == 0
     assert task.function_params["phase"] == "rebuild"
+    assert "no JM until it succeeds" in task.function_result
+    env.failing_event.assert_called_once()
+    task = env.drive(task_id)
+    assert (task.status, task.retry) == (JobSchedule.STATUS_RUNNING, 0)
+    env.failing_event.assert_called_once()
     node = env.node()
     # The record still names the old members: the raid still does not match.
     assert node.jm_device.jm_nvme_bdev_list == _members(4)
@@ -635,8 +656,129 @@ def test_a_failed_build_is_retried_until_the_node_has_a_jm_again(env):
     assert task.function_params["phase"] == "resync"
     assert node.jm_device.jm_nvme_bdev_list == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
     assert node.jm_device.status == JMDevice.STATUS_ONLINE
-    # The leg the failed attempt left behind was deleted, not reused.
-    assert [name for name, _, _ in _raids_built(env)].count(f"raid_jm_{NODES[0]}_l0") == 2
+    # The legs the failed attempts left behind were deleted, not reused.
+    assert [name for name, _, _ in _raids_built(env)].count(f"raid_jm_{NODES[0]}_l0") == 3
+
+
+# -- the JM is emptied only when every journal on it has another copy ---------
+
+def test_a_node_without_another_journal_copy_is_not_rebuilt(env):
+    """Review, 2026-11-30: a single-node cluster, or one without HA JM, has
+    its journal on this JM alone. The rebuild formatted it."""
+    env.set_device(0, 1, MIGRATED)
+    env.unsafe = ("HA JM is not enabled on this node (single journal copy)", True)
+
+    task = env.drive(env.queue())
+
+    assert task.status == JobSchedule.STATUS_DONE
+    assert "not rebuilt" in task.function_result
+    assert "phase" not in task.function_params
+    assert env.created == []
+    assert env.node().jm_device.jm_nvme_bdev_list == _members(4)
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
+    env.not_rebuilt_event.assert_called_once()
+
+
+def test_it_waits_while_no_other_copy_of_a_journal_is_online(env):
+    env.set_device(0, 1, MIGRATED)
+    env.unsafe = ("no remote JM of this node's journal is online", False)
+    task_id = env.queue()
+
+    _assert_untouched(env, env.drive(task_id), "no remote JM")
+
+    env.unsafe = ("", False)
+    env.run_to_done(task_id)
+    assert len(_raids_built(env)) == 2
+
+
+def test_a_rebuild_refused_after_the_stage_was_recorded_starts_from_the_checks_again(env):
+    """A precondition that fails between the checks and the rebuild left the
+    task in the rebuild stage, where the checks are not made again."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    original = device_controller.reshape_jm_raid
+
+    def _refused(node_id):
+        raise device_controller.JMReshapeNotReady("a member went away")
+
+    with patch.object(device_controller, "reshape_jm_raid", side_effect=_refused):
+        task = env.drive(task_id)
+
+    _assert_untouched(env, task, "a member went away")
+
+    # The next attempt runs the checks, and they hold the rebuild up.
+    env.set_cluster(status=Cluster.STATUS_DEGRADED)
+    _assert_untouched(env, env.drive(task_id), "cluster is")
+    env.set_cluster(status=Cluster.STATUS_ACTIVE)
+    with patch.object(device_controller, "reshape_jm_raid", side_effect=original):
+        env.run_to_done(task_id)
+    assert len(_raids_built(env)) == 2
+
+
+def test_a_jm_that_was_already_built_is_not_built_again(env):
+    """A runner that died after the build and before it recorded the stage
+    ran the rebuild again, on a JM that was being resynchronised."""
+    env.set_device(0, 1, MIGRATED)
+    members = device_controller.reshape_jm_raid(NODES[0])
+    built = len(env.created)
+
+    assert device_controller.reshape_jm_raid(NODES[0]) == members
+    assert len(env.created) == built
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
+
+
+def test_the_task_does_not_end_before_every_journal_was_synchronised(env):
+    """The leader reports an empty JM ready. A synchronisation call that
+    failed left the journal out, and three polls later the task was done."""
+    env.set_device(0, 1, MIGRATED)
+    env.failing_syncs.add(2)
+    task_id = env.queue()
+
+    for _ in range(6):
+        task = env.drive(task_id)
+
+    assert task.status == JobSchedule.STATUS_RUNNING
+    assert "LVS_2" in task.function_result
+    assert sorted(env.synced) == [(NODES[0], 1), (NODES[2], 3)]
+
+    env.failing_syncs.clear()
+    env.run_to_done(task_id)
+    assert sorted(env.synced) == ALL_SYNCED
+
+
+def test_a_task_that_ends_in_the_rebuild_stage_is_queued_again_in_it(env):
+    """Canceled or aborted with the JM down, the task left a node online
+    without a JM and nothing that would build one."""
+    env.set_device(0, 1, MIGRATED)
+    env.failing_raids.add(f"raid_jm_{NODES[0]}")
+    task_id = env.queue()
+    env.drive(task_id)
+
+    def _end(task):
+        task.canceled = True
+        task.status = JobSchedule.STATUS_DONE
+    env.db.atomic_update(env.task(task_id), _end)
+    tasks_runner_restart._abandon_task(env.task(task_id))
+
+    again = [t for t in env.reshape_tasks(0) if t.uuid != task_id]
+    assert len(again) == 1 and again[0].function_params == {"phase": "rebuild"}
+    env.failing_raids.clear()
+    env.run_to_done(again[0].uuid)
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
+    assert env.node().jm_device.jm_nvme_bdev_list == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
+
+
+def test_a_task_that_ends_before_the_rebuild_is_not_queued_again(env):
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+
+    def _end(task):
+        task.canceled = True
+        task.status = JobSchedule.STATUS_DONE
+    env.db.atomic_update(env.task(task_id), _end)
+    tasks_runner_restart._abandon_task(env.task(task_id))
+
+    assert [t.uuid for t in env.reshape_tasks(0)] == [task_id]
 
 
 def test_a_canceled_task_does_not_start_the_rebuild(env):
@@ -931,14 +1073,14 @@ def test_the_new_jm_is_built_only_once_the_other_nodes_let_go_of_the_old_one(env
     assert sorted(env.synced) == ALL_SYNCED
 
 
-def test_a_node_that_does_not_let_go_costs_a_retry_and_nothing_is_built_meanwhile(env):
+def test_a_node_that_does_not_let_go_holds_the_build_up_and_nothing_is_built_meanwhile(env):
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
     with _ha_jm(env, held={NODES[1]: 10 ** 6}) as bdev,             patch.object(device_controller, "JM_PEER_RELEASE_TIMEOUT_SEC", 0):
         task = env.drive(task_id)
 
-        assert task.status == JobSchedule.STATUS_SUSPENDED
-        assert task.retry == 1
+        assert task.status == JobSchedule.STATUS_RUNNING
+        assert task.retry == 0
         assert "still hold a connection" in task.function_result
         assert env.created == []
 

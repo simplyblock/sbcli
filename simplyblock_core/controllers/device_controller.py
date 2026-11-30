@@ -1719,6 +1719,28 @@ def jm_raid_reshape_not_ready(snode: StorageNode) -> str:
     return ""
 
 
+def jm_raid_reshape_unsafe(snode: StorageNode) -> tuple[str, bool]:
+    """Why the JM of ``snode`` must not be emptied now, or "" when it may be,
+    and whether that reason is one that waiting does not change.
+
+    A rebuild formats the JM, and the journals it holds come back from their
+    other copies. The rule for when a JM may be emptied is the one a restart
+    applies before it wipes a corrupt JM (storage_node_ops.jm_wipe_safety):
+    every journal on it has another copy on a JM that is online on an online
+    node. A node without HA JM has no other copy, and never will: its JM raid
+    is not rebuilt, it keeps the geometry it has until a restart builds one."""
+    safe, reason = storage_node_ops.jm_wipe_safety(snode)
+    if safe:
+        return "", False
+    permanent = not snode.enable_ha_jm or int(snode.ha_jm_count or 0) < 2
+    return reason, permanent
+
+
+def jm_journal_names(snode: StorageNode) -> list[str]:
+    """The LVS names of the journals the JM of ``snode`` is a copy of."""
+    return [journal["lvs"] for journal in _jm_journals(snode)]
+
+
 def reshape_jm_raid(node_id: str) -> list[str]:
     """Rebuild the JM raid of a node over the devices it has now, empty, and
     return the new member list.
@@ -1734,10 +1756,13 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     relies on those copies, so the caller rebuilds one node at a time and only
     on a cluster whose journals are all in sync.
 
-    Raises JMReshapeNotReady, before anything is touched, when the node is not
-    online, has no JM raid over its devices or a member it needs is not
-    there. Raises JMReshapeError or an RPCException once the old stack is
-    down; calling again finishes the rebuild."""
+    Raises JMReshapeNotReady, before anything is touched by this call, when
+    the node is not online, has no JM raid over its devices, a member it
+    needs is not there, or the JM is up and emptying it would lose the only
+    copy of a journal (jm_raid_reshape_unsafe). Raises JMReshapeError or an
+    RPCException once the old stack is down; calling again finishes the
+    rebuild. A call that finds the JM already built over the target members
+    returns them and builds nothing."""
     db_controller = DBController()
     snode = db_controller.get_storage_node_by_id(node_id)
     reason = jm_raid_reshape_not_ready(snode)
@@ -1746,6 +1771,22 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     target = jm_raid_target_members(snode)
     jm = snode.jm_device
     rpc_client = snode.rpc_client()
+
+    if rpc_client.bdev_get(jm.jm_bdev):
+        if list(jm.jm_nvme_bdev_list) == list(target):
+            # An earlier call built it and the caller did not get to record
+            # that (a runner that died after the build, a status write that
+            # failed). Building again would format a JM that is being, or
+            # was, resynchronised.
+            logger.info("JM raid of node %s is already built over %s", node_id, target)
+            if jm.status != JMDevice.STATUS_ONLINE:
+                set_jm_device_state(jm.get_id(), JMDevice.STATUS_ONLINE)
+            return target
+        # The JM is up and about to be emptied: the last moment to refuse.
+        # A JM that is already down is built whatever the cluster looks like.
+        reason, _ = jm_raid_reshape_unsafe(snode)
+        if reason:
+            raise JMReshapeNotReady(reason)
 
     layout = jm_raid.layout_of_record(jm.jm_nvme_bdev_list, jm.raid_bdev, jm.jm_leg_bdevs)
     logger.info("Rebuilding the JM raid of node %s: members %s -> %s (%s)",

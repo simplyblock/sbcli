@@ -411,6 +411,36 @@ def jm_corrupt_not_wiped(node, failed_at, error, reason, caused_by=ec.CAUSED_BY_
         node_id=node.get_id())
 
 
+def jm_raid_not_rebuilt(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
+    """The devices of a node changed and its JM raid was not rebuilt over
+    them, because the JM holds the only copy of a journal."""
+    ec.log_event_cluster(
+        cluster_id=node.cluster_id,
+        domain=ec.DOMAIN_CLUSTER,
+        event=ec.EVENT_STATUS_CHANGE,
+        db_object=node,
+        caused_by=caused_by,
+        event_level=EventObj.LEVEL_WARN,
+        message=(f"JM raid of node {node.get_id()} was not rebuilt over the node's current "
+                 f"devices: {reason}. It keeps the layout it has until the node is restarted"),
+        node_id=node.get_id())
+
+
+def jm_raid_rebuild_failing(node, error, caused_by=ec.CAUSED_BY_MONITOR):
+    """The rebuild of a node's JM raid took the old JM down and has not built
+    the new one: the node runs without a journal copy of its own."""
+    ec.log_event_cluster(
+        cluster_id=node.cluster_id,
+        domain=ec.DOMAIN_CLUSTER,
+        event=ec.EVENT_STATUS_CHANGE,
+        db_object=node,
+        caused_by=caused_by,
+        event_level=EventObj.LEVEL_CRITICAL,
+        message=(f"JM raid rebuild of node {node.get_id()} is failing ({error}). The node has "
+                 f"no JM of its own until it succeeds; the rebuild is repeated until it does"),
+        node_id=node.get_id())
+
+
 def node_ports_changed(node, caused_by=ec.CAUSED_BY_MONITOR):
     db_controller = DBController()
     cluster = db_controller.get_cluster_by_id(node.cluster_id)

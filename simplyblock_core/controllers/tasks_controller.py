@@ -1407,8 +1407,11 @@ def get_port_allow_tasks(cluster_id, node_id, port_number):
     return False
 
 
-def add_jm_raid_reshape_task(cluster_id, node_id):
-    return _add_task(JobSchedule.FN_JM_RAID_RESHAPE, cluster_id, node_id, "")
+def add_jm_raid_reshape_task(cluster_id, node_id, phase=""):
+    """Queue the JM raid rebuild of a node. ``phase`` continues a rebuild that
+    an earlier task left unfinished (tasks_runner_restart, "rebuild")."""
+    return _add_task(JobSchedule.FN_JM_RAID_RESHAPE, cluster_id, node_id, "",
+                     function_params={"phase": phase} if phase else None)
 
 
 def get_active_jm_raid_reshape_tasks(cluster_id):

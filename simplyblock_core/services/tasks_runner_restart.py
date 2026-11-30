@@ -4,11 +4,12 @@ from simplyblock_core import constants, db_controller, storage_node_ops, utils
 from simplyblock_core.controllers import (
     device_controller,
     health_controller,
+    storage_events,
     tasks_controller,
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.job_schedule import JobSchedule
-from simplyblock_core.models.nvme_device import NVMeDevice
+from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
 from simplyblock_core.rpc_client import RPCException
 from simplyblock_core.services.task_runner_base import (
@@ -18,6 +19,7 @@ from simplyblock_core.services.task_runner_base import (
     TaskProgress,
     TaskRetry,
     checkpoint,
+    drop_params,
     serve,
     set_result,
 )
@@ -264,8 +266,9 @@ def _jm_reshape_blocker(task, node) -> str:
     The rebuild leaves the node without a journal copy of its own until the
     resync is done, so it starts only when nothing else is in the way: every
     node online, the cluster active, no data movement or restart queued, no
-    other node being rebuilt, every journal this JM belongs to in sync, and
-    every member of the new raid present."""
+    other node being rebuilt, every journal this JM belongs to in sync and
+    held by another JM that is online (device_controller.
+    jm_raid_reshape_unsafe), and every member of the new raid present."""
     cluster = db.get_cluster_by_id(task.cluster_id)
     if cluster.status != Cluster.STATUS_ACTIVE:
         return f"cluster is {cluster.status}"
@@ -281,7 +284,17 @@ def _jm_reshape_blocker(task, node) -> str:
     pending = device_controller.jm_resync_pending(node)
     if pending:
         return f"journal not in sync: {'; '.join(pending)}"
+    unsafe, _ = device_controller.jm_raid_reshape_unsafe(node)
+    if unsafe:
+        return unsafe
     return device_controller.jm_raid_reshape_not_ready(node)
+
+
+def _jm_is_online(node_id) -> bool:
+    """Whether the node's JM is recorded online: a rebuild sets it unavailable
+    before it takes anything down."""
+    jm = db.get_storage_node_by_id(node_id).jm_device
+    return bool(jm) and jm.status == JMDevice.STATUS_ONLINE
 
 
 def task_runner_jm_reshape(task):
@@ -293,7 +306,13 @@ def task_runner_jm_reshape(task):
     is checked, nothing was touched), "rebuild" (the old JM stack is being or
     was taken down; the build is repeated until it succeeds), "resync" (the
     new JM is up; every journal it is a copy of is synchronised on its LVS
-    leader once, then polled until all of them are in sync)."""
+    leader once, then polled until all of them are in sync).
+
+    Once the old JM is down the task does not give up and cannot be canceled
+    away: a failed build is repeated on every cycle without consuming a retry,
+    and a task that ends in the "rebuild" stage is queued again in that stage
+    (_abandon_task). A node left online without a JM, by a task that ended
+    quietly, is the outcome this is written against."""
     try:
         node = db.get_storage_node_by_id(task.node_id)
     except KeyError:
@@ -308,6 +327,12 @@ def task_runner_jm_reshape(task):
         if not device_controller.jm_raid_reshape_needed(node):
             set_result(task, "JM raid already matches the node's devices")
             return
+        unsafe, permanent = device_controller.jm_raid_reshape_unsafe(node)
+        if unsafe and permanent:
+            # No other copy of the journal, and none to wait for.
+            storage_events.jm_raid_not_rebuilt(node, unsafe)
+            set_result(task, f"JM raid not rebuilt: {unsafe}")
+            return
         blocker = _jm_reshape_blocker(task, node)
         if blocker:
             raise TaskDefer(f"JM raid rebuild waits: {blocker}")
@@ -320,9 +345,18 @@ def task_runner_jm_reshape(task):
         try:
             members = device_controller.reshape_jm_raid(node.get_id())
         except device_controller.JMReshapeNotReady as e:
-            raise TaskRetry(f"JM raid rebuild not possible yet: {e}")
+            if _jm_is_online(task.node_id):
+                # Nothing was taken down. The stage is dropped with it, so
+                # that the attempt that follows checks every precondition
+                # again and not only the one that failed here.
+                drop_params(task, "phase")
+                raise TaskDefer(f"JM raid rebuild waits: {e}")
+            raise TaskProgress(f"JM raid is down and cannot be built yet: {e}")
         except (device_controller.JMReshapeError, RPCException) as e:
-            raise TaskRetry(f"JM raid rebuild failed: {e}")
+            if not task.function_params.get("down_reported"):
+                storage_events.jm_raid_rebuild_failing(node, str(e))
+                checkpoint(task, down_reported=True)
+            raise TaskProgress(f"JM raid rebuild failed, the node has no JM until it succeeds: {e}")
         task = checkpoint(task, phase="resync", members=members, ready_polls=0)
         if task is None:
             # The JM is rebuilt and online either way; only the wait is dropped.
@@ -355,6 +389,12 @@ def task_runner_jm_reshape(task):
         if task.function_params.get("ready_polls"):
             checkpoint(task, ready_polls=0)
         raise TaskProgress(f"journal resync running: {'; '.join(pending)}")
+    # "In sync" is what the leader reports for an empty JM too. A journal
+    # counts only once its explicit synchronisation was started successfully;
+    # one whose call failed is tried again on the next cycle.
+    unsynced = sorted(set(device_controller.jm_journal_names(node)) - set(synced))
+    if unsynced:
+        raise TaskProgress(f"journal synchronisation not started yet for {unsynced}")
     polls = int(task.function_params.get("ready_polls", 0)) + 1
     if polls < JM_RESHAPE_READY_POLLS:
         checkpoint(task, ready_polls=polls)
@@ -425,8 +465,21 @@ def _abandon_task(task):
     ceiling_reached = 0 <= task.max_retry <= task.retry
 
     if task.function_name == JobSchedule.FN_JM_RAID_RESHAPE:
-        # Nothing to give up on: the node keeps the JM it has, or none until
-        # its next restart builds one.
+        # A task that ends before the rebuild started leaves the node the JM
+        # it has. One that ends in the "rebuild" stage (canceled, aborted)
+        # may have taken the JM down: the rebuild is queued again in that
+        # stage, which finishes it or finds it finished.
+        if task.function_params.get("phase") != "rebuild":
+            return
+        try:
+            node = db.get_storage_node_by_id(task.node_id)
+        except KeyError:
+            return
+        if node.status == StorageNode.STATUS_REMOVED:
+            return
+        logger.warning("JM raid rebuild task %s of node %s ended in the rebuild stage; "
+                       "queueing it again", task.uuid, task.node_id)
+        tasks_controller.add_jm_raid_reshape_task(task.cluster_id, task.node_id, phase="rebuild")
         return
 
     if task.function_name == JobSchedule.FN_NODE_RESTART:
