@@ -1,0 +1,169 @@
+name: Lab maintenance - upgrade the pNFS client hosts
+run-name: "Lab maintenance | kernel upgrade | ${{ inputs.HOSTS }}"
+
+# One-shot, run by hand. pNFS only gives a client the direct data path on a
+# supported kernel (simplyblock/documentation#322: RHEL 9.6+ yes, RHEL 9.5 no),
+# and vm25/vm26 -- the only two nodes pNFS client pods run on -- are Rocky 9.5
+# on 5.14.0-503.14.1.el9_5. Every other host in this lab is already 9.6.
+#
+# While they stay on 9.5 the whole pNFS suite measures the metadata-server
+# path: run 46110609823 logged 2128 "no layout was taken" against 2 grants, at
+# 41-44s per 4 KiB append, and four cases were scored as takeover stalls that
+# were nothing of the kind. SFAM-2866 was closed not-a-bug on exactly this, and
+# SFAM-2850 cannot be retested at all until it is fixed.
+#
+# The suite cannot route around it. e2e_tests/pnfs/__init__.py: "One pod on
+# each worker ... that is the topology the feature exists for" -- pinning the
+# clients onto the 9.6 nodes would change what the tests test.
+
+on:
+  workflow_dispatch:
+    inputs:
+      HOSTS:
+        description: "Space-separated hosts to upgrade and reboot."
+        required: true
+        default: "192.168.10.165 192.168.10.166"
+      MNODES:
+        description: "Management node. Used only to share the stress lane's concurrency group, so this queues behind a running test instead of rebooting its clients."
+        required: true
+        default: "192.168.10.210"
+      SSH_USER:
+        description: "SSH user"
+        required: true
+        default: "root"
+      DRY_RUN:
+        description: "Report the current kernel and the pNFS capability check, change nothing."
+        type: boolean
+        required: false
+        default: true
+
+# Deliberately the same group as stress-run-bootstrap.yml. A reservation keeps
+# PEOPLE off these machines; it does not keep our own runs off them, and these
+# two hosts are the FIO clients of every docker lane. Sharing the group makes
+# GitHub queue this behind a running test instead of rebooting its clients out
+# from under it.
+concurrency:
+  group: simplyblock-lab-stress-${{ inputs.MNODES }}
+  cancel-in-progress: false
+
+env:
+  LABRES_CLUSTER: baremetal
+  LABRES_DURATION: "3h"
+  LABRES_DISABLE: "false"
+
+jobs:
+  upgrade:
+    name: Upgrade and verify
+    runs-on: [self-hosted]
+    timeout-minutes: 90
+    steps:
+      - name: Check out the lab reservation action
+        uses: actions/checkout@v4
+
+      - name: Reserve the lab
+        uses: ./.github/actions/lab-reservation
+        with:
+          cluster: ${{ env.LABRES_CLUSTER }}
+          duration: ${{ env.LABRES_DURATION }}
+          expect-hosts: ${{ inputs.HOSTS }}
+          disabled: ${{ env.LABRES_DISABLE }}
+        env:
+          LABRES_TOKEN: ${{ secrets.LABRES_TOKEN }}
+
+      - name: Install lab SSH key from secret
+        shell: bash
+        env:
+          LAB_SSH_PRIVATE_KEY: ${{ secrets.LAB_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          keydir="${RUNNER_TEMP:-$HOME}/sshkeys"
+          install -d -m 700 "$keydir"
+          dest="$keydir/ci_lab_key-${{ github.run_id }}"
+          if [ -z "${LAB_SSH_PRIVATE_KEY:-}" ]; then
+            echo "::error::LAB_SSH_PRIVATE_KEY is not set."
+            exit 1
+          fi
+          printf '%s' "$LAB_SSH_PRIVATE_KEY" | tr -d '\r' > "$dest"
+          printf '\n' >> "$dest"
+          chmod 600 "$dest"
+          case "$(head -1 "$dest")" in
+            ssh-*|ecdsa-*) echo "::error::that is a PUBLIC key"; rm -f "$dest"; exit 1 ;;
+            *BEGIN*) : ;;
+            *) echo "::error::no BEGIN line: the paste lost its header"; rm -f "$dest"; exit 1 ;;
+          esac
+          echo "KEY_PATH=$dest" >> "$GITHUB_ENV"
+
+      - name: Report the pNFS capability on each host
+        id: before
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -uo pipefail
+          bash .github/scripts/pnfs_client_probe.sh ${{ inputs.SSH_USER }} ${{ inputs.HOSTS }}
+
+      - name: Upgrade and reboot
+        if: ${{ inputs.DRY_RUN != true }}
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -uo pipefail
+          SB_SSH="sshpass -e ssh -i ${KEY_PATH} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20"
+          USER_AT="${{ inputs.SSH_USER }}"
+
+          for ip in ${{ inputs.HOSTS }}; do
+            echo "=============== ${ip} upgrade ==============="
+            # Rocky point releases roll forward with a plain update as long as
+            # $releasever is not pinned, so this is 9.5 -> whatever 9.x the
+            # mirror now serves. The pin and the vault repos are printed rather
+            # than assumed: either one is exactly what would make this a silent
+            # no-op, and that has to be visible.
+            ${SB_SSH} "${USER_AT}@${ip}" 'echo "--- releasever pin (empty = not pinned):"; cat /etc/dnf/vars/releasever 2>/dev/null; echo "--- repo files mentioning vault (empty = none):"; grep -rl vault /etc/yum.repos.d/ 2>/dev/null; echo "--- updating:"; sudo dnf -y update 2>&1 | tail -30'
+            if [ $? -ne 0 ]; then
+              echo "::error title=update failed::dnf update failed on ${ip}; nothing was rebooted."
+              exit 1
+            fi
+
+            echo "--- rebooting ${ip}"
+            # sudo reboot returns no status: the host is gone before it can.
+            ${SB_SSH} "${USER_AT}@${ip}" 'sudo reboot' || true
+            sleep 20
+            back=0
+            for i in $(seq 1 40); do
+              if ${SB_SSH} "${USER_AT}@${ip}" 'true' 2>/dev/null; then
+                echo "--- ${ip} answered ssh again after ~$((20 + i * 15))s"
+                back=1
+                break
+              fi
+              sleep 15
+            done
+            if [ "${back}" -ne 1 ]; then
+              echo "::error title=host did not return::${ip} never answered ssh after the reboot. It needs hands before any lane runs."
+              exit 1
+            fi
+
+            # Every lane remounts this itself, but leaving the host without it
+            # makes anything that looks at /mnt/nfs_share in the meantime wrong.
+            ${SB_SSH} "${USER_AT}@${ip}" 'mount | grep -qw /mnt/nfs_share || (sudo mkdir -p /mnt/nfs_share && sudo mount -t nfs 10.10.10.140:/srv/nfs_share /mnt/nfs_share)' || true
+          done
+
+      - name: Verify the direct path is now supported
+        if: ${{ inputs.DRY_RUN != true }}
+        shell: bash
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -uo pipefail
+          out="$(bash .github/scripts/pnfs_client_probe.sh ${{ inputs.SSH_USER }} ${{ inputs.HOSTS }})"
+          echo "${out}"
+          rc=0
+          for ip in ${{ inputs.HOSTS }}; do
+            # One YES per host, matched against that host's block.
+            if ! awk -v h="${ip}" '$0 ~ ("^=+ " h " ") {f=1; next} /^=+ /{f=0} f' <<< "${out}" \
+                 | grep -q 'nvme-eui. in module: YES'; then
+              echo "::error title=still unsupported::${ip} took the upgrade but blocklayoutdriver still carries no nvme-eui. string, so pNFS data will still route through the metadata server. The update did not reach a supported kernel -- check the releasever pin and the repo baseurls printed above."
+              rc=1
+            fi
+          done
+          exit "${rc}"
