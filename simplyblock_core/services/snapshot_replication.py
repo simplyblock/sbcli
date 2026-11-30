@@ -83,7 +83,13 @@ def _peer_for(source_lvol, cluster_id) -> PeerClient:
     """The peer client for *cluster_id*, the destination of *source_lvol*'s replication.
 
     The volume's policy target names a peer control plane when the destination
-    is on one. A target in this control plane, or a volume replicated without a
+    is on one. Without such a policy, a peer target for *cluster_id* still
+    decides: whether a cluster is reached over HTTP depends on the cluster, not
+    on the volume asking. A chain ancestor's volume is the common case (after a
+    relocate, a copy that came from the peer, whose record names no policy
+    toward it): sent in-process, the destination's half ran against this
+    control plane's records and failed on "Cluster ... not found". Only a
+    cluster no peer target names, in this control plane or replicated without a
     policy (cluster-level replication), gets the in-process client: same code,
     no HTTP.
 
@@ -94,6 +100,10 @@ def _peer_for(source_lvol, cluster_id) -> PeerClient:
     if policy is not None:
         target = db.get_replication_target_by_id(policy.target_id)
         if target.target_cluster_id == cluster_id:
+            return peer_for_target(target)
+    # Every target this control plane holds, one per destination: a handful.
+    for target in db.get_replication_targets():
+        if target.target_cluster_id == cluster_id and target.has_peer():
             return peer_for_target(target)
     return LocalPeerClient(cluster_id)
 

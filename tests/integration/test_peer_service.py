@@ -304,6 +304,22 @@ class TestRunnerPeerChoice:
         assert not isinstance(client, LocalPeerClient)
         assert client.cluster_id == PEER_CLUSTER_ID
 
+    def test_a_volume_without_a_policy_reaches_a_peer_cluster_over_http(
+            self, db, source_cluster, peer_answers):
+        """A chain ancestor's volume carries no policy toward the peer (after a
+        relocate, the copy that came from it). Its transfer's ensure_hub,
+        chain and discard must still reach the peer: in-process, the
+        destination's half read this control plane's records and failed on
+        "Cluster ... not found" (bed 2026-11-30, WordPress after a relocate)."""
+        from simplyblock_core.services import snapshot_replication as sr
+
+        rpc.add_target(SOURCE_CLUSTER_ID, "site-b", PEER_CLUSTER_ID, peer=PEER)
+
+        client = sr._peer_for(LVol(), PEER_CLUSTER_ID)
+
+        assert not isinstance(client, LocalPeerClient)
+        assert client.cluster_id == PEER_CLUSTER_ID
+
 
 def _copy(db, uuid, cluster_id=SOURCE_CLUSTER_ID, prev=""):
     snapshot = SnapShot()
