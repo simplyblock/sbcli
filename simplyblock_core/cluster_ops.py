@@ -4164,6 +4164,12 @@ def _reconcile_monitoring_args(cluster_docker) -> None:
             task_template=task_template, fetch_current_spec=True)
 
 
+# The upgrade removes these Swarm services by name, including services
+# deployed with a custom image. A service cannot start if the target image
+# lacks its runner.
+_RETIRED_SWARM_SERVICES = ("app_TasksRunnerSyncResync", "app_TasksRunnerSyncPromote")
+
+
 def update_cluster(cluster_id, mgmt_only=False, restart=False, spdk_image=None, mgmt_image=None,
                    max_subsys=None, hugepages_mem=None, **kwargs) -> None:
     cluster = db_controller.get_cluster_by_id(cluster_id)  # ensure exists
@@ -4234,6 +4240,10 @@ def update_cluster(cluster_id, mgmt_only=False, restart=False, spdk_image=None, 
         service_names = []
         image_parts = ["simplyblock-io/simplyblock:", "simplyblock/simplyblock:", "simply-block/simplyblock:"]
         for service in cluster_docker.services.list():
+            if service.name in _RETIRED_SWARM_SERVICES:
+                logger.info(f"Removing retired service {service.name}")
+                service.remove()
+                continue
             container_image=service.attrs['Spec']['Labels']['com.docker.stack.image']
             for part in image_parts:
                 if part in container_image:
@@ -4270,20 +4280,6 @@ def update_cluster(cluster_id, mgmt_only=False, restart=False, spdk_image=None, 
                 cluster_docker=cluster_docker,
                 service_name="app_TasksRunnerJCCompResume",
                 command=["simplyblock-task-runner", "tasks-runner-jc-comp"],
-                service_image=service_image)
-
-        if "app_TasksRunnerSyncResync" not in service_names:
-            utils.create_docker_service(
-                cluster_docker=cluster_docker,
-                service_name="app_TasksRunnerSyncResync",
-                command=["simplyblock-task-runner", "tasks-runner-sync-resync"],
-                service_image=service_image)
-
-        if "app_TasksRunnerSyncPromote" not in service_names:
-            utils.create_docker_service(
-                cluster_docker=cluster_docker,
-                service_name="app_TasksRunnerSyncPromote",
-                command=["simplyblock-task-runner", "tasks-runner-sync-promote"],
                 service_image=service_image)
 
         if "app_BackupService" not in service_names:

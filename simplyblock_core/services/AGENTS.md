@@ -26,8 +26,7 @@ why the task ends (`Ending`); it commits DONE together with the domain state ont
 (the task it gets is frozen, not the row to write back), falls back to `finish_done` for endings it
 does not specialise, and returns the row as committed, or None when it committed nothing. It may
 also re-arm the task by committing it non-DONE; the driver then runs it again on its next cycle. See
-the *Terminal commit* section of `task_runner_base.py`'s docstring, and the sync promote / resync
-runners for the two uses.
+the *Terminal commit* section of `task_runner_base.py`'s docstring.
 
 `tests/unit/tasks/test_retry_ceiling.py` checks this behaviourally, per runner, by driving each
 one's real loop with its work mocked to fail forever: a newly-added retry-driven runner shows up
