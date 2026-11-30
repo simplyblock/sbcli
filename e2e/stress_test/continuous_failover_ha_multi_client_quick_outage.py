@@ -656,6 +656,25 @@ class RandomRapidFailoverNoGap(RapidFioLifecycle, TestLvolHACluster):
 
     # ---------- outage flow ----------
 
+    def _boot_id(self, node_ip):
+        """The host's current boot_id, or None if it cannot be read.
+
+        /proc/sys/kernel/random/boot_id is regenerated on every boot, so a
+        change across a reboot is proof the kernel restarted -- which no
+        exit status from `sudo reboot` can give us. None on failure, and the
+        caller treats a missing reading as "cannot confirm" rather than as
+        either answer.
+        """
+        try:
+            out, _ = self.ssh_obj.exec_command(
+                node=node_ip, command="cat /proc/sys/kernel/random/boot_id",
+                timeout=30, max_retries=1)
+            return (out or "").strip() or None
+        except Exception as exc:                      # noqa: BLE001
+            self.logger.warning("[V2] could not read boot_id on %s: %s",
+                                node_ip, exc)
+            return None
+
     def _perform_outage(self):
         random.shuffle(self.sn_nodes)
         self.current_outage_node = self.sn_nodes[0]
@@ -1223,11 +1242,51 @@ class RandomRapidFailoverNoGapV2WithMigration(RandomRapidFailoverNoGap):
             # outage_types would select it, fall through the if/elif chain
             # below, and count an outage that never happened.
             self.ssh_obj.notify_outage_started([node_ip])
+            boot_id_before = self._boot_id(node_ip)
             self.ssh_obj.reboot_node(node_ip)
-            self.sbcli_utils.wait_for_storage_node_status(
-                self.current_outage_node, ["offline", "unreachable"],
-                timeout=900
-            )
+            try:
+                self.sbcli_utils.wait_for_storage_node_status(
+                    self.current_outage_node, ["offline", "unreachable"],
+                    timeout=900
+                )
+            except TimeoutError:
+                # A reboot the control plane never saw is not a failed test.
+                # Run 46371930918 died here on outage 24 after 3h43m: vm201
+                # was rebooted at 11:01:45, the host answered ssh again 28s
+                # later, SPDK was serving 6 bdevs by 11:04:53, and the
+                # StorageNodeMonitor logged every check True for the 145
+                # cycles that followed. It had seen the gap -- Connection
+                # refused on :5000 and :4420 between 11:02:22 and 11:03:48 --
+                # and correctly declined to condemn a node that came back.
+                # The wait then spent its whole budget on a status the
+                # cluster was never going to publish and failed a healthy
+                # four-node cluster.
+                #
+                # So the reboot is confirmed by the host, not by the
+                # cluster's opinion of it. A changed boot_id means the kernel
+                # came up again, which is the thing this outage asked for;
+                # the outage was simply shorter than the monitor's tolerance.
+                # An UNCHANGED boot_id is the real failure -- `sudo reboot`
+                # returns no status, so a reboot that never happened looks
+                # exactly like one that did until you check this.
+                boot_id_after = self._boot_id(node_ip)
+                if boot_id_before and boot_id_after and boot_id_before != boot_id_after:
+                    self.logger.warning(
+                        "[V2] %s rebooted (boot_id %s -> %s) but never left "
+                        "'online': it returned before the control plane's "
+                        "failure tolerance elapsed. The outage happened and "
+                        "drove no state transition, so this iteration "
+                        "exercised no failover. Continuing.",
+                        node_ip, boot_id_before[:8], boot_id_after[:8])
+                else:
+                    raise AssertionError(
+                        f"[V2] {node_ip} never left 'online' and its boot_id "
+                        f"did not change ({boot_id_before} -> "
+                        f"{boot_id_after}), so the host did not reboot. "
+                        f"`sudo reboot` reports no status, so a refused or "
+                        f"lost reboot is indistinguishable from a successful "
+                        f"one without this check."
+                    )
 
         elif outage_type == "interface_full_network_interrupt":
             if not self.k8s_test and node_ip in self.container_nodes:
