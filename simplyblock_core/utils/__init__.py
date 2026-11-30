@@ -2576,9 +2576,55 @@ def lblk_journal_raid_member_bdev(lblk_entries, data_serial) -> str:
     return ""
 
 
+def _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials=()):
+    """Refuse a selection that names whole disks and partitions together, or
+    two partitions of one drive.
+
+    - Whole disks and partitions are two ways to hand storage over, and a host
+      uses one of them: a selection of both is one nobody reviewed as a whole.
+    - Two partitions of one drive are lost together, but everything that
+      places data and builds the journal mirror counts each device as a
+      failure unit of its own. The journal and the data partition of an
+      earlier split (split_partition_for_journal) are the one partition that
+      was selected, and count as one.
+
+    A selection made of the devices an existing node configuration of this
+    host already carries (``known_serials``) is not refused: a configure runs
+    again at every start of a storage node pod, and a node added before these
+    rules keeps the devices it has."""
+    known = set(known_serials or ())
+
+    def _is_known(dev):
+        parts = split_disks.get(dev["name"]) or (dev,)
+        return any(s in known for part in parts
+                   for s in (part.get("serial"), part.get("legacy_serial")) if s)
+
+    if selected and all(_is_known(dev) for dev in selected):
+        return
+    disks = sorted(d["name"] for d in selected if d.get("type") == "disk")
+    parts = [d for d in selected if d.get("type") == "part"]
+    if disks and parts:
+        raise ValueError(
+            f"selection names whole disks {disks} and partitions "
+            f"{sorted(d['name'] for d in parts)}; a host hands over whole disks or "
+            f"partitions, never both")
+    by_drive: dict = {}
+    for part in parts:
+        pair = node_utils.split_partition_partner(part, devices)
+        unit = pair[0]["name"] if pair else part["name"]
+        by_drive.setdefault(part.get("parent_name", ""), set()).add(unit)
+    shared = {drive: sorted(units) for drive, units in by_drive.items()
+              if drive and len(units) > 1}
+    if shared:
+        raise ValueError(
+            f"selection names more than one partition of the same drive: {shared}; "
+            f"the partitions of a drive are lost together, select one per drive")
+
+
 def detect_lblk_devices(include_names=None, exclude_names=None,
                         include_serials=None, force_format=False,
-                        min_units=constants.LBLK_MIN_DEVICES_PER_NODE):
+                        min_units=constants.LBLK_MIN_DEVICES_PER_NODE,
+                        known_serials=None):
     """Local-host block-device detection for `sn configure --lblk`.
     Returns ``{name: config_entry}`` where config_entry is the shape stored
     in the node config file's ``lblk_devices`` list.
@@ -2601,7 +2647,12 @@ def detect_lblk_devices(include_names=None, exclude_names=None,
 
     ``min_units`` is the number of selected units below which the selection
     is refused. A caller that splits devices into journal and data
-    partitions afterwards passes 1 and checks the result itself."""
+    partitions afterwards passes 1 and checks the result itself.
+
+    A selection of whole disks together with partitions, or of two partitions
+    of one drive, is refused, unless it is the one an existing node of this
+    host runs on (``known_serials``, see
+    _refuse_mixed_or_shared_drive_selection)."""
     devices = node_utils.get_block_devices_info()
     split_disks = _journal_split_disks(devices)
     taken: set = set()
@@ -2622,6 +2673,7 @@ def detect_lblk_devices(include_names=None, exclude_names=None,
         include_serials=include_serials, force_format=force_format)
     for dev, reason in rejected:
         logger.debug(f"block device {dev['name']} skipped: {reason}")
+    _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials)
     requested = set(include_names or [])
     result = {}
     for dev in selected:
@@ -2864,16 +2916,38 @@ def previous_lblk_dedicated_journal_serials(config_paths=None) -> set:
     """Serials of the whole disks that an existing node configuration of this
     host runs with a dedicated journal device.
 
-    Such a node keeps the journal on the smallest of its disks, chosen at
-    add-node, and its config carries whole disks only and no journal-flagged
-    entry. After the first add-node every one of those disks holds data, so
-    none of them may ever be partitioned for a journal split, whatever the
-    default layout of a later configure is. The configuration is read from
-    the node config file and its read-only copy, which a configure discards
-    and rewrites; the caller reads them before the discard."""
+    Such a node keeps the journal on the smallest of its devices, chosen at
+    add-node, and its config carries no journal-flagged entry. After the
+    first add-node every one of those devices holds data, so none of them may
+    ever be split for a journal, whatever the default layout of a later
+    configure is. The configuration is read from the node config file and its
+    read-only copy, which a configure discards and rewrites; the caller reads
+    them before the discard."""
     serials: set = set()
+    for entries in _previous_lblk_node_entries(config_paths):
+        if any(e.get("journal") for e in entries):
+            continue
+        serials.update(e["serial"] for e in entries if e.get("serial"))
+    return serials
+
+
+def previous_lblk_serials(config_paths=None) -> set:
+    """Every serial the lblk devices of an existing node configuration of this
+    host answer to (lblk_device_serials). Read before the configure discards
+    the configuration, like previous_lblk_dedicated_journal_serials."""
+    serials: set = set()
+    for entries in _previous_lblk_node_entries(config_paths):
+        serials |= lblk_device_serials(entries)
+    return serials
+
+
+def _previous_lblk_node_entries(config_paths=None):
+    """The ``lblk_devices`` list of every node in the node config file and
+    its read-only copy that has one. A file that is missing or unreadable
+    carries no node."""
     paths = config_paths or (constants.NODES_CONFIG_FILE,
                              f"{constants.NODES_CONFIG_FILE}_read_only")
+    found = []
     for path in paths:
         try:
             with open(path) as handle:
@@ -2882,12 +2956,9 @@ def previous_lblk_dedicated_journal_serials(config_paths=None) -> set:
             continue
         for node in (config or {}).get("nodes", []) or []:
             entries = node.get("lblk_devices") or []
-            if not entries:
-                continue
-            if any(e.get("journal") or e.get("type") == "part" for e in entries):
-                continue
-            serials.update(e["serial"] for e in entries if e.get("serial"))
-    return serials
+            if entries:
+                found.append(entries)
+    return found
 
 
 def lblk_journal_only_layout(lblk_entries, socket=0):
@@ -2928,11 +2999,12 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
       before the journal raid, whose other devices hold data from their first
       block on.
 
-    A node of whole disks keeps a dedicated journal device instead -- the
-    smallest disk, chosen at add-node -- when that was asked for
-    (``journal_device``), when one of its disks belongs to an existing node
-    that runs that layout (``keep_serials``), or when one of its disks
-    carries simplyblock data or cannot be read. A disk is never partitioned
+    A node keeps a dedicated journal device instead -- its smallest disk or
+    partition, chosen at add-node and used whole -- when that was asked for
+    (``journal_device``) or when one of its devices belongs to an existing
+    node that runs that layout (``keep_serials``). A node of whole disks also
+    keeps one when one of its disks carries simplyblock data or cannot be
+    read. A disk is never partitioned
     when it might hold data: a configure runs again at every start of a
     storage node pod, and the data of an existing node starts at the first
     block of its disks, invisible to blkid.
@@ -2967,6 +3039,14 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
         return split_lblk_journal_raid(lblk_entries, member_bytes, names=unsplit)
 
     mirrored = len(lblk_entries) >= 2
+    if journal_device:
+        logger.info(f"devices {sorted(lblk_entries)}: dedicated journal device requested")
+        return lblk_entries
+    kept = sorted(n for n, e in lblk_entries.items() if e.get("serial") in set(keep_serials))
+    if kept:
+        logger.info(f"devices {kept} belong to an existing node with a dedicated journal "
+                    f"device; keeping that layout")
+        return lblk_entries
     if any(e.get("type") == "part" for e in lblk_entries.values()):
         for name, entry in lblk_entries.items():
             if not (mirrored or entry.get("type") == "part"):
@@ -2980,14 +3060,6 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
             return split_lblk_journal_raid(lblk_entries, lblk_journal_raid_member_size(
                 [e["size"] for e in lblk_entries.values()], jm_percent=jm_percent))
         return split_lblk_journal_partition(lblk_entries, jm_percent=jm_percent)
-    if journal_device:
-        logger.info(f"devices {sorted(lblk_entries)}: dedicated journal device requested")
-        return lblk_entries
-    kept = sorted(n for n, e in lblk_entries.items() if e.get("serial") in set(keep_serials))
-    if kept:
-        logger.info(f"devices {kept} belong to an existing node with a dedicated journal "
-                    f"device; keeping that layout")
-        return lblk_entries
     in_use = sorted(n for n in lblk_entries
                     if node_utils.simplyblock_data_signature(n) is not False)
     if in_use:
@@ -3498,7 +3570,10 @@ def generate_configs(max_lvol, max_prov, sockets_to_use, nodes_per_socket, pci_a
                 include_names=lblk_selection.get("names"),
                 exclude_names=lblk_selection.get("names_exclude"),
                 include_serials=lblk_selection.get("serials"),
-                force_format=force, min_units=1)
+                force_format=force, min_units=1,
+                known_serials=(previous_lblk_serials()
+                               if lblk_selection.get("known_serials") is None
+                               else lblk_selection["known_serials"]))
         except ValueError as e:
             logger.error(str(e))
             return False, False

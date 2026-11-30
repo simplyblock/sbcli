@@ -196,10 +196,13 @@ class TestDetectLblkDevices(unittest.TestCase):
         part = _blk("sdc1", dtype="part", serial="S2-part-uuid1", size=42, numa=0)
         part["partuuid"] = "uuid1"
         part["parent_serial"] = "S2"
-        devs = [_blk("sdb", serial="S1", size=42), part]
+        other = _blk("sdb1", dtype="part", serial="S1-part-uuid2", size=42, numa=0)
+        other["partuuid"] = "uuid2"
+        other["parent_serial"] = "S1"
+        devs = [other, part]
         with patch.object(utils.node_utils, "get_block_devices_info", return_value=devs):
             result = utils.detect_lblk_devices(
-                include_names=[_by_id("sdb"), _by_id("sdc1")])
+                include_names=[_by_id("sdb1"), _by_id("sdc1")])
         self.assertEqual(result["sdc1"]["type"], "part")
         self.assertEqual(result["sdc1"]["partuuid"], "uuid1")
         self.assertEqual(result["sdc1"]["parent_serial"], "S2")

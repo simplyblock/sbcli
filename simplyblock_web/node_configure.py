@@ -234,9 +234,10 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         '--lblk-journal-device',
-        help='With --lblk and whole disks: dedicate each node\'s smallest disk to the '
-             'journal instead of partitioning every disk into a journal partition and a '
-             'data partition (the default). Needs at least two disks per node',
+        help='With --lblk: dedicate each node\'s smallest disk or partition to the '
+             'journal, used whole, instead of splitting every device into a journal '
+             'partition and a data partition (the default). Needs at least two devices '
+             'per node',
         action='store_true',
         dest='lblk_journal_device',
     )
@@ -404,6 +405,9 @@ def main() -> None:
                 # Read before the discard below: the disks of an existing node
                 # with a dedicated journal device are never partitioned.
                 "keep_serials": sorted(utils.previous_lblk_dedicated_journal_serials()),
+                # Read before the discard as well: the devices of an existing
+                # node are not held to the selection rules that came after it.
+                "known_serials": sorted(utils.previous_lblk_serials()),
             }
 
         _discard_previous_config()
