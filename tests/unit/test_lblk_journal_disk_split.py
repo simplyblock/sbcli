@@ -4,7 +4,7 @@ By default every lblk storage node gets its journal from its own devices
 instead of a dedicated journal device: a node of several devices from a
 journal partition of the same size on each of them, mirrored (RAID 0+1), a
 node of a single device from one journal partition of it;
---lblk-journal-device keeps a dedicated device, a whole disk or a partition:
+--lblk-journal-device keeps the dedicated device for whole disks:
 
   - lblk_node_journal_layout: the default, the opt-out, and the safety
     rules that never partition a disk of an existing node.
@@ -183,14 +183,14 @@ class TestNodeJournalLayout(unittest.TestCase):
         self.assertEqual(result, entries)
         self.assertEqual(disk_calls, [])
 
-    def test_partitions_are_not_split_with_opt_out(self):
-        # The smallest partition becomes the journal at add-node, used whole.
+    def test_partitions_alone_are_refused_with_opt_out(self):
+        # A partition is never the dedicated journal device: it is the one
+        # whole disk selected beside the partitions.
         entries = {"sdb1": _entry("sdb1", 100 * GIB, type="part"),
                    "sdc1": _entry("sdc1", 100 * GIB, type="part")}
-        result, disk_calls, part_calls = self._layout(entries, journal_device=True)
-        self.assertEqual(result, entries)
+        with self.assertRaises(ValueError):
+            self._layout(entries, journal_device=True)
         self.assertEqual(self.raid_calls, [])
-        self.assertEqual((disk_calls, part_calls), ([], []))
 
     def test_empty(self):
         self.assertEqual(self._layout({})[0], {})

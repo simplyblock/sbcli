@@ -7,9 +7,9 @@ Covered:
   - neither refusal applies to the devices an existing node of the host
     already runs on (a configure runs again at every pod start);
   - previous_lblk_serials: those devices, read from the node config file;
-  - lblk_node_journal_layout with --lblk-journal-device on partitions: none
-    is split, the smallest becomes the journal at add-node;
-  - a node of partitions that runs that layout keeps it on a later configure.
+  - --lblk-journal-device on a node of partitions: the journal is the one
+    whole disk selected beside them, the only whole disk such a selection
+    may name; a partition is never the dedicated journal device.
 """
 
 import json
@@ -71,6 +71,12 @@ class TestWholeDisksOrPartitions(unittest.TestCase):
     def test_whole_disks_alone_are_taken(self):
         devices = [_disk("sdb"), _disk("sdc")]
         self.assertEqual(sorted(_detect(devices, ["sdb", "sdc"])), ["sdb", "sdc"])
+
+    def test_a_journal_disk_beside_partitions_is_taken(self):
+        devices = [_disk("sdb", size=20 * GIB), _disk("sdc", parts=True), _part("sdc1", "sdc"),
+                   _disk("sdd", parts=True), _part("sdd1", "sdd")]
+        result = _detect(devices, ["sdb", "sdc1", "sdd1"], journal_device=True)
+        self.assertEqual(sorted(result), ["sdb", "sdc1", "sdd1"])
 
     def test_one_partition_of_each_drive_is_taken(self):
         devices = [_disk("sdb", parts=True), _part("sdb1", "sdb"),
@@ -149,9 +155,9 @@ class TestDevicesOfAnExistingNodeAreKept(unittest.TestCase):
         self.assertEqual(serials, {"SYN-1", "SER-sdb-part-uuid-1", "SER-sdc"})
 
 
-class TestDedicatedJournalDeviceOnPartitions(unittest.TestCase):
+class TestDedicatedJournalDeviceBesidePartitions(unittest.TestCase):
 
-    def _layout(self, entries, signatures=None, **kwargs):
+    def _layout(self, entries, **kwargs):
         calls = []
 
         def split(name):
@@ -163,49 +169,55 @@ class TestDedicatedJournalDeviceOnPartitions(unittest.TestCase):
         with patch.object(utils, "split_lblk_journal_disk", side_effect=split("disk")), \
                 patch.object(utils, "split_lblk_journal_partition", side_effect=split("part")), \
                 patch.object(utils, "split_lblk_journal_raid", side_effect=split("raid")), \
-                patch.object(utils.node_utils, "simplyblock_data_signature",
-                             side_effect=lambda n: (signatures or {}).get(n, False)):
+                patch.object(utils.node_utils, "simplyblock_data_signature", return_value=False):
             return utils.lblk_node_journal_layout(entries, **kwargs), calls
 
     @staticmethod
-    def _entries():
-        return {name: {"name": name, "serial": f"SER-{name}", "size": size, "numa": 0,
-                       "type": "part", "partuuid": f"uuid-{name}", "parent_serial": f"SER-{name[:3]}"}
-                for name, size in (("sdb1", 100 * GIB), ("sdc1", 20 * GIB), ("sdd1", 100 * GIB))}
+    def _entries(*disks):
+        entries = {name: {"name": name, "serial": f"SER-{name}", "size": 100 * GIB, "numa": 0,
+                          "type": "part", "partuuid": f"uuid-{name}",
+                          "parent_serial": f"SER-{name[:3]}"}
+                   for name in ("sdb1", "sdc1")}
+        for name, size in disks:
+            entries[name] = {"name": name, "serial": f"SER-{name}", "size": size, "numa": 0}
+        return entries
 
     def test_partitions_are_split_by_default(self):
         _, calls = self._layout(self._entries())
         self.assertEqual(calls, ["raid"])
 
-    def test_no_partition_is_split_when_a_journal_device_is_asked_for(self):
-        entries = self._entries()
+    def test_the_whole_disk_is_the_journal_and_no_partition_is_split(self):
+        result, calls = self._layout(self._entries(("sdd", 20 * GIB)), journal_device=True)
+        self.assertEqual(calls, [])
+        self.assertEqual([n for n, e in result.items() if e.get("journal")], ["sdd"])
+        self.assertNotIn("journal_raid", result["sdd"])
+        self.assertEqual(sorted(result), ["sdb1", "sdc1", "sdd"])
+
+    def test_a_disk_as_large_as_the_smallest_partition_is_taken(self):
+        result, _ = self._layout(self._entries(("sdd", 100 * GIB)), journal_device=True)
+        self.assertTrue(result["sdd"]["journal"])
+
+    def test_a_partition_is_never_the_dedicated_journal_device(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._layout(self._entries(), journal_device=True)
+        self.assertIn("one whole disk", str(ctx.exception))
+
+    def test_two_whole_disks_beside_partitions_are_refused(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._layout(self._entries(("sdd", 20 * GIB), ("sde", 20 * GIB)), journal_device=True)
+        self.assertIn("one whole disk", str(ctx.exception))
+
+    def test_a_journal_disk_larger_than_a_partition_is_refused(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._layout(self._entries(("sdd", 200 * GIB)), journal_device=True)
+        self.assertIn("smallest device", str(ctx.exception))
+
+    def test_whole_disks_alone_keep_the_smallest_disk_layout(self):
+        entries = {name: {"name": name, "serial": f"SER-{name}", "size": size, "numa": 0}
+                   for name, size in (("sdb", 100 * GIB), ("sdc", 20 * GIB))}
         result, calls = self._layout(entries, journal_device=True)
         self.assertEqual(calls, [])
         self.assertEqual(result, entries)
-        self.assertFalse(any(e.get("journal") for e in result.values()))
-
-    def test_a_node_that_runs_that_layout_keeps_it_without_the_flag(self):
-        # After add-node its partitions carry data: a later configure that
-        # lost the flag neither splits them nor refuses them for the data.
-        entries = self._entries()
-        result, calls = self._layout(
-            entries, keep_serials={"SER-sdb1"},
-            signatures={"sdb1": True, "sdc1": True, "sdd1": True})
-        self.assertEqual(calls, [])
-        self.assertEqual(result, entries)
-
-    def test_the_layout_of_a_partition_node_is_read_from_the_node_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "nodes.json")
-            with open(path, "w") as handle:
-                json.dump({"nodes": [
-                    {"lblk_devices": list(self._entries().values())},
-                    {"lblk_devices": [
-                        {"name": "sde1", "serial": "SER-sde1", "type": "part", "journal": True},
-                        {"name": "sde2", "serial": "SER-sde2", "type": "part"}]},
-                ]}, handle)
-            serials = utils.previous_lblk_dedicated_journal_serials([path])
-        self.assertEqual(serials, {"SER-sdb1", "SER-sdc1", "SER-sdd1"})
 
 
 if __name__ == "__main__":
