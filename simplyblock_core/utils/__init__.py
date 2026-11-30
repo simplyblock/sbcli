@@ -2576,12 +2576,16 @@ def lblk_journal_raid_member_bdev(lblk_entries, data_serial) -> str:
     return ""
 
 
-def _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials=()):
+def _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials=(),
+                                            journal_device=False):
     """Refuse a selection that names whole disks and partitions together, or
     two partitions of one drive.
 
     - Whole disks and partitions are two ways to hand storage over, and a host
       uses one of them: a selection of both is one nobody reviewed as a whole.
+      The exception is a dedicated journal device (``journal_device``): it is
+      a whole disk, also beside partitions. That each node gets exactly one
+      is checked when the devices are dealt (lblk_node_journal_layout).
     - Two partitions of one drive are lost together, but everything that
       places data and builds the journal mirror counts each device as a
       failure unit of its own. The journal and the data partition of an
@@ -2603,11 +2607,12 @@ def _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, know
         return
     disks = sorted(d["name"] for d in selected if d.get("type") == "disk")
     parts = [d for d in selected if d.get("type") == "part"]
-    if disks and parts:
+    if disks and parts and not journal_device:
         raise ValueError(
             f"selection names whole disks {disks} and partitions "
             f"{sorted(d['name'] for d in parts)}; a host hands over whole disks or "
-            f"partitions, never both")
+            f"partitions, never both (but for the one journal disk of "
+            f"--lblk-journal-device)")
     by_drive: dict = {}
     for part in parts:
         pair = node_utils.split_partition_partner(part, devices)
@@ -2624,7 +2629,7 @@ def _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, know
 def detect_lblk_devices(include_names=None, exclude_names=None,
                         include_serials=None, force_format=False,
                         min_units=constants.LBLK_MIN_DEVICES_PER_NODE,
-                        known_serials=None):
+                        known_serials=None, journal_device=False):
     """Local-host block-device detection for `sn configure --lblk`.
     Returns ``{name: config_entry}`` where config_entry is the shape stored
     in the node config file's ``lblk_devices`` list.
@@ -2652,7 +2657,8 @@ def detect_lblk_devices(include_names=None, exclude_names=None,
     A selection of whole disks together with partitions, or of two partitions
     of one drive, is refused, unless it is the one an existing node of this
     host runs on (``known_serials``, see
-    _refuse_mixed_or_shared_drive_selection)."""
+    _refuse_mixed_or_shared_drive_selection). With ``journal_device`` whole
+    disks may be named beside partitions: the dedicated journal devices."""
     devices = node_utils.get_block_devices_info()
     split_disks = _journal_split_disks(devices)
     taken: set = set()
@@ -2673,7 +2679,8 @@ def detect_lblk_devices(include_names=None, exclude_names=None,
         include_serials=include_serials, force_format=force_format)
     for dev, reason in rejected:
         logger.debug(f"block device {dev['name']} skipped: {reason}")
-    _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials)
+    _refuse_mixed_or_shared_drive_selection(selected, split_disks, devices, known_serials,
+                                            journal_device=journal_device)
     requested = set(include_names or [])
     result = {}
     for dev in selected:
@@ -2916,16 +2923,16 @@ def previous_lblk_dedicated_journal_serials(config_paths=None) -> set:
     """Serials of the whole disks that an existing node configuration of this
     host runs with a dedicated journal device.
 
-    Such a node keeps the journal on the smallest of its devices, chosen at
-    add-node, and its config carries no journal-flagged entry. After the
-    first add-node every one of those devices holds data, so none of them may
-    ever be split for a journal, whatever the default layout of a later
-    configure is. The configuration is read from the node config file and its
-    read-only copy, which a configure discards and rewrites; the caller reads
-    them before the discard."""
+    Such a node keeps the journal on the smallest of its disks, chosen at
+    add-node, and its config carries whole disks only and no journal-flagged
+    entry. After the first add-node every one of those disks holds data, so
+    none of them may ever be partitioned for a journal split, whatever the
+    default layout of a later configure is. The configuration is read from
+    the node config file and its read-only copy, which a configure discards
+    and rewrites; the caller reads them before the discard."""
     serials: set = set()
     for entries in _previous_lblk_node_entries(config_paths):
-        if any(e.get("journal") for e in entries):
+        if any(e.get("journal") or e.get("type") == "part" for e in entries):
             continue
         serials.update(e["serial"] for e in entries if e.get("serial"))
     return serials
@@ -3000,12 +3007,13 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
       before the journal raid, whose other devices hold data from their first
       block on.
 
-    A node keeps a dedicated journal device instead -- its smallest disk or
-    partition, chosen at add-node and used whole -- when that was asked for
-    (``journal_device``) or when one of its devices belongs to an existing
-    node that runs that layout (``keep_serials``). A node of whole disks also
-    keeps one when one of its disks carries simplyblock data or cannot be
-    read. A disk is never partitioned
+    A node of whole disks keeps a dedicated journal device instead -- the
+    smallest disk, chosen at add-node -- when that was asked for
+    (``journal_device``), when one of its disks belongs to an existing node
+    that runs that layout (``keep_serials``), or when one of its disks
+    carries simplyblock data or cannot be read. A node of partitions that was
+    asked for one takes it from the one whole disk selected beside them
+    (_journal_disk_beside_partitions). A disk is never partitioned
     when it might hold data: a configure runs again at every start of a
     storage node pod, and the data of an existing node starts at the first
     block of its disks, invisible to blkid.
@@ -3040,15 +3048,10 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
         return split_lblk_journal_raid(lblk_entries, member_bytes, names=unsplit)
 
     mirrored = len(lblk_entries) >= 2
-    if journal_device:
-        logger.info(f"devices {sorted(lblk_entries)}: dedicated journal device requested")
-        return lblk_entries
-    kept = sorted(n for n, e in lblk_entries.items() if e.get("serial") in set(keep_serials))
-    if kept:
-        logger.info(f"devices {kept} belong to an existing node with a dedicated journal "
-                    f"device; keeping that layout")
-        return lblk_entries
-    if any(e.get("type") == "part" for e in lblk_entries.values()):
+    partitions = {n: e for n, e in lblk_entries.items() if e.get("type") == "part"}
+    if partitions and journal_device:
+        return _journal_disk_beside_partitions(lblk_entries, partitions)
+    if partitions:
         for name, entry in lblk_entries.items():
             if not (mirrored or entry.get("type") == "part"):
                 continue
@@ -3061,6 +3064,14 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
             return split_lblk_journal_raid(lblk_entries, lblk_journal_raid_member_size(
                 [e["size"] for e in lblk_entries.values()], jm_percent=jm_percent))
         return split_lblk_journal_partition(lblk_entries, jm_percent=jm_percent)
+    if journal_device:
+        logger.info(f"devices {sorted(lblk_entries)}: dedicated journal device requested")
+        return lblk_entries
+    kept = sorted(n for n, e in lblk_entries.items() if e.get("serial") in set(keep_serials))
+    if kept:
+        logger.info(f"devices {kept} belong to an existing node with a dedicated journal "
+                    f"device; keeping that layout")
+        return lblk_entries
     in_use = sorted(n for n in lblk_entries
                     if node_utils.simplyblock_data_signature(n) is not False)
     if in_use:
@@ -3074,6 +3085,38 @@ def lblk_node_journal_layout(lblk_entries, jm_percent=3, journal_device=False,
         return split_lblk_journal_raid(lblk_entries, lblk_journal_raid_member_size(
             [e["size"] for e in lblk_entries.values()], jm_percent=jm_percent))
     return split_lblk_journal_disk(lblk_entries, jm_percent=jm_percent)
+
+
+def _journal_disk_beside_partitions(lblk_entries, partitions):
+    """The devices of a node of partitions with a dedicated journal device:
+    the one whole disk selected beside the partitions, flagged ``journal``
+    and used whole. No partition is split and none carries the journal.
+
+    A dedicated journal device is a device of its own, so that the journal is
+    not lost with a drive that also holds data; a partition is not one. The
+    disk is the only whole disk a selection of partitions may name
+    (_refuse_mixed_or_shared_drive_selection), and it must not be larger than
+    the smallest partition: the journal needs a fraction of the capacity, and
+    a larger disk beside the partitions is a data disk named by mistake.
+    Raises ValueError otherwise."""
+    disks = sorted(n for n in lblk_entries if n not in partitions)
+    if len(disks) != 1:
+        raise ValueError(
+            f"a dedicated journal device beside partitions is one whole disk; the node's "
+            f"devices {sorted(lblk_entries)} name {len(disks)} whole disk(s) {disks}. Select "
+            f"one whole disk for the journal next to the partitions, or leave out "
+            f"--lblk-journal-device to carve the journal from the partitions")
+    disk = disks[0]
+    smallest = min(partitions, key=lambda n: partitions[n]["size"])
+    if lblk_entries[disk]["size"] > partitions[smallest]["size"]:
+        raise ValueError(
+            f"the journal disk {disk} ({lblk_entries[disk]['size']} bytes) is larger than "
+            f"the partition {smallest} ({partitions[smallest]['size']} bytes); the dedicated "
+            f"journal device is the smallest device of the node")
+    logger.info(f"devices {sorted(lblk_entries)}: whole disk {disk} is the dedicated journal "
+                f"device beside the partitions")
+    return {name: dict(entry, journal=True) if name == disk else entry
+            for name, entry in lblk_entries.items()}
 
 
 def node_config_device_count(node) -> int:
@@ -3572,6 +3615,7 @@ def generate_configs(max_lvol, max_prov, sockets_to_use, nodes_per_socket, pci_a
                 exclude_names=lblk_selection.get("names_exclude"),
                 include_serials=lblk_selection.get("serials"),
                 force_format=force, min_units=1,
+                journal_device=bool(lblk_selection.get("journal_device")),
                 known_serials=(previous_lblk_serials()
                                if lblk_selection.get("known_serials") is None
                                else lblk_selection["known_serials"]))

@@ -234,10 +234,10 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         '--lblk-journal-device',
-        help='With --lblk: dedicate each node\'s smallest disk or partition to the '
-             'journal, used whole, instead of splitting every device into a journal '
-             'partition and a data partition (the default). Needs at least two devices '
-             'per node',
+        help='With --lblk: dedicate a whole disk of each node to the journal instead of '
+             'splitting every device into a journal partition and a data partition (the '
+             'default). On a node of whole disks it is the smallest disk; on a node of '
+             'partitions it is the one whole disk selected beside them',
         action='store_true',
         dest='lblk_journal_device',
     )

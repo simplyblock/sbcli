@@ -93,7 +93,7 @@ commands:
             type: str
             default: ""
           - name: "--lblk"
-            help: "Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: every selected partition is split in two, and every whole disk is partitioned, into a journal partition and a data partition. The journal partitions of a node are all the same size and are mirrored (RAID 0+1), so the journal survives the loss of a device; --jm-percent of the node's capacity is the journal the node can use. A node of a single device carries one journal partition. A device that carries simplyblock data is never partitioned; a node on such disks keeps the journal layout it has. Use --lblk-journal-device for a dedicated journal device. A selection names whole disks or partitions, never both, and at most one partition of a drive. Minimum 2 partitions or SSDs per node, or a single whole disk."
+            help: "Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: every selected partition is split in two, and every whole disk is partitioned, into a journal partition and a data partition. The journal partitions of a node are all the same size and are mirrored (RAID 0+1), so the journal survives the loss of a device; --jm-percent of the node's capacity is the journal the node can use. A node of a single device carries one journal partition. A device that carries simplyblock data is never partitioned; a node on such disks keeps the journal layout it has. Use --lblk-journal-device for a dedicated journal device. A selection names whole disks or partitions, never both (but for that journal disk), and at most one partition of a drive. Minimum 2 partitions or SSDs per node, or a single whole disk."
             dest: lblk
             type: bool
             action: store_true
@@ -126,7 +126,7 @@ commands:
             type: bool
             action: store_true
           - name: "--lblk-journal-device"
-            help: "With --lblk: dedicate each node's smallest disk or partition to the journal, used whole, instead of splitting every device into a journal partition and a data partition (the default). Needs at least two devices per node."
+            help: "With --lblk: dedicate a whole disk of each node to the journal instead of splitting every device into a journal partition and a data partition (the default). On a node of whole disks it is the smallest disk, and the node needs at least two. On a node of partitions it is the one whole disk selected beside them, which must not be larger than the smallest partition; a partition is never the dedicated journal device."
             dest: lblk_journal_device
             type: bool
             action: store_true
