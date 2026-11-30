@@ -4,7 +4,7 @@ By default every lblk storage node gets its journal from its own devices
 instead of a dedicated journal device: a node of several devices from a
 journal partition of the same size on each of them, mirrored (RAID 0+1), a
 node of a single device from one journal partition of it;
---lblk-journal-device keeps the dedicated device for whole disks:
+--lblk-journal-device keeps a dedicated device, a whole disk or a partition:
 
   - lblk_node_journal_layout: the default, the opt-out, and the safety
     rules that never partition a disk of an existing node.
@@ -183,11 +183,13 @@ class TestNodeJournalLayout(unittest.TestCase):
         self.assertEqual(result, entries)
         self.assertEqual(disk_calls, [])
 
-    def test_partitions_are_split_even_with_opt_out(self):
+    def test_partitions_are_not_split_with_opt_out(self):
+        # The smallest partition becomes the journal at add-node, used whole.
         entries = {"sdb1": _entry("sdb1", 100 * GIB, type="part"),
-                   "sdb2": _entry("sdb2", 100 * GIB, type="part")}
-        _, disk_calls, part_calls = self._layout(entries, journal_device=True)
-        self.assertEqual(self.raid_calls, [(["sdb1", "sdb2"], 6 * GIB)])
+                   "sdc1": _entry("sdc1", 100 * GIB, type="part")}
+        result, disk_calls, part_calls = self._layout(entries, journal_device=True)
+        self.assertEqual(result, entries)
+        self.assertEqual(self.raid_calls, [])
         self.assertEqual((disk_calls, part_calls), ([], []))
 
     def test_empty(self):
@@ -645,7 +647,8 @@ class TestDetectReusesSplitPartition(unittest.TestCase):
         return [_blk("sda", parts=True),
                 _blk("sda3", dtype="part", parent="sda", partuuid="ORIG", size=3 * GIB),
                 _blk("sda5", dtype="part", parent="sda", partuuid="DATA", size=97 * GIB),
-                _blk("sda4", dtype="part", parent="sda", partuuid="OTHER", size=50 * GIB)]
+                _blk("sdb", parts=True),
+                _blk("sdb1", dtype="part", parent="sdb", partuuid="OTHER", size=50 * GIB)]
 
     def _detect(self, names, partner=None):
         by_name = {d["name"]: d for d in self._devices()}
@@ -665,8 +668,8 @@ class TestDetectReusesSplitPartition(unittest.TestCase):
             return utils.detect_lblk_devices(include_names=names, min_units=1)
 
     def test_original_partition_selected(self):
-        result = self._detect([_by_id("sda3"), _by_id("sda4")])
-        self.assertEqual(list(result), ["sda3", "sda5", "sda4"])
+        result = self._detect([_by_id("sda3"), _by_id("sdb1")])
+        self.assertEqual(list(result), ["sda3", "sda5", "sdb1"])
         self.assertTrue(result["sda3"]["journal"])
         self.assertEqual(result["sda3"]["_pair"], "sda5")
         self.assertNotIn("journal", result["sda5"])
