@@ -924,6 +924,50 @@ jobs:
             exit 1
           fi
 
+      # The cleanup above runs `docker system prune -af` and `docker rmi -f
+      # $(docker images -aq)`, so every run starts with no images at all and
+      # `cluster create` pulls the whole monitoring stack inside the 600s it
+      # allows the stack to converge. opensearch:2.4.0 and graylog:5.0 are by
+      # far the largest of them, and they are the two that do not make it:
+      #
+      #   Stack 'monitoring' did not converge within 600s. Services:
+      #     monitoring_graylog     0/1
+      #     monitoring_opensearch  0/1
+      #     (every other service 1/1)
+      #
+      # with no failed task to show for it -- `docker stack ps
+      # --filter desired-state=shutdown` finds nothing, because the task never
+      # started, it is still pulling. That is run 46369109558, and the pull is
+      # from Docker Hub anonymously, so it gets slower the more we do it; the
+      # run before it pulled the same images inside the window.
+      #
+      # Pulling here takes the download out of the convergence budget without
+      # changing what the cleanup removes, so a floating tag is still refetched
+      # exactly as before. Best effort on purpose: a tag that has moved on
+      # should leave the deploy to fail in its own words, not here.
+      #
+      # Mirrored from simplyblock_core/scripts/docker-compose-swarm-monitoring.yml
+      # (IMAGE_PREFIX is empty on this lab). The two must move together; a tag
+      # bumped there and not here only costs this step its head start.
+      - name: Pre-pull the monitoring images on the mgmt node
+        timeout-minutes: 25
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uxo pipefail
+          mgmt_ip="$(echo "${MNODES}" | awk '{print $1}')"
+          images="mongo:5.0
+          opensearchproject/opensearch:2.4.0
+          graylog/graylog:5.0
+          prom/prometheus:v2.44.0
+          thanosio/thanos:v0.31.0
+          prom/node-exporter:v1.7.0
+          grafana/grafana:10.0.12"
+          for img in ${images}; do
+            echo "--- pulling ${img} on ${mgmt_ip}"
+            timeout 300 ${SB_SSH} -o ConnectTimeout=15 -o StrictHostKeyChecking=no               -o UserKnownHostsFile=/dev/null "${SSH_USER}@${mgmt_ip}"               "docker pull ${img}" || echo "WARN: ${img} did not pull; cluster create will retry it"
+          done
+
       - name: Bootstrap cluster (all params are inputs; --spdk-image only if set)
         shell: bash
         run: |
