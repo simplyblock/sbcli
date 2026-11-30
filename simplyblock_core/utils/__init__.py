@@ -4370,6 +4370,20 @@ def load_kernel_module(module):
         return False
 
 
+def load_spdk_pci_drivers() -> None:
+    """Loads the userspace PCI drivers SPDK takes an NVMe device through.
+
+    The kernel loads neither at boot. On Kubernetes the node agent's init
+    container calls this on every start, whether or not the host's
+    configuration is generated again: a host that reboots keeps its
+    configuration and loses its modules. Elsewhere it runs with
+    `sn configure`. lblk hosts do not need them, their devices stay on the
+    kernel driver.
+    """
+    load_kernel_module("vfio_pci")
+    load_kernel_module("uio_pci_generic")
+
+
 def load_kube_config_with_fallback():
     """Try local kubeconfig first, then fall back to in-cluster config."""
     try:

@@ -12133,10 +12133,9 @@ def generate_automated_deployment_config(max_lvol, max_prov, sockets_to_use, nod
             raise ValueError("Error: Not enough CPU cores to deploy storage node. Minimum 5 cores required.")
 
         if lblk_selection is None:
-            # load vfio_pci and uio_pci_generic (nvme mode only — lblk keeps
-            # devices on their kernel driver, SPDK accesses them via AIO)
-            utils.load_kernel_module("vfio_pci")
-            utils.load_kernel_module("uio_pci_generic")
+            # nvme mode only — lblk keeps devices on their kernel driver,
+            # SPDK accesses them via AIO
+            utils.load_spdk_pci_drivers()
 
         nodes_config, system_info = utils.generate_configs(max_lvol, max_prov, sockets_to_use, nodes_per_socket,
                                                            pci_allowed, pci_blocked, vcpu_count, force=force,

@@ -344,6 +344,13 @@ def main() -> None:
     try:
         args = parse_arguments()
 
+        # First, before any path that returns early: a host that reboots
+        # without being drained keeps its SPDK pod and loses its modules, and
+        # the first restart of its storage node cannot bind a device without
+        # them.
+        if not args.lblk:
+            utils.load_spdk_pci_drivers()
+
         if args.upgrade:
             upgrade_automated_deployment_config()
             return
