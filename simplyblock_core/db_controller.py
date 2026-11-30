@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import fdb
 
-from simplyblock_core import constants, index_ops, utils
+from simplyblock_core import constants, fdb_client, index_ops, utils
 from simplyblock_core.models import indices, watches
 from simplyblock_core.models.arbitration import ArbitrationEvent, ClusterArbitration
 from simplyblock_core.models.backup import (
@@ -172,7 +172,7 @@ class DBController(metaclass=Singleton):
         try:
             if not os.path.isfile(constants.KVD_DB_FILE_PATH):
                 return
-            fdb.api_version(constants.KVD_DB_VERSION)
+            fdb_client.select_api_version()
             self.kv_store = fdb.open(constants.KVD_DB_FILE_PATH)  # type: ignore[func-returns-value]
             self.kv_store.options.set_transaction_timeout(constants.KVD_DB_TIMEOUT_MS)
         except Exception:

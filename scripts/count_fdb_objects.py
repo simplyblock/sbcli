@@ -23,7 +23,7 @@ from collections import defaultdict
 
 import fdb
 
-from simplyblock_core import constants
+from simplyblock_core import constants, fdb_client
 
 CHUNK_SIZE = 5000
 SYSTEM_KEYS = b'\xff'
@@ -59,7 +59,7 @@ def main():
     parser.add_argument('--json', action='store_true', help='print the result as JSON')
     args = parser.parse_args()
 
-    fdb.api_version(constants.KVD_DB_VERSION)
+    fdb_client.select_api_version()
     db = fdb.open(args.cluster_file)
 
     begin = args.prefix.encode('utf-8')
