@@ -1474,7 +1474,7 @@ class CLIWrapperBase:
         return (f"Takeover recorded: {args.site} leads cluster {args.cluster_id}; its control plane "
                 f"acquires the lease within {constants.CONTROL_PLANE_LEASE_RENEW_SEC}s. "
                 f"Mode here: {status.mode} ({status.mode_reason}). "
-                f"Next: fail the lost site's volumes over, then `sbctl control-plane status {args.cluster_id}`.")
+                f"Next: `sbctl control-plane status {args.cluster_id}`.")
 
     def control_plane__remove(self, sub_command, args):
         return mgmt_ops.remove_mgmt_node(args.node_id)
