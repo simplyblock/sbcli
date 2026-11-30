@@ -985,6 +985,40 @@ jobs:
 
           [[ "$rc" -eq 0 ]] || (echo "ERROR: bootstrap failed (rc=$rc)" && exit "$rc")
 
+          # bootstrap-cluster.sh adds the storage nodes in a loop and does not
+          # fail when one of them does not join, so rc=0 above does not mean
+          # the cluster has the nodes that were asked for.
+          #
+          # Run 46314016651 is what this is here for. add-node for
+          # 192.168.10.202 failed in 32 seconds --
+          #
+          #   HTTPConnectionPool(host='192.168.10.202', port=5000):
+          #   Max retries exceeded with url: /snode/info
+          #   (Caused by ConnectionResetError(104, 'Connection reset by peer'))
+          #
+          # -- and the loop went straight on to 192.168.10.203. The run then
+          # spent eight hours driving outages against a THREE node cluster
+          # while every input, every log line and the job summary said four.
+          # A retest of a 4-node defect on a 3-node cluster is not a retest,
+          # and nothing in the run said so.
+          #
+          # Compared against the IPs asked for, not a bare count: three nodes
+          # of the right four is a different fault from three of a different
+          # three, and the message should say which host is missing.
+          mgmt_ip="$(echo "${MNODES}" | awk '{print $1}')"
+          sn_list="$(${SB_PREFIX} ssh -o StrictHostKeyChecking=no             -o UserKnownHostsFile=/dev/null ${SB_IDS}             "${SSH_USER}@${mgmt_ip}" "${SBCLI_CMD} storage-node list" 2>/dev/null || true)"
+          echo "${sn_list}"
+
+          missing=()
+          for ip in ${STORAGE_PRIVATE_IPS}; do
+            grep -q -- "${ip}" <<< "${sn_list}" || missing+=("${ip}")
+          done
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error title=storage nodes missing from the cluster::bootstrap returned 0 but ${#missing[@]} of the requested storage node(s) are not in the cluster: ${missing[*]}. Look for that IP's add-node in the bootstrap output above; a /snode/info connection failure there means SNodeAPI on that host never answered. Refusing to test a topology nobody asked for."
+            exit 1
+          fi
+          echo "all requested storage nodes joined: ${STORAGE_PRIVATE_IPS}"
+
       - name: Fetch CLUSTER_ID and CLUSTER_SECRET from MNODES (sbcli)
         shell: bash
         run: |
