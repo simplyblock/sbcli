@@ -191,7 +191,7 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
         return False
     spec_render = (mcp.get("spec", {}) or {}).get("configuration", {}) or {}
     status_render = (mcp.get("status", {}) or {}).get("configuration", {}) or {}
-    current_name = annotations.get("machineconfiguration.openshift.io/currentConfig")
+    current_name = annotations.get("machineconfiguration.openshift.io/currentConfig") or ""
     current = _cfg_hash(current_name)
     if not current:
         return False
