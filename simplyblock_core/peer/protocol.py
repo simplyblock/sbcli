@@ -207,6 +207,11 @@ class EnsureHubResponse(BaseModel):
     #: With ``unsettled``: "<id8> <status>" of every member of the lvstore, in
     #: role order, for the source's message and REPLICATION_STALLED event.
     members: str = ""
+    #: With ``ready``: the lvstore has no leader and its primary is down, so the
+    #: receiver (``leader_node_id``) is the online SECONDARY, which leads only
+    #: once the transfer's own IO promotes it (IO-driven, as for client IO).
+    #: Send in full: pre-chaining needs a leader. ``reason`` says why.
+    io_promotion: bool = False
 
 
 class ChainRequest(BaseModel):

@@ -754,11 +754,18 @@ def ensure_hub(cluster_id: str, request: EnsureHubRequest) -> EnsureHubResponse:
         raise KeyError(f"LVol {request.landing_lvol_id} is not on cluster {cluster_id}")
 
     leader, why = stable_leader(db, lvol)
+    io_promotion, promo_why = False, ""
     if leader is None:
-        if request.recover_leadership:
-            _recover_leadership(lvol, request.recover_reason)
-        return EnsureHubResponse(state="unsettled", members=member_states(db, lvol),
-                                 reason=f"target leadership not established ({why})")
+        # With the primary down, the transfer itself promotes the secondary
+        # (_io_promotion_receiver): IO-driven, as for client IO.
+        leader, promo_why = _io_promotion_receiver(db, lvol)
+        if leader is None:
+            if request.recover_leadership:
+                _recover_leadership(lvol, request.recover_reason)
+            return EnsureHubResponse(state="unsettled", members=member_states(db, lvol),
+                                     reason=f"target leadership not established ({why}; {promo_why})")
+        io_promotion = True
+        logger.warning("Target %s has no leader (%s); %s", lvol.lvs_name, why, promo_why)
     try:
         lvs_primary = db.get_storage_node_by_id(lvol.node_id)
     except KeyError:
@@ -788,6 +795,12 @@ def ensure_hub(cluster_id: str, request: EnsureHubRequest) -> EnsureHubResponse:
     if converted_on:
         return EnsureHubResponse(state="converted", leader_node_id=leader.get_id(),
                                  converted_on=converted_on)
+    if io_promotion:
+        # Sent to a non-leader on purpose: its IO is what makes the secondary
+        # take over. No delta: pre-chaining needs metadata changes on a leader.
+        return EnsureHubResponse(state="ready", leader_node_id=leader.get_id(), map_id=map_id,
+                                 hub=hub, io_promotion=True, reason=promo_why,
+                                 page_copy=bool(getattr(cluster, "page_copy", False)))
     # The hub rejects receive IO on a non-leader ("receive io for hublvol in
     # nonleader mode"); do not start a transfer that cannot land.
     if not require_leader(leader, lvol.lvs_name, "transfer receive"):
@@ -797,6 +810,52 @@ def ensure_hub(cluster_id: str, request: EnsureHubRequest) -> EnsureHubResponse:
     return EnsureHubResponse(state="ready", leader_node_id=leader.get_id(), map_id=map_id, hub=hub,
                              pair_online=_pair_online(db, leader),
                              page_copy=bool(getattr(cluster, "page_copy", False)))
+
+
+def _io_promotion_receiver(db, lvol):
+    """The SECONDARY of *lvol*'s lvstore, when a transfer may be sent to it
+    while the lvstore has no leader; or ``(None, why)``.
+
+    A target lvstore has no client IO, so nothing promotes its secondary when
+    its primary goes down -- but a transfer IS IO. Sent to the secondary's
+    per-lvstore hub, it takes the same path client IO takes there: the
+    non-leader forwards it to the primary's hublvol, the forward fails while
+    the primary is gone, the secondary stops forwarding and its hub takes the
+    IO-driven takeover (vbdev_hublvol_submit_request ->
+    spdk_lvs_check_active_process). SPDK decides, as for client IO: a primary
+    that still leads simply receives the forwarded IO. The control plane grants
+    nothing; the restarted primary's handoff later quiesces and demotes the
+    acting leader as after any IO-driven promotion.
+
+    Only while the primary is not online -- with every member up and none
+    leading, the guarded recovery decides (_recover_leadership) -- and only to
+    a secondary that is online, answers, and holds the lvstore. A tertiary
+    never demuxes hub IO. bf36 R3a (2026-11-26): the target primary crashed and
+    restarted within 13 s; its lvstore stayed leaderless ~2 min and the
+    transfer sat suspended the whole time."""
+    try:
+        primary = db.get_storage_node_by_id(lvol.node_id)
+    except KeyError:
+        return None, f"target lvstore primary {lvol.node_id} unknown"
+    if primary.status == StorageNode.STATUS_ONLINE:
+        return None, f"primary {lvol.node_id[:8]} is online"
+    sid = primary.secondary_node_id
+    if not sid:
+        return None, "the target lvstore has no secondary"
+    try:
+        sec = db.get_storage_node_by_id(sid)
+    except KeyError:
+        return None, f"secondary {sid[:8]} unknown"
+    if sec.status != StorageNode.STATUS_ONLINE:
+        return None, f"secondary {sid[:8]} is {sec.status}"
+    try:
+        lvs = sec.rpc_client(timeout=5, retry=1).get_lvstore(lvol.lvs_name)
+    except Exception as e:                                  # noqa: BLE001
+        return None, f"secondary {sid[:8]} does not answer ({e})"
+    if not lvs:
+        return None, f"secondary {sid[:8]} does not hold {lvol.lvs_name}"
+    return sec, (f"primary {lvol.node_id[:8]} is {primary.status}: sending through the "
+                 f"secondary {sid[:8]}, whose incoming IO promotes it")
 
 
 def _pair_online(db, leader):
@@ -907,11 +966,52 @@ def chain_landing(db, request: ChainRequest) -> ChainResponse:
         outcome, err = replica_chain.add_clone_on(
             member, role, lvol.top_bdev, copy.snap_bdev, owner=leader, record=False, db=db)
         if outcome != replica_chain.DONE:
+            why = err or "not reachable, or without the volume"
+            try:
+                _note_member_blocks_delta(member, lvol.lvs_name, why)
+            except Exception as e:                          # noqa: BLE001 - reporting only
+                logger.debug("full-copy report failed: %s", e)
             return ChainResponse(state="declined", chained_on=chained,
-                                 reason=f"the {role} {member.get_id()} could not be chained "
-                                        f"({err or 'not reachable, or without the volume'})")
+                                 reason=f"the {role} {member.get_id()} could not be chained ({why})")
         chained.append(member.get_id())
     return ChainResponse(state="chained", chained_on=chained)
+
+
+# (member node id, lvstore) -> [first full copy in the current report period, count, last error]
+_member_blocks_delta: dict = {}
+
+
+def _note_member_blocks_delta(node, lvs_name, err, now=None):
+    """Count a landing volume sent in full because *node* could not chain it,
+    and report it (LVS_MEMBER_BLOCKS_DELTA) at most once per
+    constants.LVS_MEMBER_BLOCKS_DELTA_REPORT_SEC per (member, lvstore).
+
+    The full copy stays: a delta is only correct with the landing volume chained
+    on every member (see chain_landing). A member left out could take the
+    leadership -- IO-driven, with no control-plane step that could replay the
+    chain first -- and would then read zeros wherever the delta did not write.
+    bf36 (2026-11-25): one failing tertiary made 379 transfers of one volume
+    full copies, silently."""
+    from simplyblock_core.controllers import storage_events
+
+    now = time.time() if now is None else now
+    key = (node.get_id(), lvs_name)
+    rec = _member_blocks_delta.get(key)
+    if rec is None:
+        _member_blocks_delta[key] = [now, 1, err]
+        return False
+    rec[1] += 1
+    rec[2] = err
+    if now - rec[0] < constants.LVS_MEMBER_BLOCKS_DELTA_REPORT_SEC:
+        return False
+    first, count, last_err = rec
+    _member_blocks_delta[key] = [now, 0, err]
+    try:
+        storage_events.snode_lvs_member_blocks_delta(node, lvs_name, count, int(now - first), last_err)
+    except Exception as e:                                  # noqa: BLE001
+        logger.warning("Could not log the full-copy event for %s on %s: %s",
+                       lvs_name, node.get_id(), e)
+    return True
 
 
 def _reads_through(node, lvol_bdev, snap_bdev):

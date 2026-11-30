@@ -49,7 +49,11 @@ from simplyblock_core.peer.protocol import (
     SourceSnapshot,
     SourceVolume,
 )
-from simplyblock_core.rpc_client import RPCException
+from simplyblock_core.rpc_client import (
+    RPCException,
+    RPCRemoteError,
+    transfer_base_unreachable,
+)
 
 logger = utils.get_logger(__name__)
 utils.init_sentry_sdk(__name__)
@@ -1093,6 +1097,13 @@ def process_snap_replicate_start(task, snapshot):
         # fault, and counting it let a leaderless window kill the task.
         _wait_for_target_leader(task, remote_lv, hub, now)
         return
+    # With the target primary down and no leader, ensure_hub may answer with
+    # the secondary as the receiver: the transfer's own IO promotes it (as
+    # client IO would; see peer.service._io_promotion_receiver).
+    io_promotion = hub.io_promotion
+    if io_promotion:
+        logger.warning("Replication task %s: target %s has no leader; %s",
+                       task.uuid, remote_lv.lvs_name, hub.reason)
     _target_leader_found(task)
     _note_switch(task, "target_node_id", hub.leader_node_id, "target leader")
     if hub.state == "failed":
@@ -1148,6 +1159,13 @@ def process_snap_replicate_start(task, snapshot):
             return
         task.function_params["hub_ctrl"] = _hub_ctrl
         remote_map_id = hub.map_id
+        if io_promotion and task.function_params.get("allow_partial_landing") != remote_lv.get_id():
+            # No delta decision for this landing volume yet: pre-chaining needs
+            # metadata changes on a leader, which the target does not have.
+            # Send it in full; a resumed transfer keeps the mode it started in.
+            task.function_params.update(allow_partial=False, partial_base=0,
+                                        allow_partial_landing=remote_lv.get_id())
+            task.write_to_db()
 
         allow_partial, partial_base = _partial_transfer_decision(
             task, snapshot, replicate_to_source, remote_lv, hub, snode.get_id())
@@ -1211,7 +1229,8 @@ def process_snap_replicate_start(task, snapshot):
         task.function_params.pop("cow_landing", None)
         task.write_to_db()
         applied: dict = {}
-        snode.rpc_client().bdev_lvol_transfer(
+        _submit_transfer(
+            task, snode.rpc_client(), snapshot,
             name=snapshot.snap_bdev,
             offset=offset,
             # SPDK sends every replication request in pieces of at most 64 KiB
@@ -1260,6 +1279,48 @@ def process_snap_replicate_start(task, snapshot):
     # the budget expires, in which case the pass-based path picks it up as
     # before.
     _await_transfer_completion(task, snapshot, snode)
+
+
+def _submit_transfer(task, rpc, snapshot, *, allow_partial, partial_base, cow_landing, applied, **kw):
+    """Start the snapshot's transfer; a delta SPDK refuses goes again as a full send.
+
+    SPDK refuses a delta whose base it cannot reach from the snapshot through
+    snapshots open on the sending node (simplyblock/spdk#108: the full-cluster
+    fallback would otherwise miss the clusters of the snapshots in between).
+    Nothing was sent then. Sending the same delta again would be refused for
+    ever, so the transfer goes without a base: whole clusters, as for any
+    transfer this runner declines a delta for. The verdict is recorded on the
+    task (allow_partial / partial_base, still keyed to this landing volume),
+    so a resumed attempt stays full and the finish does not merge. Every such
+    full send raises REPLICATION_FULL_SEND (lvol_events.replication_full_send):
+    it is the last resort, and its cause is a fault of its own.
+    """
+    try:
+        return rpc.bdev_lvol_transfer(allow_partial=allow_partial, partial_base=partial_base,
+                                      cow_landing=cow_landing, applied=applied, **kw)
+    except RPCRemoteError as e:
+        if not (allow_partial and partial_base and transfer_base_unreachable(e)):
+            raise
+        logger.warning("Replication task %s: SPDK refused the delta of %s against base "
+                       "%#x (the base is not reachable from the snapshot through open "
+                       "snapshots: %s); sending it in full instead",
+                       task.uuid, kw.get("name"), int(partial_base), e)
+        _full_send_event(snapshot.lvol, f"snapshot {kw.get('name')}", partial_base, e)
+    task.function_params["allow_partial"] = False
+    task.function_params["partial_base"] = 0
+    task.write_to_db()
+    applied.clear()
+    return rpc.bdev_lvol_transfer(allow_partial=False, partial_base=0, cow_landing=False,
+                                  applied=applied, **kw)
+
+
+def _full_send_event(lvol, what, partial_base, err):
+    """REPLICATION_FULL_SEND; never lets the event fail the transfer."""
+    try:
+        lvol_events.replication_full_send(lvol, what, partial_base, err)
+    except Exception as ev_err:                                # noqa: BLE001
+        logger.error("Could not log the full-send event of lvol %s: %s",
+                     getattr(lvol, "uuid", "?"), ev_err)
 
 
 def _receiving_leader_node(remote_lv):
@@ -1369,7 +1430,6 @@ def _select_source_node(snapshot, exclude=()):
 
 
 _SETTLED_LEADER = peer_service._SETTLED_LEADER   # the settle cache lives with the settle
-
 
 
 def _stable_target_leader(remote_lv):
