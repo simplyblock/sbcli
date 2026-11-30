@@ -71,6 +71,41 @@ def test_a_storage_pool_node_on_an_identical_older_render_has_converged():
     assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-old111-aaa"), False, None)
 
 
+def test_a_storage_pool_node_that_has_updated_has_converged_while_the_pool_rolls():
+    """The pool's status names the old render until its last node has updated.
+    A gate on it held the storage of every updated node until the whole pool
+    was done, and the rollout waited for that storage (OpenShift 4.20 to 4.22,
+    2026-11-30)."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-new"), False, None)
+
+
+def test_a_storage_pool_node_waiting_for_its_turn_has_converged_while_the_pool_rolls():
+    """It runs the render the pool is rolling from, and MCO is not working on
+    it. Its storage node restarting meanwhile is not held for the rollout."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-old"), False, None)
+
+
+def test_a_storage_pool_node_on_neither_render_has_not_converged():
+    """A host that has just been joined to the pool still runs its previous
+    pool's render."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-worker-zzz"), False, None)
+
+
+def test_a_storage_pool_that_has_not_rendered_converges_nothing():
+    pool = {"spec": {"configuration": {}}, "status": {}}
+    assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-worker-zzz"), False, None)
+
+
+def test_a_storage_pool_node_being_updated_has_not_converged_while_the_pool_rolls():
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    working = _annotations("rendered-storage-ac85c3-old", state="Working")
+    assert not _converged_on_pool("storage-ac85c3", pool, working, False, None)
+    assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-new"), True, None)
+
+
 def test_a_cordoned_node_has_not_converged():
     pool = _pool("rendered-storage-ac85c3-aaa", "rendered-storage-ac85c3-aaa", [])
     assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-aaa"), True, None)
