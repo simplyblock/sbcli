@@ -143,21 +143,36 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
     """Whether the node runs its pool's render with the CPU-topology settings,
     and MCO is done with it.
 
-    A storage pool's node has converged on either of the pool's two renders.
-    The status render is the one the job waits for before it joins a host, and
-    is what a node carries when nothing is being rolled out. The spec render is
-    what the pool is rolling to. The pool's status keeps naming the old render
-    until the last of its nodes has updated, so a node that has already
-    updated matches the spec and not the status, and a node waiting for its
-    turn still matches the status. Both are where MCO wants them for now. A
-    gate on the status alone held the SPDK pod of every updated node until the
-    whole pool had finished, while the rollout itself waited for those nodes'
-    storage to come back (OpenShift 4.20 to 4.22, 2026-11-30: the first worker
-    of six never restarted).
+    A storage pool's node has converged when MCO has nothing left to do to it
+    and what it runs is a render of its pool. MCO has nothing left when the
+    node is uncordoned, its state is Done, and its desired render is the one it
+    runs: a node MCO has just picked for an update still says Done for a moment
+    with the new render already desired, and SPDK started then is drained
+    seconds later.
 
-    The render's hash, not its full name, is compared, so a node under a
-    previous cluster's pool with byte-identical config passes without a pool
-    migration or reboot.
+    A render of its pool is any render named after the pool, or one with the
+    hash of the pool's spec or status render. The pool object names only two
+    renders, and neither is the test of an individual node. Its status keeps
+    naming the render the rollout started from until the last node has
+    updated, so a node that has already updated matches the spec, a node
+    waiting for its turn matches the status, and a node updated to a render
+    the spec has since moved on from matches neither while still running a
+    render of this pool. A gate on the status alone held the SPDK pod of every
+    updated node until the whole pool had finished, while the rollout itself
+    waited for those nodes' storage to come back (OpenShift 4.20 to 4.22,
+    2026-11-30: the first worker of six never restarted).
+
+    The hash, not the full name, is what is compared with the pool's two
+    renders, so a node under a previous cluster's pool with byte-identical
+    config passes without a pool migration or reboot. A host that has only
+    just been joined runs its previous pool's render, which is neither, and
+    waits.
+
+    What this does not establish is that the render carries the kubelet's CPU
+    settings: the pool lists the sources of its spec and status renders only,
+    and a storage pool's first render can pre-date its KubeletConfig. The job
+    joins a host only once the spec render carries the settings, which is what
+    keeps a joined host off an earlier render.
 
     The master pool is shared with the control plane and rolls one master at a
     time. Its status names the old render until every master has rebooted, and
@@ -176,15 +191,21 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
         return False
     spec_render = (mcp.get("spec", {}) or {}).get("configuration", {}) or {}
     status_render = (mcp.get("status", {}) or {}).get("configuration", {}) or {}
+    current_name = annotations.get("machineconfiguration.openshift.io/currentConfig")
+    current = _cfg_hash(current_name)
+    if not current:
+        return False
     if pool_name == "master":
         sources = {s.get("name", "") for s in spec_render.get("source", []) or []}
         if not sources & set(kubelet_configs):
             return False
-        targets = [spec_render.get("name")]
-    else:
-        targets = [status_render.get("name"), spec_render.get("name")]
-    current = _cfg_hash(annotations.get("machineconfiguration.openshift.io/currentConfig"))
-    return bool(current) and current in {_cfg_hash(target) for target in targets if target}
+        return current == _cfg_hash(spec_render.get("name"))
+    desired = _cfg_hash(annotations.get("machineconfiguration.openshift.io/desiredConfig"))
+    if desired and desired != current:
+        return False
+    if current_name.startswith(f"rendered-{pool_name}-"):
+        return True
+    return current in {_cfg_hash(name) for name in (status_render.get("name"), spec_render.get("name")) if name}
 
 def _wait_converged_on_pool(co, core_v1, node_name, cluster_id, wait=None, attempts=240):
     """Wait for the node to run its pool's render with the CPU-topology
