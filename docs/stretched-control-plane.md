@@ -21,7 +21,7 @@ schemes, and `cluster create` refuses every other combination:
 
 | Scheme | Flags | Storage sites | What the site does for placement |
 |---|---|---|---|
-| any n+k with two-side synchronous replication | `--sync-replication` | 2 | names the replication side (see `sync-replication.md`) |
+| any n+k with two-side synchronous replication | `--sync-replication` | 2 | names the replication side |
 | 1+1 with failure domains across two sites | `--enable-failure-domain`, `--distr-ndcs 1 --distr-npcs 1` | 2 | a node's failure domain **is** its site (assigned per site at the first add-node, `Cluster.site_failure_domains`) |
 | 1+2 with failure domains across three sites | `--enable-failure-domain`, `--distr-ndcs 1 --distr-npcs 2` | 3 (control planes on two of them) | as above; the third site runs storage nodes only |
 
