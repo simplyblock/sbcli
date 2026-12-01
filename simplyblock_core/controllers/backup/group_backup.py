@@ -601,10 +601,15 @@ def abandon_group_backup_delete(group_backup_id, reason: str) -> None:
 def _mark_manifest(group_backup, config, state) -> None:
     """Rewrite the group manifest in the bucket with ``state``, from the copy
     the bucket holds, so a broken group backup's manifest keeps naming the
-    members it was committed with."""
-    manifest = backup_manifest.read_group(config, UUID(group_backup.uuid))
+    members it was committed with.
+
+    The write is conditional on the manifest not having changed since this
+    read: see ``manifest.write``'s ``if_match``.
+    """
+    manifest, etag = backup_manifest.read_group_with_etag(config, UUID(group_backup.uuid))
     if manifest.state != state:
-        backup_manifest.write_group(config, manifest.model_copy(update={"state": state}))
+        backup_manifest.write_group(
+            config, manifest.model_copy(update={"state": state}), if_match=etag)
 
 
 def _config_for_deleting(db, group_backup):
