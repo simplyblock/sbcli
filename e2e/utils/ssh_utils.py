@@ -3618,18 +3618,30 @@ class SshUtils:
         """
         self.logger.info(f"Executing '{self.base_cmd} --dev -d sn dump-lvstore' on {node_ip} for Storage Node ID: {storage_node_id}")
         try:
-            command = f"{self.base_cmd} --dev -d sn dump-lvstore {storage_node_id} | grep 'LVS dump file will be here'"
+            command = f"{self.base_cmd} --dev -d sn dump-lvstore {storage_node_id} 2>&1 | grep 'LVS dump file will be here'"
             self.logger.info(f"Executing '{self.base_cmd} --dev -d sn dump-lvstore' on {node_ip} for Storage Node ID: {storage_node_id}")
             
             output, error = self.exec_command(node_ip, command)
 
-            if error:
-                self.logger.error(f"Error executing '{self.base_cmd} --dev -d sn dump-lvstore' on {node_ip}: {error}")
-                return None
+            # stderr is NOT a failure signal here, and the `2>&1` above is
+            # why the grep can see anything at all. `sbctl --dev -d` writes
+            # its INFO logging to stderr, so the line naming the dump file
+            # never reached stdout and the grep matched nothing -- and then
+            # this check saw that same ordinary logging and returned None.
+            #
+            # Together they meant the path was NEVER parsed. Across runs
+            # 46371930918 and 46581662580 the log carries "Error executing
+            # ... dump-lvstore" 44 times and "LVS dump file located" zero
+            # times, while the dumps themselves ran fine. Every lvstore dump
+            # this harness has taken on docker was dropped here, before the
+            # copy alongside it could ever run.
+            #
+            # The only meaningful failure left is "no path in the output",
+            # which the branch below reports with what it actually saw.
 
             # Extract only the LVS dump file path
             dump_file_path = None
-            for line in output.split("\n"):
+            for line in ((output or "") + "\n" + (error or "")).split("\n"):
                 if "LVS dump file will be here" in line:
                     dump_file_path = line.strip()
                     break
@@ -3647,7 +3659,9 @@ class SshUtils:
                     self._keep_lvstore_dump(node_ip, dump_file_path, logs_path)
                 return dump_file_path
             else:
-                self.logger.warning(f"No LVS dump file found in the output from {node_ip}.")
+                self.logger.warning(
+                    f"No LVS dump file found in the output from {node_ip}. "
+                    f"stdout={(output or '')[:200]!r} stderr={(error or '')[:200]!r}")
                 return None
 
         except Exception as e:
