@@ -148,6 +148,13 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
     a node under a previous cluster's pool with byte-identical config passes
     without a pool migration or reboot.
 
+    While the pool rolls out a later render, its status names the old one
+    until every machine runs the new one, so a node the rollout has updated
+    matches the spec's render and not the status's. That node has converged
+    too. Held to the status, its SPDK waited for the rest of the pool, and the
+    rest of the pool waits for its storage to be back before the next worker
+    is drained.
+
     The master pool is shared with the control plane and rolls one master at a
     time. Its status names the old render until every master has rebooted, and
     a master that has not rebooted yet matches it, so the target is the spec's
@@ -168,11 +175,12 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
         sources = {s.get("name", "") for s in configuration.get("source", []) or []}
         if not sources & set(kubelet_configs):
             return False
+        targets = [configuration.get("name")]
     else:
-        configuration = (mcp.get("status", {}) or {}).get("configuration", {}) or {}
-    target = configuration.get("name")
-    current = annotations.get("machineconfiguration.openshift.io/currentConfig")
-    return bool(target and _cfg_hash(current) and _cfg_hash(current) == _cfg_hash(target))
+        targets = [((mcp.get(side, {}) or {}).get("configuration", {}) or {}).get("name")
+                   for side in ("status", "spec")]
+    current = _cfg_hash(annotations.get("machineconfiguration.openshift.io/currentConfig"))
+    return bool(current and current in {_cfg_hash(t) for t in targets if t})
 
 def _wait_converged_on_pool(co, core_v1, node_name, cluster_id, wait=None, attempts=240):
     """Wait for the node to run its pool's render with the CPU-topology

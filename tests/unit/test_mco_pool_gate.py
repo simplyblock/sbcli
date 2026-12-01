@@ -71,6 +71,33 @@ def test_a_storage_pool_node_on_an_identical_older_render_has_converged():
     assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-old111-aaa"), False, None)
 
 
+def test_a_storage_node_the_rollout_has_updated_has_converged_while_the_pool_rolls():
+    """A pool's status names the old render until every one of its machines
+    runs the new one. A storage node the rollout has rebooted runs the new
+    one, and SPDK waited on it for the status to follow. The rollout waits in
+    turn for that node's storage to be back before it takes the next worker:
+    neither moved."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-new"), False, None)
+
+
+def test_a_storage_node_the_rollout_has_not_reached_has_converged():
+    """It runs the render the pool was complete on, as before the rollout."""
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-old"), False, None)
+
+
+def test_a_storage_node_on_neither_render_of_a_rolling_pool_has_not_converged():
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-worker-zzz"), False, None)
+
+
+def test_a_storage_node_the_rollout_is_working_on_has_not_converged():
+    pool = _pool("rendered-storage-ac85c3-new", "rendered-storage-ac85c3-old", [])
+    annotations = _annotations("rendered-storage-ac85c3-new", state="Working")
+    assert not _converged_on_pool("storage-ac85c3", pool, annotations, False, None)
+
+
 def test_a_cordoned_node_has_not_converged():
     pool = _pool("rendered-storage-ac85c3-aaa", "rendered-storage-ac85c3-aaa", [])
     assert not _converged_on_pool("storage-ac85c3", pool, _annotations("rendered-storage-ac85c3-aaa"), True, None)
