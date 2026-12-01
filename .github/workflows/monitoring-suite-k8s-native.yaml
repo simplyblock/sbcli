@@ -46,7 +46,7 @@ on:
       spdk_image:
         description: 'SPDK container image'
         required: true
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
 
       # =========================
       # Cluster / node inputs

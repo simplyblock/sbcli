@@ -277,7 +277,7 @@ jobs:
       TEST_CLASS: ${{ inputs.TEST_CLASS || 'TestMajorUpgrade' }}
 
       # Target images (overridden by CUSTOM_IMAGES target_spdk/target_docker)
-      TARGET_SPDK_IMAGE:   'simplyblock/spdk:main-latest'
+      TARGET_SPDK_IMAGE:   'registry.simplyblock.ai/ultra:main-latest'
       TARGET_DOCKER_IMAGE: 'public.ecr.aws/simply-block/simplyblock:main'
 
       # Secrets

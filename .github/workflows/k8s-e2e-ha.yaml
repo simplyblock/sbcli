@@ -357,7 +357,7 @@ jobs:
             --set logicalVolume.snapshot="True" \
             --set image.spdkcsi.tag=latest \
             --set image.simplyblock.tag=main-ha \
-            --set storagenode.spdkImage=simplyblock/spdk:main-latest \
+            --set storagenode.spdkImage=registry.simplyblock.ai/ultra:main-latest \
             --set logicalVolume.distr_ndcs="${NDCS}" \
             --set logicalVolume.distr_npcs="${NPCS}" \
             --set storagenode.create=true \

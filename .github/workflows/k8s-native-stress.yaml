@@ -35,7 +35,7 @@ on:
       spdk_image:
         description: 'SPDK container image'
         required: true
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
       worker_nodes:
         description: 'Comma-separated K8s worker node names'
         required: true
@@ -1671,7 +1671,7 @@ jobs:
           # The default is still not a pin, for a new reason: the CRD's ImageSpec
           # admits only quay.io/simplyblock-io, docker.io/simplyblock or
           # public.ecr.aws/simply-block, each with an explicit tag. This input's
-          # hardcoded default is the bare "simplyblock/spdk:main-latest", which names
+          # hardcoded default is the bare "registry.simplyblock.ai/ultra:main-latest", which names
           # no registry and the apiserver refuses. Passing it would fail the document,
           # not the image check. Write the registry out to pin a build:
           # docker.io/simplyblock/spdk:main-latest.
@@ -1680,7 +1680,7 @@ jobs:
           # the nodes came up on instead of failing. Overriding the input still enforces
           # it, and still fails, because v1alpha2 genuinely cannot carry the pin -- that
           # failure is the honest one and is the point of the check.
-          if [ "$SPDK_IMAGE" = "simplyblock/spdk:main-latest" ]; then
+          if [ "$SPDK_IMAGE" = "registry.simplyblock.ai/ultra:main-latest" ]; then
             echo "spdk_image is the legacy default; not enforcing a pin (v1alpha2 has no field for it)"
             SPDK_IMAGE=""
           fi

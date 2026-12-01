@@ -41,7 +41,7 @@ on:
         default: "main"
       CUSTOM_IMAGES:
         description: "Image overrides: set spdk and/or docker values, leave as \"\" to skip."
-        default: 'spdk="simplyblock/spdk:main-latest" docker="simplyblock/simplyblock:main"'
+        default: 'spdk="registry.simplyblock.ai/ultra:main-latest" docker="registry.simplyblock.ai/simplyblock/simplyblock:main"'
         required: false
 
       # =========================

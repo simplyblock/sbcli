@@ -26,7 +26,7 @@ on:
         type: string
       CUSTOM_IMAGES:
         type: string
-        default: 'spdk="simplyblock/spdk:main-latest" docker="simplyblock/simplyblock:main"'
+        default: 'spdk="registry.simplyblock.ai/ultra:main-latest" docker="registry.simplyblock.ai/simplyblock/simplyblock:main"'
         description: "Custom SPDK/Docker images (space-separated key=value)"
       send_slack_notification:
         description: 'Send Slack notification?'
@@ -51,7 +51,7 @@ jobs:
       BASTION_IP: ${{ inputs.BASTION_IP || '192.168.10.210' }}
       MNODES: ${{ inputs.MNODES || '192.168.10.210' }}
       SBCLI_BRANCH: ${{ inputs.sbcli_branch || 'main' }}
-      CUSTOM_IMAGES: ${{ inputs.CUSTOM_IMAGES || 'spdk="simplyblock/spdk:main-latest" docker="simplyblock/simplyblock:main"' }}
+      CUSTOM_IMAGES: ${{ inputs.CUSTOM_IMAGES || 'spdk="registry.simplyblock.ai/ultra:main-latest" docker="registry.simplyblock.ai/simplyblock/simplyblock:main"' }}
       send_slack_notification: ${{ inputs.send_slack_notification || github.event_name == 'schedule' }}
       BOOTSTRAP_MAX_SUBSYS: "40"
     secrets: inherit

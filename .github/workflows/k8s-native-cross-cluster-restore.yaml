@@ -57,7 +57,7 @@ on:
       spdk_image:
         description: 'SPDK container image'
         required: true
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
       worker_nodes:
         description: 'Comma-separated K8s worker node names (split evenly: first half→C1, second half→C2)'
         required: true

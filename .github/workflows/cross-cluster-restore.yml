@@ -82,7 +82,7 @@ on:
         description: 'Image overrides: spdk="..." docker="..."'
         required: false
         type: string
-        default: 'spdk="simplyblock/spdk:main-latest" docker="simplyblock/simplyblock:main"'
+        default: 'spdk="registry.simplyblock.ai/ultra:main-latest" docker="registry.simplyblock.ai/simplyblock/simplyblock:main"'
 
       CLIENTNODES:
         description: "Space-separated client/FIO node IPs"
@@ -232,7 +232,7 @@ jobs:
       TEST_CLASS: ${{ inputs.TEST_CLASS || 'TestBackupCrossClusterRestore' }}
       CLUSTER_SECURITY: "backup"
       SBCLI_BRANCH: ${{ inputs.SBCLI_BRANCH || 'main' }}
-      CUSTOM_IMAGES: ${{ inputs.CUSTOM_IMAGES || 'spdk="simplyblock/spdk:main-latest" docker="simplyblock/simplyblock:main"' }}
+      CUSTOM_IMAGES: ${{ inputs.CUSTOM_IMAGES || 'spdk="registry.simplyblock.ai/ultra:main-latest" docker="registry.simplyblock.ai/simplyblock/simplyblock:main"' }}
       CLIENTNODES: ${{ inputs.CLIENTNODES || '192.168.10.165 192.168.10.166' }}
       SSH_USER: ${{ inputs.SSH_USER || 'root' }}
       KEY_PATH: ${{ inputs.KEY_PATH || '/home/ec2-user/.ssh/simplyblock-us-east-2.pem' }}

@@ -31,7 +31,7 @@ on:
         default: 'latest'
       spdk_image:
         type: string
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
       worker_nodes:
         type: string
         required: true
@@ -126,7 +126,7 @@ on:
       spdk_image:
         description: 'SPDK container image'
         required: true
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
       worker_nodes:
         description: 'Comma-separated K8s worker node names for the cluster'
         required: true

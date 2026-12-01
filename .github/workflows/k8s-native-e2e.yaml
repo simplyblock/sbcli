@@ -35,7 +35,7 @@ on:
       spdk_image:
         description: 'SPDK container image'
         required: true
-        default: 'simplyblock/spdk:main-latest'
+        default: 'registry.simplyblock.ai/ultra:main-latest'
       worker_nodes:
         description: 'Comma-separated K8s worker node names'
         required: true
@@ -2085,7 +2085,7 @@ jobs:
           # Qualified first, because the CRD's image pattern admits only
           # quay.io/simplyblock-io, docker.io/simplyblock and
           # public.ecr.aws/simply-block. This workflow's own default is the
-          # bare "simplyblock/spdk:main-latest", so exporting the input
+          # bare "registry.simplyblock.ai/ultra:main-latest", so exporting the input
           # unchanged would make shape_images() refuse every default dispatch.
           if [ -n "${SPDK_IMAGE}" ]; then
             case "${SPDK_IMAGE}" in
