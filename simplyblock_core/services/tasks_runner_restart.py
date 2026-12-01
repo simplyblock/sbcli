@@ -293,14 +293,6 @@ def _jm_reshape_blocker(task, node) -> str:
     return device_controller.jm_raid_reshape_not_ready(node)
 
 
-def _jm_rebuild_state(task) -> str:
-    """How far the rebuild of this task got: device_controller.
-    jm_raid_rebuild_state, from the member list the task recorded with the
-    "rebuild" stage."""
-    node = db.get_storage_node_by_id(task.node_id)
-    return device_controller.jm_raid_rebuild_state(node, task.function_params.get("from_members"))
-
-
 def task_runner_jm_reshape(task):
     """Rebuild the JM raid of the task's node over its current devices and
     wait for the journal resync (device_controller.reshape_jm_raid).
@@ -320,10 +312,12 @@ def task_runner_jm_reshape(task):
     the outcome this is written against.
 
     The "rebuild" stage says that the old JM may be down, not that it is.
-    Whether it is comes from what the rebuild recorded (_jm_rebuild_state). A
-    task found in the stage while the old JM is untouched starts over from
-    "not started": the checks that let a rebuild begin were made for a moment
-    that has passed, and every one of them is made again.
+    That it is, the task records itself, as ``taken_down``, in the moment
+    before the rebuild deletes the first piece of the stack; the record of
+    the JM does not tell, as other code writes it too. A task found in the
+    stage without it starts over from "not started": the checks that let a
+    rebuild begin were made for a moment that has passed, and every one of
+    them is made again.
 
     The node's devices can change again while the task runs. A task that
     finds the raid no longer matching them when the journals are in sync
@@ -339,7 +333,7 @@ def task_runner_jm_reshape(task):
         raise TaskDefer(f"node is {node.status}")
 
     phase = task.function_params.get("phase")
-    if phase == "rebuild" and _jm_rebuild_state(task) == device_controller.JM_REBUILD_UNTOUCHED:
+    if phase == "rebuild" and not task.function_params.get("taken_down"):
         task = drop_params(task, "phase", "from_members", "down_reported")
         if task is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
@@ -361,26 +355,41 @@ def task_runner_jm_reshape(task):
                           from_members=list(node.jm_device.jm_nvme_bdev_list))
         if task is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
+        # Two runner hosts can each find the cluster quiet for a different
+        # node at the same moment. The stage is on the row now, so of two
+        # such tasks at least one sees the other here, and stands back.
+        for other in tasks_controller.get_active_jm_raid_reshape_tasks(task.cluster_id):
+            if other.uuid != task.uuid and other.function_params.get("phase"):
+                drop_params(task, "phase", "from_members")
+                raise TaskDefer(f"JM raid rebuild waits: the JM raid of node {other.node_id} "
+                                f"is being rebuilt")
         phase = "rebuild"
 
     if phase == "rebuild":
+        was_down = bool(task.function_params.get("taken_down"))
+
+        def _taking_down():
+            # The last moment before the JM goes: recorded on the task, so
+            # that whatever ends this attempt, the task knows the JM is gone.
+            if not was_down and checkpoint(task, taken_down=True) is None:
+                raise TaskAbort("canceled before the JM was taken down")
+
         try:
-            members = device_controller.reshape_jm_raid(node.get_id())
+            members = device_controller.reshape_jm_raid(
+                node.get_id(), from_members=task.function_params.get("from_members"),
+                taken_down=was_down, before_first_delete=_taking_down)
         except (device_controller.JMReshapeNotReady, device_controller.JMReshapeError,
                 RPCException) as e:
-            state = _jm_rebuild_state(task)
-            if state == device_controller.JM_REBUILD_UNTOUCHED:
-                # Nothing was taken down: a member that is not there, or a
-                # call that failed before the first delete. The stage is
-                # dropped with it, so that the attempt that follows checks
-                # every precondition again and not only the one that failed
-                # here.
+            if isinstance(e, device_controller.JMStackUntouched) and not was_down:
+                drop_params(task, "taken_down")
+            if not db.get_task_by_id(task.uuid).function_params.get("taken_down"):
+                # Nothing was taken down: a member that is not there, a call
+                # that failed before the first delete, or that delete failing
+                # with its piece left in place. The stage is dropped with it,
+                # so that the attempt that follows checks every precondition
+                # again and not only the one that failed here.
                 drop_params(task, "phase", "from_members")
                 raise TaskDefer(f"JM raid rebuild waits: {e}")
-            if state == device_controller.JM_REBUILD_BUILT:
-                # Built anew, and the call failed after that: the next cycle
-                # finds it built and goes on to the resync.
-                raise TaskProgress(f"JM raid is rebuilt, finishing the rebuild: {e}")
             if not task.function_params.get("down_reported"):
                 storage_events.jm_raid_rebuild_failing(node, str(e))
                 checkpoint(task, down_reported=True)
@@ -432,8 +441,8 @@ def task_runner_jm_reshape(task):
         # A device of the node changed while this ran, and the task that
         # change queued was folded into this one. The JM is in sync, so it
         # starts over like a task that has touched nothing.
-        drop_params(task, "phase", "from_members", "members", "synced", "ready_polls",
-                    "sync_calls", "down_reported")
+        drop_params(task, "phase", "from_members", "taken_down", "members", "synced",
+                    "ready_polls", "sync_calls", "down_reported")
         raise TaskProgress("the node's devices changed during the rebuild; rebuilding again")
     set_result(task, f"JM raid rebuilt over {task.function_params.get('members')}; journals in sync")
 
@@ -492,19 +501,15 @@ def _give_up_on_device(task):
 def _jm_reshape_owed(task) -> str:
     """The stage a JM raid rebuild task must still finish, or "".
 
-    "rebuild": the old JM was taken down, or the new one was built and the
-    task did not get to record it; the node has no JM, or an empty one.
-    "resync": the new JM is up and its journals were not all brought up to
-    date. The journal coordinator does not replicate by itself to a JM that
-    was away for less than 15 seconds, and the leader reports such a JM ready
-    (device_controller.start_jm_resync), so nothing else would fill it and the
-    gap would show at the node's next restart.
-
-    Nothing is owed before the rebuild started, when the old JM is untouched
-    although the stage was recorded (_jm_rebuild_state), or for a node that
-    is gone."""
-    phase = task.function_params.get("phase")
-    if phase not in ("rebuild", "resync"):
+    What the task began and did not finish (tasks_controller.
+    jm_raid_reshape_task_owes), unless its node is gone. In the "resync"
+    stage that matters as much as in "rebuild": the journal coordinator does
+    not replicate by itself to a JM that was away for less than 15 seconds,
+    and the leader reports such a JM ready (device_controller.
+    start_jm_resync), so nothing else would fill it and the gap would show
+    at the node's next restart."""
+    owed = tasks_controller.jm_raid_reshape_task_owes(task)
+    if not owed:
         return ""
     try:
         node = db.get_storage_node_by_id(task.node_id)
@@ -512,9 +517,7 @@ def _jm_reshape_owed(task) -> str:
         return ""
     if node.status == StorageNode.STATUS_REMOVED:
         return ""
-    if phase == "rebuild" and _jm_rebuild_state(task) == device_controller.JM_REBUILD_UNTOUCHED:
-        return ""
-    return phase
+    return owed
 
 
 def _finish_task(task, ending, result):

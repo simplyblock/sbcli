@@ -797,8 +797,8 @@ def test_a_read_that_fails_before_the_first_delete_leaves_the_jm_up_and_the_stag
     task = env.drive(task_id)
 
     _assert_untouched(env, task, "bdev_get")
-    assert "from_members" not in task.function_params
-    assert env.node().jm_device.reshape_from == []
+    assert "from_members" not in task.function_params and "taken_down" not in task.function_params
+    env.rpcs[NODES[0]].mock.bdev_jm_delete.assert_not_called()
     env.failing_event.assert_not_called()
 
     env.failing_reads.clear()
@@ -806,9 +806,30 @@ def test_a_read_that_fails_before_the_first_delete_leaves_the_jm_up_and_the_stag
     _assert_untouched(env, env.drive(task_id), "cluster is degraded")
 
 
-def test_the_jm_is_recorded_as_being_taken_down_from_its_first_delete(env):
-    """What tells a JM that is down from one that is up is what the rebuild
-    itself recorded, not the JM's status: other code writes that too."""
+def test_a_first_delete_that_fails_and_deletes_nothing_leaves_the_jm_up(env):
+    """Review, 2026-12-01 (third pass): the task had recorded the JM as taken
+    down when the first delete was sent. The delete failed, the JM was up, and
+    later attempts took it down with no cluster-level check."""
+    env.set_device(0, 1, MIGRATED)
+    rpc = env.rpcs[NODES[0]].mock
+    rpc.bdev_jm_delete.side_effect = RPCException("timed out")
+    task_id = env.queue()
+
+    task = env.drive(task_id)
+
+    _assert_untouched(env, task, "timed out")
+    assert "taken_down" not in task.function_params
+    env.failing_event.assert_not_called()
+
+    rpc.bdev_jm_delete.side_effect = env.rpcs[NODES[0]]._jm_taken_down
+    env.set_cluster(status=Cluster.STATUS_DEGRADED)
+    _assert_untouched(env, env.drive(task_id), "cluster is degraded")
+
+
+def test_the_task_records_that_it_took_the_jm_down(env):
+    """What tells a JM that is down from one that is up is what the task
+    recorded in the moment before the first delete. The JM's status does
+    not: other code writes that too."""
     env.set_device(0, 1, MIGRATED)
     env.failing_raids.add(f"raid_jm_{NODES[0]}")
     task_id = env.queue()
@@ -816,8 +837,8 @@ def test_the_jm_is_recorded_as_being_taken_down_from_its_first_delete(env):
     task = env.drive(task_id)
 
     assert task.function_params["phase"] == "rebuild"
+    assert task.function_params["taken_down"] is True
     assert task.function_params["from_members"] == _members(4)
-    assert env.node().jm_device.reshape_from == _members(4)
     env.failing_event.assert_called_once()
 
     # A device restart on the node sets the JM online when it finds its raid.
@@ -829,8 +850,56 @@ def test_the_jm_is_recorded_as_being_taken_down_from_its_first_delete(env):
 
     env.failing_raids.clear()
     env.run_to_done(task_id)
-    assert env.node().jm_device.reshape_from == []
     assert env.node().jm_device.jm_nvme_bdev_list == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
+
+
+def test_a_jm_rebuilt_over_the_members_it_began_with_is_still_owed_its_resync(env):
+    """Review, 2026-12-01 (third pass): the JM is down, the build fails, and
+    the device whose loss started the rebuild is back. The members the
+    rebuild ends on are the ones it began with, and a record that is compared
+    with them says nothing was done."""
+    env.set_device(0, 1, MIGRATED)
+    env.failing_raids.add(f"raid_jm_{NODES[0]}")
+    task_id = env.queue()
+    env.drive(task_id)
+    env.set_device(0, 1, ONLINE)
+    env.failing_raids.clear()
+    built = len(env.created)
+    _cancel(env, task_id)
+
+    _assert_kept(env, task_id, env.drive(task_id), "rebuild")
+
+    env.run_to_done(task_id)
+    assert len(env.created) > built
+    assert env.node().jm_device.jm_nvme_bdev_list == _members(4)
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
+    assert sorted(set(env.synced)) == ALL_SYNCED
+
+
+def test_of_two_tasks_that_found_the_cluster_quiet_at_once_one_stands_back(env):
+    """Two runner hosts, each with the task of another node: the checks and
+    the record of the stage are not one step. The stage of the other task is
+    on its row when this one has recorded its own."""
+    env.set_device(0, 1, MIGRATED)
+    env.set_device(1, 1, MIGRATED)
+    first, second = env.queue(0), env.queue(1)
+    tasks_runner_restart.checkpoint(env.task(second), phase="rebuild", from_members=_members(4))
+
+    # As if the checks had been made before the other task recorded its stage.
+    with patch.object(tasks_runner_restart, "_jm_reshape_blocker", return_value=""):
+        task = env.drive(first)
+
+    _assert_untouched(env, task, f"the JM raid of node {NODES[1]} is being rebuilt")
+    assert "from_members" not in task.function_params
+
+
+def test_a_canceled_task_that_took_nothing_down_does_not_swallow_a_new_request(env):
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", from_members=_members(4))
+    _cancel(env, task_id)
+
+    assert tasks_controller.add_jm_raid_reshape_task(CLUSTER, NODES[0])
 
 
 def test_a_second_device_change_does_not_make_a_rebuilt_jm_look_untouched(env):
@@ -840,7 +909,8 @@ def test_a_second_device_change_does_not_make_a_rebuilt_jm_look_untouched(env):
     empty all the same."""
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
-    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", from_members=_members(4))
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", from_members=_members(4),
+                                    taken_down=True)
     device_controller.reshape_jm_raid(NODES[0])
     env.set_device(0, 2, MIGRATED)
     _cancel(env, task_id)
@@ -965,7 +1035,8 @@ def test_a_task_canceled_while_the_jm_was_being_rebuilt_goes_on_to_the_resync(en
     empty."""
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
-    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", from_members=_members(4))
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", from_members=_members(4),
+                                    taken_down=True)
     device_controller.reshape_jm_raid(NODES[0])
     built = len(env.created)
     _cancel(env, task_id)

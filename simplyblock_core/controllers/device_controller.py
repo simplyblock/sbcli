@@ -1512,6 +1512,12 @@ class JMReshapeError(Exception):
     taken down. The node has no journal of its own until a retry succeeds."""
 
 
+class JMStackUntouched(JMReshapeError):
+    """The first call that would have deleted a piece of a node's JM stack
+    failed, and the piece is still there: the teardown was announced
+    (_delete_jm_stack, ``before_first_delete``) and took nothing down."""
+
+
 def _devices_of_jm_member(snode: StorageNode, member: str) -> list[NVMeDevice]:
     """The data devices that share their physical device with the JM raid
     member ``member``: the inverse of _jm_raid_member_of_device.
@@ -1611,74 +1617,38 @@ def _delete_jm_stack(snode: StorageNode, rpc_client: RPCClient, before_first_del
     ``before_first_delete`` is called once, right before the first call that
     deletes something, and not at all when nothing is there to delete. The
     calls before it only read: one of them failing leaves the stack as it
-    was."""
+    was. When that first delete fails and the piece is found still there,
+    JMStackUntouched is raised in place of the RPCException; a piece that
+    cannot be asked for counts as gone."""
     jm = snode.jm_device
     pending = [before_first_delete] if before_first_delete else []
+    deleted: list = []
 
-    def _delete(call, *args, **kwargs):
+    def _delete(present, call, *args, **kwargs):
         if pending:
             pending.pop()()
-        return call(*args, **kwargs)
+        try:
+            result = call(*args, **kwargs)
+        except RPCException as e:
+            if not deleted and present():
+                raise JMStackUntouched(str(e)) from e
+            raise
+        deleted.append(call)
+        return result
 
     if snode.enable_ha_jm and jm.nvmf_nqn and rpc_client.subsystem_get(jm.nvmf_nqn):
-        _delete(rpc_client.subsystem_delete, jm.nvmf_nqn)
+        _delete(lambda: rpc_client.subsystem_get(jm.nvmf_nqn), rpc_client.subsystem_delete, jm.nvmf_nqn)
     if jm.pt_bdev and rpc_client.bdev_get(jm.pt_bdev):
-        _delete(rpc_client.bdev_PT_NoExcl_delete, jm.pt_bdev)
+        _delete(lambda: rpc_client.bdev_get(jm.pt_bdev), rpc_client.bdev_PT_NoExcl_delete, jm.pt_bdev)
     if jm.jm_bdev and rpc_client.bdev_get(jm.jm_bdev):
-        _delete(rpc_client.bdev_jm_delete, jm.jm_bdev, safe_removal=snode.enable_ha_jm)
+        _delete(lambda: rpc_client.bdev_get(jm.jm_bdev), rpc_client.bdev_jm_delete, jm.jm_bdev,
+                safe_removal=snode.enable_ha_jm)
     if jm.alceml_bdev and rpc_client.bdev_get(jm.alceml_bdev):
-        _delete(rpc_client.bdev_alceml_delete, jm.alceml_bdev)
+        _delete(lambda: rpc_client.bdev_get(jm.alceml_bdev), rpc_client.bdev_alceml_delete, jm.alceml_bdev)
     raids = [r.get("name", "") for r in rpc_client.bdev_raid_get_bdevs(category="all") or []]
     # Shortest name first: the top raid1 goes before the legs it sits on.
     for name in sorted((n for n in raids if jm_raid.is_jm_raid_bdev(n, snode.get_id())), key=len):
-        _delete(rpc_client.bdev_raid_delete, name)
-
-
-#: What a rebuild of a node's JM raid did to the JM (jm_raid_rebuild_state).
-JM_REBUILD_UNTOUCHED = "untouched"
-JM_REBUILD_DOWN = "down"
-JM_REBUILD_BUILT = "built"
-
-
-def jm_raid_rebuild_state(snode: StorageNode, from_members) -> str:
-    """How far a rebuild of the JM raid of ``snode`` got that set out from the
-    member list ``from_members``.
-
-    - JM_REBUILD_DOWN: the rebuild began taking the stack down and no new one
-      is recorded (JMDevice.reshape_from, written right before the first
-      delete). The node has no JM, or pieces of one.
-    - JM_REBUILD_BUILT: the record names other members than the rebuild set
-      out from. The new JM is up, and it was created empty.
-    - JM_REBUILD_UNTOUCHED: the record still names ``from_members`` and nothing
-      was taken down. The JM the node had is the JM it has.
-
-    The answer comes from what the rebuild itself recorded, and from nothing
-    that changes for other reasons: not from the JM's status, which a device
-    restart and the removal of a raid leg write too, and not from the members
-    the node's devices call for now, which a second device change moves."""
-    jm = snode.jm_device
-    if jm is None or jm.reshape_from:
-        return JM_REBUILD_DOWN
-    if list(jm.jm_nvme_bdev_list) == list(from_members or []):
-        return JM_REBUILD_UNTOUCHED
-    return JM_REBUILD_BUILT
-
-
-def _mark_jm_rebuild_started(node_id: str) -> None:
-    """Record that the JM stack of the node is being taken down: the member
-    list it was built over (JMDevice.reshape_from) and the status, in one
-    write."""
-    def _mut(node):
-        jm = node.jm_device
-        if jm is None:
-            return False
-        if not jm.reshape_from:
-            jm.reshape_from = list(jm.jm_nvme_bdev_list)
-        jm.status = JMDevice.STATUS_UNAVAILABLE
-        return True
-
-    db_controller = DBController()
-    db_controller.atomic_update(db_controller.get_storage_node_by_id(node_id), _mut)
+        _delete(lambda n=name: rpc_client.bdev_get(n), rpc_client.bdev_raid_delete, name)
 
 
 #: How long the rebuild waits for the other nodes to let go of the JM it took
@@ -1800,7 +1770,8 @@ def jm_journal_names(snode: StorageNode) -> list[str]:
     return [journal["lvs"] for journal in _jm_journals(snode)]
 
 
-def reshape_jm_raid(node_id: str) -> list[str]:
+def reshape_jm_raid(node_id: str, from_members=None, taken_down: bool = False,
+                    before_first_delete=None) -> list[str]:
     """Rebuild the JM raid of a node over the devices it has now, empty, and
     return the new member list.
 
@@ -1820,10 +1791,26 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     needs is not there, or the JM is up and emptying it would lose the only
     copy of a journal (jm_raid_reshape_unsafe). Raises JMReshapeError or an
     RPCException once the old stack is down; calling again finishes the
-    rebuild. An RPCException can also come from a call that only reads,
-    before the first delete: jm_raid_rebuild_state tells the two apart. A call
-    that finds the JM already built over the target members returns them and
-    builds nothing."""
+    rebuild. A call that finds the JM already built over the target members
+    returns them and builds nothing.
+
+    Whether a call took anything down is not something the record of the JM
+    tells afterwards: its status is written by other code too, and the member
+    list a rebuild ends on can be the one it began with. So the caller is
+    told, and keeps the fact itself:
+
+    - ``before_first_delete`` is called right before the first piece of the
+      stack is deleted, or before the build when nothing was left to delete.
+      An RPCException raised before it came from a call that only reads. It
+      may raise, which stops the rebuild with the stack as it was.
+    - JMStackUntouched is raised when that first delete failed and left its
+      piece in place; the JM is as it was, its status included.
+    - ``taken_down`` says an earlier call of the same rebuild got past that
+      point, and ``from_members`` names the members the JM had then. A JM
+      found built over the target is then taken for the result of the
+      rebuild only when its members differ from those: over the same
+      members, it may be the old record with pieces of a build under it, and
+      it is built again, which loses nothing as it is empty either way."""
     db_controller = DBController()
     snode = db_controller.get_storage_node_by_id(node_id)
     reason = jm_raid_reshape_not_ready(snode)
@@ -1834,7 +1821,8 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     rpc_client = snode.rpc_client()
 
     if rpc_client.bdev_get(jm.jm_bdev):
-        if list(jm.jm_nvme_bdev_list) == list(target):
+        ambiguous = taken_down and list(jm.jm_nvme_bdev_list) == list(from_members or [])
+        if list(jm.jm_nvme_bdev_list) == list(target) and not ambiguous:
             # An earlier call built it and the caller did not get to record
             # that (a runner that died after the build, a status write that
             # failed). Building again would format a JM that is being, or
@@ -1852,12 +1840,28 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     layout = jm_raid.layout_of_record(jm.jm_nvme_bdev_list, jm.raid_bdev, jm.jm_leg_bdevs)
     logger.info("Rebuilding the JM raid of node %s: members %s -> %s (%s)",
                 node_id, jm.jm_nvme_bdev_list, target, layout)
-    # The record says the stack is being taken down from the moment before
-    # the first delete, and not earlier: a call that fails before that leaves
-    # the JM up, and the caller has to be able to tell.
-    _delete_jm_stack(snode, rpc_client, before_first_delete=lambda: _mark_jm_rebuild_started(node_id))
-    # Nothing was there to delete: an earlier call took it all down.
-    _mark_jm_rebuild_started(node_id)
+    status_before = jm.status
+    announced = []
+
+    def _taking_down():
+        # The caller first: it may refuse, and then nothing is changed.
+        if before_first_delete:
+            before_first_delete()
+        announced.append(True)
+        set_jm_device_state(jm.get_id(), JMDevice.STATUS_UNAVAILABLE)
+
+    try:
+        _delete_jm_stack(snode, rpc_client, before_first_delete=_taking_down)
+    except JMStackUntouched:
+        # A plain status write: no node was told the JM is gone, so none has
+        # to be told to connect again.
+        db_controller.atomic_update(
+            db_controller.get_storage_node_by_id(node_id),
+            lambda n, v=status_before: setattr(n.jm_device, "status", v) if n.jm_device else False)
+        raise
+    if not announced:
+        # Nothing was there to delete: an earlier call took it all down.
+        _taking_down()
     _wait_for_peers_to_release_jm(snode)
     new_jm = storage_node_ops._create_jm_stack_on_raid(
         rpc_client, target, snode, after_restart=False, layout=layout)

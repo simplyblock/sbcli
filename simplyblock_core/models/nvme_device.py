@@ -253,13 +253,6 @@ class JMDevice(NVMeDevice):
     # mounting such a leg as current; a leg leaves it only once its rebuild is
     # seen complete (SFAM-2843).
     stale_jm_legs: list[str] = default_factory(list)
-    # The member list this JM was built over, written by the rebuild of the
-    # raid (device_controller.reshape_jm_raid) in the moment before it takes
-    # the first piece of the stack down. While it is set, the JM is down or
-    # being built anew. It is gone with the record that replaces this one: the
-    # one the rebuild writes, or the one a node restart writes when it puts
-    # the stack back over the recorded members.
-    reshape_from: list[str] = default_factory(list)
 
 
 class RemoteDevice(BaseModel):

@@ -22,9 +22,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from simplyblock_core import jm_raid, utils
-from simplyblock_core.controllers import device_controller
+from simplyblock_core.controllers import device_controller, tasks_controller
+from simplyblock_core.models.job_schedule import JobSchedule
 from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
+from simplyblock_core.rpc_client import RPCException
 
 ONLINE = NVMeDevice.STATUS_ONLINE
 MIGRATED = NVMeDevice.STATUS_FAILED_AND_MIGRATED
@@ -322,41 +324,70 @@ class TestNotReady(unittest.TestCase):
         self.assertIn("no JM raid", self._reason(snode))
 
 
-# -- how far a rebuild got is read from what the rebuild recorded -------------
+# -- the teardown tells its caller when it begins, and when it did not ---------
 
-def _node_with_jm(members, reshape_from=(), status=JMDevice.STATUS_ONLINE):
+def _node_with_jm(members):
     node = StorageNode()
     node.jm_device = JMDevice()
     node.jm_device.jm_nvme_bdev_list = list(members)
-    node.jm_device.reshape_from = list(reshape_from)
-    node.jm_device.status = status
+    node.jm_device.jm_bdev, node.jm_device.alceml_bdev = "jm_x", "alceml_x"
     return node
 
 
-@pytest.mark.parametrize("node, expected", [
-    (_node_with_jm(["a", "b", "c"]), device_controller.JM_REBUILD_UNTOUCHED),
-    # The status is written by other code too and decides nothing.
-    (_node_with_jm(["a", "b", "c"], status=JMDevice.STATUS_UNAVAILABLE),
-     device_controller.JM_REBUILD_UNTOUCHED),
-    (_node_with_jm(["a", "b", "c"], reshape_from=["a", "b", "c"]), device_controller.JM_REBUILD_DOWN),
-    (_node_with_jm(["a", "b", "c"], reshape_from=["a", "b", "c"], status=JMDevice.STATUS_ONLINE),
-     device_controller.JM_REBUILD_DOWN),
-    (_node_with_jm(["a", "c"]), device_controller.JM_REBUILD_BUILT),
-], ids=["untouched", "untouched, unavailable", "down", "down, set online", "built"])
-def test_jm_raid_rebuild_state(node, expected):
-    assert device_controller.jm_raid_rebuild_state(node, ["a", "b", "c"]) == expected
-
-
 def test_the_teardown_announces_its_first_delete_and_no_read_before_it():
-    snode = _node_with_jm(["a", "b"])
-    snode.jm_device.jm_bdev, snode.jm_device.alceml_bdev = "jm_x", "alceml_x"
     calls = []
     rpc = MagicMock()
     rpc.bdev_get.side_effect = lambda name: calls.append(("read", name)) or {"name": name}
     rpc.bdev_jm_delete.side_effect = lambda *a, **k: calls.append(("delete", "jm_x"))
     rpc.bdev_raid_get_bdevs.return_value = []
 
-    device_controller._delete_jm_stack(snode, rpc, before_first_delete=lambda: calls.append(("mark", "")))
+    device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc,
+                                       before_first_delete=lambda: calls.append(("mark", "")))
 
     assert calls[:3] == [("read", "jm_x"), ("mark", ""), ("delete", "jm_x")]
     assert calls.count(("mark", "")) == 1
+
+
+def test_a_first_delete_that_fails_and_leaves_its_piece_says_the_stack_is_untouched():
+    rpc = MagicMock()
+    rpc.bdev_get.return_value = {"name": "jm_x"}
+    rpc.bdev_jm_delete.side_effect = RPCException("timed out")
+
+    with pytest.raises(device_controller.JMStackUntouched):
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+
+    rpc.bdev_alceml_delete.assert_not_called()
+
+
+def test_a_first_delete_that_fails_and_took_its_piece_is_a_plain_failure():
+    rpc = MagicMock()
+    rpc.bdev_get.side_effect = [{"name": "jm_x"}, None]
+    rpc.bdev_jm_delete.side_effect = RPCException("connection lost")
+
+    with pytest.raises(RPCException) as raised:
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+
+    assert not isinstance(raised.value, device_controller.JMStackUntouched)
+
+
+def test_a_later_delete_that_fails_is_a_plain_failure():
+    rpc = MagicMock()
+    rpc.bdev_get.return_value = {"name": "x"}
+    rpc.bdev_alceml_delete.side_effect = RPCException("timed out")
+
+    with pytest.raises(RPCException) as raised:
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+
+    assert not isinstance(raised.value, device_controller.JMStackUntouched)
+
+
+@pytest.mark.parametrize("params, owed", [
+    ({}, ""),
+    ({"phase": "rebuild"}, ""),
+    ({"phase": "rebuild", "taken_down": True}, "rebuild"),
+    ({"phase": "resync"}, "resync"),
+])
+def test_what_a_rebuild_task_owes(params, owed):
+    task = JobSchedule()
+    task.function_params = params
+    assert tasks_controller.jm_raid_reshape_task_owes(task) == owed
