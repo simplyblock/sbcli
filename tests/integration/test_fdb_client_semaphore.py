@@ -6,10 +6,9 @@ creates no ``sem.mp-*`` file and starts no multiprocessing resource tracker
 (see simplyblock_core/fdb_client.py).
 """
 
-import multiprocessing
+import multiprocessing.resource_tracker
 import os
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import resource_tracker
 
 import fdb
 import pytest
@@ -81,7 +80,7 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     db = DBController()
     _seed(db)
     files_before = _semaphore_files()
-    tracker_before = resource_tracker._resource_tracker._pid
+    tracker_before = multiprocessing.resource_tracker._resource_tracker._pid
 
     def read():
         blocked_on = _read_until_blocked(db)
@@ -95,4 +94,4 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     assert all(blocked_on is not None for blocked_on, _new in results)
     assert [new for _blocked_on, new in results] == [set()] * 16
     if tracker_before is None:
-        assert resource_tracker._resource_tracker._pid is None, "reading the database started a resource tracker"
+        assert multiprocessing.resource_tracker._resource_tracker._pid is None, "reading the database started a resource tracker"

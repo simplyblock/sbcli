@@ -61,4 +61,13 @@ def unlink_semaphores_as_they_are_created() -> None:
     files, and no process of the control plane runs there.
     """
     if _START_METHOD in multiprocessing.get_all_start_methods():
+        # Why fork, and why forced: the FoundationDB client waits on a
+        # multiprocessing.Semaphore per thread. Under forkserver (the default
+        # on Linux since Python 3.14) each one is a file in /dev/shm plus a
+        # resource-tracker process, and the file is leaked whenever the tracker
+        # cannot be started. Under fork the semaphore is unlinked as it is
+        # created. Nothing is forked here; only that is wanted of the setting.
+        # Measured on python:3.14-slim, one Semaphore(0):
+        #   forkserver: name /mp-…, one sem.mp-* file, a tracker process
+        #   fork:       name None,  no file,           no tracker
         multiprocessing.set_start_method(_START_METHOD, force=True)
