@@ -5,6 +5,42 @@ from http import HTTPStatus
 from logger_config import setup_logger
 from utils.common_utils import sleep_n_sec
 
+#: (connect, read) timeout for the API calls that had none.
+#:
+#: requests defaults to no timeout, and "no timeout" is not "a long time", it
+#: is for ever. Run 46439746856 stopped testing 11h30m before anyone noticed
+#: because of it. py-spy on the stress process, taken while it was stuck:
+#:
+#:     Thread 1917581 (idle): "MainThread"
+#:         SocketIO.readinto (socket.py:729)
+#:         HTTPResponse._read_status (http/client.py:304)
+#:         ...
+#:         get (requests/api.py:87)
+#:         SbcliUtils.get_request (utils/sbcli_utils.py:138)
+#:         SbcliUtils.get_storage_node_details (sbcli_utils.py:955)
+#:         SbcliUtils.wait_for_storage_node_status (sbcli_utils.py:1041)
+#:         _perform_outage (...quick_outage.py:1319)
+#:
+#: One GET, issued while waiting for a node to go down after a network
+#: outage on vm202, never came back. Nothing was wrong with the cluster: it
+#: was ACTIVE with four nodes online, every task done, and the alert sampler
+#: on another thread went on collecting 200s every five minutes for the whole
+#: 11h30m. One wedged TCP connection, which is exactly what a read timeout is
+#: for.
+#:
+#: It also silently disabled the retry around it, and the poll budget above
+#: that: wait_for_storage_node_status counts polls rather than seconds, so a
+#: call that never returns means the count never decrements and the limit can
+#: never be reached.
+#:
+#: post_request and put_request already passed timeout=100. Only the two read
+#: verbs were missed -- and the read verb is the one every polling loop uses.
+#: The read half here is longer than theirs because these endpoints enumerate
+#: the cluster and are slow under load; a timeout is not a failure, since
+#: every caller sits inside a 10-attempt retry whose `except Exception`
+#: already catches requests.exceptions.Timeout.
+API_TIMEOUT = (10, 180)
+
 
 class SbcliUtils:
     """Contains all API calls
@@ -66,6 +102,12 @@ class SbcliUtils:
     def _is_transient_error(exc):
         """Return True if *exc* looks like a transient API outage (503,
         502, connection refused, etc.) rather than a permanent failure."""
+        # A timeout is transient by definition, and it is the case this
+        # classifier most needs to admit: without it a wedged connection
+        # burns the retries and raises, instead of waiting for the API the
+        # way a refused connection does.
+        if isinstance(exc, requests.exceptions.Timeout):
+            return True
         if isinstance(exc, requests.exceptions.ConnectionError):
             return True
         if isinstance(exc, requests.exceptions.HTTPError):
@@ -135,7 +177,8 @@ class SbcliUtils:
         data = None
         while retry > 0:
             try:
-                resp = requests.get(request_url, headers=headers)
+                resp = requests.get(request_url, headers=headers,
+                                    timeout=API_TIMEOUT)
                 if resp.status_code == HTTPStatus.OK:
                     data = resp.json()
                     return data
@@ -248,7 +291,8 @@ class SbcliUtils:
         retry = 10
         while retry > 0:
             try:
-                resp = requests.delete(request_url, headers=headers)
+                resp = requests.delete(request_url, headers=headers,
+                                       timeout=API_TIMEOUT)
                 if resp.status_code == HTTPStatus.OK:
                     data = resp.json()
                     return data
