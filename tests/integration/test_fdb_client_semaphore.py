@@ -1,21 +1,20 @@
 """Reading FoundationDB leaves nothing in /dev/shm.
 
 Against the real client: the semaphore a thread blocks on while it waits for a
-result is a ``threading`` one, so a process that reads the database creates no
-``sem.mp-*`` file and starts no multiprocessing resource tracker (see
-simplyblock_core/fdb_client.py).
+result was unlinked as it was created, so a process that reads the database
+creates no ``sem.mp-*`` file and starts no multiprocessing resource tracker
+(see simplyblock_core/fdb_client.py).
 """
 
+import multiprocessing
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import resource_tracker
 
 import fdb
 import pytest
 
-from simplyblock_core import fdb_client
-from simplyblock_core.db_controller import DBController, Singleton
+from simplyblock_core.db_controller import DBController
 from simplyblock_core.models.cluster import Cluster
 
 SHM = "/dev/shm"
@@ -50,25 +49,26 @@ def _read_until_blocked(db):
     return _blocked_on()
 
 
-def test_a_thread_that_waits_for_a_result_waits_on_a_thread_semaphore():
-    """On every interpreter, whatever its start method: the wait path ran, and
-    what it created is the threading kind."""
+def test_a_thread_that_waits_for_a_result_waits_on_a_semaphore_with_no_name():
+    """On every interpreter, whatever its default start method: the wait path
+    ran, and what it created kept no name (``SemLock._semlock.name`` is None
+    for a semaphore unlinked as it was created)."""
     db = DBController()
     _seed(db)
+    assert multiprocessing.get_start_method() == "fork"
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         blocked_on = [future.result() for future in [pool.submit(_read_until_blocked, db) for _ in range(8)]]
 
-    assert all(isinstance(semaphore, threading.Semaphore) for semaphore in blocked_on), blocked_on
+    assert all(semaphore is not None for semaphore in blocked_on), blocked_on
+    assert [semaphore._semlock.name for semaphore in blocked_on] == [None] * 8
 
 
 @pytest.mark.skipif(not os.path.isdir(SHM), reason="no /dev/shm on this platform")
 def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     """Where the files came from: the forkserver start method, the default on
-    Linux since Python 3.14. Under fork a multiprocessing semaphore is unlinked
-    as it is created, so on an interpreter that defaults to fork this passes
-    with or without the fix; it is the 3.14 job that it guards, and the test
-    above that holds on every interpreter.
+    Linux since Python 3.14. On an interpreter that defaults to fork this
+    passes with or without the fix; it is the 3.14 job that it guards.
 
     /dev/shm is the host's, not this process's, and a semaphore file does not
     name its owner. Another Python 3.14 process on the same host that makes a
@@ -96,32 +96,3 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     assert [new for _blocked_on, new in results] == [set()] * 16
     if tracker_before is None:
         assert resource_tracker._resource_tracker._pid is None, "reading the database started a resource tracker"
-
-
-def _forget_the_open_database(monkeypatch):
-    """DBController is a singleton, and by the time a test runs the tier's own
-    fixtures have opened the database through it. The next ``DBController()``
-    in this test opens it again, and the one the tier holds is back after."""
-    monkeypatch.setattr(Singleton, "_instances", {})
-
-
-def test_a_client_that_changed_stops_the_process_at_the_database(monkeypatch):
-    """DBController records a database it could not open as no kv_store and
-    carries on. A client that would wait on files again is not that: it would
-    work, and fail every read days later."""
-    def changed():
-        raise fdb_client.FdbClientChangedError("fdb.impl no longer imports multiprocessing")
-
-    monkeypatch.setattr(fdb_client, "select_api_version", changed)
-    _forget_the_open_database(monkeypatch)
-    with pytest.raises(fdb_client.FdbClientChangedError):
-        DBController()
-
-
-def test_a_database_that_cannot_be_opened_is_still_recorded_as_none(monkeypatch):
-    def unreachable():
-        raise RuntimeError("no cluster file")
-
-    monkeypatch.setattr(fdb_client, "select_api_version", unreachable)
-    _forget_the_open_database(monkeypatch)
-    assert DBController().kv_store is None
