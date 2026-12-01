@@ -103,6 +103,32 @@ class TestStoragePoolMaxUnavailable(unittest.TestCase):
         self.assertEqual(value, 1)
 
 
+class TestAClusterSpreadOverSites(unittest.TestCase):
+    """On a cluster spread over sites a failure domain is not a rack. With a
+    stretched control plane the failure domain of a node is its site, and with
+    sync replication the cluster's nodes are on two sites while the pool
+    selects the workers of one. A pool sized by failure domain there would let
+    a rollout take a site's worth of workers at once, so such a cluster keeps
+    what it had: the fault tolerance, counted in workers."""
+
+    def test_a_sync_replication_cluster_is_counted_in_workers(self):
+        cluster = _cluster()
+        cluster.sync_replication = True
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3)), 1)
+
+    def test_nodes_that_carry_a_site_are_counted_in_workers(self):
+        nodes = _racks(3, 3)
+        for node in nodes:
+            node.site = "site-a" if node.failure_domain == 0 else "site-b"
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), nodes), 1)
+
+    def test_the_owners_cap_still_narrows_it(self):
+        cluster = _cluster(npcs=2, tolerance=2)
+        cluster.sync_replication = True
+        value = cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3, 3), worker_cap=1)
+        self.assertEqual(value, 1)
+
+
 class TestMaxConcurrentWorkerRestartsFromCR(unittest.TestCase):
 
     def _read(self, cr):

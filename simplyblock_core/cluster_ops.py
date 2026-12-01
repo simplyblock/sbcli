@@ -1637,7 +1637,8 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
         it, so the pool may take the workers of the ``max_fault_tolerance``
         largest domains.
       * Everywhere else a unit is a worker, and the answer is the fault
-        tolerance.
+        tolerance. That includes a cluster spread over sites, sync replication
+        or a stretched control plane, where a failure domain is a site.
 
     This is the same rule the operator applies to a maintenance window, and
     the pool is only the outer bound: OpenShift does not know the domains, so
@@ -1653,7 +1654,13 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
 
     nodes = [n for n in nodes if n.status != StorageNode.STATUS_REMOVED]
     chunks = cluster.distr_ndcs + cluster.distr_npcs
-    if cluster.enable_failure_domain and cluster.distr_npcs >= 1 \
+    # A cluster spread over sites keeps the count in workers. With a stretched
+    # control plane the failure domain of a node is its site, and with sync
+    # replication the nodes are on two sites while the pool selects the workers
+    # of one: sized by failure domain, the pool would let a rollout take a
+    # site's worth of workers at once.
+    over_sites = cluster.sync_replication or any(n.site for n in nodes)
+    if cluster.enable_failure_domain and cluster.distr_npcs >= 1 and not over_sites \
             and nodes and all(n.failure_domain >= 0 for n in nodes):
         workers_by_domain: dict[int, set] = {}
         for node in nodes:
