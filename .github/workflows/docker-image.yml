@@ -36,7 +36,5 @@ jobs:
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       short_sha: ${{ needs.resolve.outputs.short_sha }}
-      push_dockerhub: true
-      push_ecr: true
       push_internal: true
     secrets: inherit
