@@ -18,6 +18,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Annotated, Any, NamedTuple
 
+import urllib3
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from kubernetes import client, config
@@ -39,6 +40,13 @@ from kubernetes.client import (
 from kubernetes.stream import stream
 from prettytable import PrettyTable
 from pydantic import Field, SecretStr
+from tenacity import (
+    Retrying,
+    before_sleep_log,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_fixed,
+)
 
 import docker
 from docker import DockerClient
@@ -4403,6 +4411,13 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
     to it, so deploying the storage does not lift a limit the workers were
     already under. A pool that inherited nothing takes the value as asked.
 
+    The pool is read for that limit before it is written, and a pool that
+    cannot be read is not written: without the limit a value could lift it,
+    and nothing else keeps to it. The pool then stays as the Job created it,
+    which was under the limit. The read is tried a few times first, because
+    activation happens once and a refusal that passes should not leave the
+    pool at its bring-up width.
+
     OpenShift-only: MachineConfigPool is an OCP CRD, so this is a no-op on k3s
     or when CPU topology was never applied (pool absent). Never raises — this
     is rollout pacing, not business logic, and must not crash activation or
@@ -4417,13 +4432,20 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
     try:
         load_kube_config_with_fallback()
         api = client.CustomObjectsApi()
-        pool = api.get_cluster_custom_object(
-            group="machineconfiguration.openshift.io",
-            version="v1",
-            plural="machineconfigpools",
-            name=mcp_name,
-        )
-        annotations = (pool.get("metadata") or {}).get("annotations") or {}
+        pool = None
+        for attempt in Retrying(
+                stop=stop_after_attempt(4), wait=wait_fixed(3), reraise=True,
+                retry=retry_if_exception(
+                    lambda e: not (isinstance(e, ApiException) and e.status in (401, 403, 404))),
+                before_sleep=before_sleep_log(logger, logging.WARNING)):
+            with attempt:
+                pool = api.get_cluster_custom_object(
+                    group="machineconfiguration.openshift.io",
+                    version="v1",
+                    plural="machineconfigpools",
+                    name=mcp_name,
+                )
+        annotations = ((pool or {}).get("metadata") or {}).get("annotations") or {}
         inherited = str(annotations.get(names.inherited_limit_annotation) or "")
         if inherited.isdigit() and 1 <= int(inherited) < value:
             logger.info(f"MachineConfigPool {mcp_name} inherited maxUnavailable={inherited}; "
@@ -4512,7 +4534,9 @@ def get_max_concurrent_worker_restarts_from_cr(cr_name, cr_namespace, cr_plural=
     Returns None when the cluster has no CR, the cap is unstated, or the CR
     cannot be read: each of those is a cluster this knows no cap for, and the
     caller then applies the storage's own limit alone. Never raises, like the
-    pool patch it feeds.
+    pool patch it feeds: it is read at the end of an activation, and a
+    connection that drops there, which is urllib3's error and not the API's,
+    must not fail the activation.
     """
     if not cr_name or not cr_namespace:
         return None
@@ -4525,13 +4549,14 @@ def get_max_concurrent_worker_restarts_from_cr(cr_name, cr_namespace, cr_plural=
             plural=cr_plural or "storageclusters",
             name=cr_name,
         )
-    except (ApiException, config.ConfigException) as e:
+        value = (cr.get("spec") or {}).get("maxConcurrentWorkerRestarts")
+        if value is None:
+            return None
+        return max(int(value), 1)
+    except (ApiException, config.ConfigException, urllib3.exceptions.HTTPError, OSError,
+            AttributeError, TypeError, ValueError) as e:
         logger.warning(f"Failed to read maxConcurrentWorkerRestarts from CR {cr_name}: {e}")
         return None
-    value = (cr.get("spec") or {}).get("maxConcurrentWorkerRestarts")
-    if value is None:
-        return None
-    return max(int(value), 1)
 
 
 def patch_cr_status(

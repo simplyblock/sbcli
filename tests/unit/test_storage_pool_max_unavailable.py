@@ -121,6 +121,26 @@ class TestMaxConcurrentWorkerRestartsFromCR(unittest.TestCase):
     def test_a_cluster_with_no_custom_resource_has_no_cap(self):
         self.assertIsNone(utils.get_max_concurrent_worker_restarts_from_cr("", ""))
 
+    def _read_failing_with(self, error):
+        api = MagicMock()
+        api.get_namespaced_custom_object.side_effect = error
+        with patch.object(utils, "load_kube_config_with_fallback"), \
+                patch.object(utils.client, "CustomObjectsApi", return_value=api):
+            return utils.get_max_concurrent_worker_restarts_from_cr("a-cluster", "simplyblock")
+
+    def test_an_api_server_that_cannot_be_reached_is_no_cap_and_no_crash(self):
+        """The read is the last thing an activation does before it is done. A
+        connection that drops there raises urllib3's error, which is not the
+        API's, and it took the activation with it."""
+        from urllib3.exceptions import MaxRetryError
+        self.assertIsNone(self._read_failing_with(MaxRetryError(None, "/apis", "connection refused")))
+        self.assertIsNone(self._read_failing_with(ConnectionResetError("reset by peer")))
+
+    def test_a_cap_that_is_not_a_number_is_no_cap_and_no_crash(self):
+        self.assertIsNone(self._read({"spec": {"maxConcurrentWorkerRestarts": "two"}}))
+        self.assertIsNone(self._read({"spec": {"maxConcurrentWorkerRestarts": {"a": 1}}}))
+        self.assertIsNone(self._read({"spec": "not a mapping"}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -173,6 +173,47 @@ class TestEveryLaterValueStaysUnderIt(unittest.TestCase):
             self.assertTrue(utils.set_storage_mcp_max_unavailable("cluster1", wanted))
         return api.patch_cluster_custom_object.call_args.kwargs["body"]["spec"]["maxUnavailable"]
 
+    def test_a_pool_that_could_not_be_read_at_first_is_read_again(self):
+        """One refused read must not leave the pool at its bring-up width for
+        good: activation happens once."""
+        from kubernetes.client.rest import ApiException
+        api = MagicMock()
+        api.get_cluster_custom_object.side_effect = [
+            ApiException(status=503, reason="Service Unavailable"),
+            {"metadata": {"annotations": {NAMES.inherited_limit_annotation: "5"}}},
+        ]
+        with patch.object(utils, "load_kube_config_with_fallback"), \
+                patch.object(utils.client, "CustomObjectsApi", return_value=api), \
+                patch.object(utils.time, "sleep"):
+            self.assertTrue(utils.set_storage_mcp_max_unavailable("cluster1", 10))
+        self.assertEqual(
+            api.patch_cluster_custom_object.call_args.kwargs["body"]["spec"]["maxUnavailable"], 5)
+
+    def test_a_pool_that_cannot_be_read_is_not_written_blind(self):
+        """Without the read the limit the pool inherited is not known, and a
+        value written without it could lift that limit. Nothing but this code
+        keeps to it, so the pool is left as the Job created it, which was
+        under the limit."""
+        from kubernetes.client.rest import ApiException
+        api = MagicMock()
+        api.get_cluster_custom_object.side_effect = ApiException(status=503, reason="Service Unavailable")
+        with patch.object(utils, "load_kube_config_with_fallback"), \
+                patch.object(utils.client, "CustomObjectsApi", return_value=api), \
+                patch.object(utils.time, "sleep"):
+            self.assertFalse(utils.set_storage_mcp_max_unavailable("cluster1", 10))
+        api.patch_cluster_custom_object.assert_not_called()
+        self.assertGreater(api.get_cluster_custom_object.call_count, 1)
+
+    def test_a_pool_that_does_not_exist_is_not_asked_for_twice(self):
+        from kubernetes.client.rest import ApiException
+        api = MagicMock()
+        api.get_cluster_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+        with patch.object(utils, "load_kube_config_with_fallback"), \
+                patch.object(utils.client, "CustomObjectsApi", return_value=api), \
+                patch.object(utils.time, "sleep"):
+            self.assertFalse(utils.set_storage_mcp_max_unavailable("cluster1", 10))
+        self.assertEqual(api.get_cluster_custom_object.call_count, 1)
+
     def test_a_wider_value_is_narrowed_to_the_inherited_limit(self):
         self.assertEqual(self._set(10, {NAMES.inherited_limit_annotation: "5"}), 5)
 
