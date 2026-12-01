@@ -77,7 +77,11 @@ def _parse(ts: str) -> datetime.datetime | None:
     return dt
 
 
-_local_site_cache: dict[str, str] = {}
+_local_site_cache: dict[str, Any] = {}
+# How long "this control plane has no site" is remembered. A site that was
+# found is kept for the life of the process; none is kept only this long,
+# because a Docker management node can be given its site after it started.
+NO_SITE_CACHE_SEC = 60.0
 
 
 def local_host() -> str:
@@ -107,12 +111,20 @@ def local_site() -> str:
     or the ``site`` of this host's MgmtNode record (a Docker management
     node, found by the Swarm node hostname the service template passes in).
     "" when neither knows, which a stretched cluster treats as "no site":
-    such a control plane never leads."""
+    such a control plane never leads.
+
+    "No site" is remembered for NO_SITE_CACHE_SEC. It is the answer of every
+    Kubernetes control plane that is not stretched, where no site is handed in
+    and no MgmtNode is named after a pod, and every task runner asks on every
+    cycle: looked up each time, it was a database read and a log line each
+    time."""
     env = os.environ.get(constants.CONTROL_PLANE_SITE_ENV, "").strip()
     if env:
         return env
     if "site" in _local_site_cache:
         return _local_site_cache["site"]
+    if time.monotonic() < _local_site_cache.get("none_until", 0.0):
+        return ""
     site = ""
     db = DBController()
     for name in _host_candidates():
@@ -125,6 +137,8 @@ def local_site() -> str:
             break
     if site:
         _local_site_cache["site"] = site
+    else:
+        _local_site_cache["none_until"] = time.monotonic() + NO_SITE_CACHE_SEC
     return site
 
 
