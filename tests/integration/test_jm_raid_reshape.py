@@ -691,20 +691,29 @@ def test_it_waits_while_no_other_copy_of_a_journal_is_online(env):
     assert len(_raids_built(env)) == 2
 
 
-def test_a_rebuild_refused_after_the_stage_was_recorded_starts_from_the_checks_again(env):
-    """A precondition that fails between the checks and the rebuild left the
-    task in the rebuild stage, where the checks are not made again."""
+@pytest.mark.parametrize("error", [
+    device_controller.JMReshapeNotReady("a member went away"),
+    # Review, 2026-12-01: these two kept the task in the rebuild stage with
+    # the old JM still up, and reported that the node had no JM.
+    RPCException("a member went away"),
+    device_controller.JMReshapeError("a member went away"),
+], ids=lambda e: type(e).__name__)
+def test_a_rebuild_that_fails_before_it_took_anything_down_starts_from_the_checks_again(env, error):
+    """A precondition that fails between the checks and the rebuild, or a call
+    that fails before the JM is taken down, left the task in the rebuild
+    stage, where the checks are not made again."""
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
     original = device_controller.reshape_jm_raid
 
     def _refused(node_id):
-        raise device_controller.JMReshapeNotReady("a member went away")
+        raise error
 
     with patch.object(device_controller, "reshape_jm_raid", side_effect=_refused):
         task = env.drive(task_id)
 
     _assert_untouched(env, task, "a member went away")
+    env.failing_event.assert_not_called()
 
     # The next attempt runs the checks, and they hold the rebuild up.
     env.set_cluster(status=Cluster.STATUS_DEGRADED)
@@ -746,38 +755,147 @@ def test_the_task_does_not_end_before_every_journal_was_synchronised(env):
     assert sorted(env.synced) == ALL_SYNCED
 
 
-def test_a_task_that_ends_in_the_rebuild_stage_is_queued_again_in_it(env):
-    """Canceled or aborted with the JM down, the task left a node online
-    without a JM and nothing that would build one."""
+def test_a_task_found_in_the_rebuild_stage_with_the_old_jm_up_makes_every_check_again(env):
+    """Review, 2026-12-01: the stage says the old JM may be down, not that it
+    is. A task left in it with the JM untouched skipped every cluster-level
+    check on its next attempt and formatted the JM."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild", down_reported=True)
+
+    env.set_cluster(status=Cluster.STATUS_DEGRADED)
+    task = env.drive(task_id)
+
+    _assert_untouched(env, task, "cluster is degraded")
+    assert "down_reported" not in task.function_params
+    env.set_cluster(status=Cluster.STATUS_ACTIVE)
+    env.run_to_done(task_id)
+    assert len(_raids_built(env)) == 2
+
+
+def _cancel(env, task_id):
+    def _mut(task):
+        task.canceled = True
+    env.db.atomic_update(env.task(task_id), _mut)
+
+
+def _out_of_retries(env, task_id):
+    def _mut(task):
+        task.retry = task.max_retry
+    env.db.atomic_update(env.task(task_id), _mut)
+
+
+def _assert_kept(env, task_id, task, stage):
+    assert task.status == JobSchedule.STATUS_NEW
+    assert (task.canceled, task.retry) == (False, 0)
+    assert task.function_params["phase"] == stage
+    assert f"still owes its {stage} stage" in task.function_result
+    # The same task carries on: no second one is queued.
+    assert [t.uuid for t in env.reshape_tasks(0)] == [task_id]
+
+
+@pytest.mark.parametrize("end", [_cancel, _out_of_retries], ids=["canceled", "out of retries"])
+def test_a_task_that_would_end_with_the_jm_down_is_kept_in_the_rebuild_stage(env, end):
+    """Canceled or out of retries with the JM down, the task left a node
+    online without a JM and nothing that would build one. The task is kept by
+    the commit that would have ended it (review, 2026-12-01: a second task
+    queued after that commit is lost with the runner that dies in between)."""
     env.set_device(0, 1, MIGRATED)
     env.failing_raids.add(f"raid_jm_{NODES[0]}")
     task_id = env.queue()
     env.drive(task_id)
+    assert env.node().jm_device.status == JMDevice.STATUS_UNAVAILABLE
 
-    def _end(task):
-        task.canceled = True
-        task.status = JobSchedule.STATUS_DONE
-    env.db.atomic_update(env.task(task_id), _end)
-    tasks_runner_restart._abandon_task(env.task(task_id))
+    end(env, task_id)
+    _assert_kept(env, task_id, env.drive(task_id), "rebuild")
 
-    again = [t for t in env.reshape_tasks(0) if t.uuid != task_id]
-    assert len(again) == 1 and again[0].function_params == {"phase": "rebuild"}
     env.failing_raids.clear()
-    env.run_to_done(again[0].uuid)
+    env.run_to_done(task_id)
     assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
     assert env.node().jm_device.jm_nvme_bdev_list == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
+    assert sorted(set(env.synced)) == ALL_SYNCED
 
 
-def test_a_task_that_ends_before_the_rebuild_is_not_queued_again(env):
+@pytest.mark.parametrize("end", [_cancel, _out_of_retries], ids=["canceled", "out of retries"])
+def test_a_task_that_would_end_in_the_resync_stage_is_kept_and_synchronises_again(env, end):
+    """Review, 2026-12-01: only the rebuild stage was kept. A task canceled
+    during the resync left the JM that was built empty without its
+    synchronisation, which nothing else starts."""
+    env.set_device(0, 1, MIGRATED)
+    env.failing_syncs.add(2)
+    task_id = env.queue()
+    for _ in range(3):
+        task = env.drive(task_id)
+    assert task.function_params["phase"] == "resync"
+    assert sorted(env.synced) == [(NODES[0], 1), (NODES[2], 3)]
+
+    end(env, task_id)
+    task = env.drive(task_id)
+
+    _assert_kept(env, task_id, task, "resync")
+    assert "synced" not in task.function_params and "ready_polls" not in task.function_params
+    assert task.function_params["members"] == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
+
+    env.failing_syncs.clear()
+    built = len(env.created)
+    env.run_to_done(task_id)
+    # Nothing is built again, and every journal is synchronised again.
+    assert len(env.created) == built
+    assert sorted(env.synced) == sorted([(NODES[0], 1), (NODES[2], 3)] + ALL_SYNCED)
+
+
+def test_a_task_canceled_while_the_jm_was_being_rebuilt_goes_on_to_the_resync(env):
+    """The cancellation lands between the build and the record of the resync
+    stage: the stored stage is still "rebuild", over a JM that is new and
+    empty."""
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild")
+    device_controller.reshape_jm_raid(NODES[0])
+    built = len(env.created)
+    _cancel(env, task_id)
 
-    def _end(task):
-        task.canceled = True
-        task.status = JobSchedule.STATUS_DONE
-    env.db.atomic_update(env.task(task_id), _end)
-    tasks_runner_restart._abandon_task(env.task(task_id))
+    _assert_kept(env, task_id, env.drive(task_id), "rebuild")
 
+    env.run_to_done(task_id)
+    assert len(env.created) == built
+    assert sorted(env.synced) == ALL_SYNCED
+
+
+def test_a_task_canceled_in_the_rebuild_stage_with_the_old_jm_up_ends(env):
+    """Nothing was taken down, so nothing is owed: the cancellation holds."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    tasks_runner_restart.checkpoint(env.task(task_id), phase="rebuild")
+    _cancel(env, task_id)
+
+    task = env.drive(task_id)
+
+    assert task.status == JobSchedule.STATUS_DONE
+    assert env.created == []
+    assert env.node().jm_device.jm_nvme_bdev_list == _members(4)
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
+
+
+def test_a_task_of_a_removed_node_ends_whatever_its_stage(env):
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    for _ in range(2):
+        task = env.drive(task_id)
+    assert task.function_params["phase"] == "resync"
+    env.set_node(0, status=StorageNode.STATUS_REMOVED)
+
+    assert env.drive(task_id).status == JobSchedule.STATUS_DONE
+
+
+def test_a_task_that_ends_before_the_rebuild_is_not_kept(env):
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    _cancel(env, task_id)
+
+    task = env.drive(task_id)
+
+    assert task.status == JobSchedule.STATUS_DONE
     assert [t.uuid for t in env.reshape_tasks(0)] == [task_id]
 
 

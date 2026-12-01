@@ -269,6 +269,31 @@ def finish_done(task: JobSchedule, result: str,
     return _commit(task, _apply, terminal=True, context=context)
 
 
+def rearm(task: JobSchedule, result: str, context: str = "task-runner",
+          drop_params: Sequence[str] = ()) -> JobSchedule | None:
+    """A spec's ``finish`` hook keeps the task instead of ending it.
+
+    For a task whose handler has taken something down that only the handler
+    puts back: ending it, by a cancellation or at the retry ceiling, would
+    leave that state for good. The row is committed NEW with ``result``, the
+    cancellation cleared and the retry count back at zero, so the next cycle
+    dispatches it again; both would otherwise end it again before the handler
+    runs. ``drop_params`` names the ``function_params`` keys the next attempt
+    must not find. Refuses a row already DONE. Returns the committed task, or
+    None if another actor already owns the outcome.
+    """
+    def _apply(fresh: JobSchedule) -> None:
+        fresh.status = JobSchedule.STATUS_NEW
+        fresh.canceled = False
+        fresh.retry = 0
+        fresh.function_result = result
+        if drop_params:
+            fresh.function_params = {k: v for k, v in fresh.function_params.items()
+                                     if k not in drop_params}
+
+    return _commit(task, _apply, terminal=True, context=context)
+
+
 @dataclass
 class RunnerSpec:
     """Describes one task runner. ``function_names`` and ``handler`` are the only
