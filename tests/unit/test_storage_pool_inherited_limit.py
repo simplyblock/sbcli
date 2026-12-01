@@ -35,18 +35,20 @@ def _script(max_unavailable=8) -> str:
     return job["spec"]["template"]["spec"]["containers"][0]["args"][0]
 
 
-@unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
-class TestInheritedLimit(unittest.TestCase):
+class _InheritedLimit(unittest.TestCase):
     """The Job's inherited_limit, run against a kubectl that answers from the
     environment."""
 
-    def _inherited(self, *, config, stated, machines=""):
+    def _inherited(self, *, config, stated, machines="", annotations="", worker_stated=""):
         function = re.search(r"^inherited_limit\(\) \{\n.*?^\}\n", _script(), re.DOTALL | re.MULTILINE)
         self.assertIsNotNone(function, "the Job defines no inherited_limit")
         stub = (
             'kubectl() { case "$*" in\n'
             '  *"get node"*) printf %s "$NODE_CONFIG" ;;\n'
-            '  *spec.maxUnavailable*) [ "$3" = "$EXPECTED_POOL" ] && printf %s "$POOL_STATED" ;;\n'
+            '  *"{.metadata.annotations}"*) [ "$3" = "$EXPECTED_POOL" ] && printf %s "$POOL_ANNOTATIONS" ;;\n'
+            '  *spec.maxUnavailable*)\n'
+            '    if [ "$3" = "$EXPECTED_POOL" ]; then printf %s "$POOL_STATED"\n'
+            '    elif [ "$3" = worker ]; then printf %s "$WORKER_STATED"; fi ;;\n'
             '  *status.machineCount*) printf %s "$POOL_MACHINES" ;;\n'
             'esac; }\n'
         )
@@ -56,8 +58,13 @@ class TestInheritedLimit(unittest.TestCase):
             ["sh", "-c", script], capture_output=True, text=True, check=True,
             env={"PATH": os.environ["PATH"], "NODE_CONFIG": config,
                  "POOL_STATED": stated, "POOL_MACHINES": machines,
+                 "POOL_ANNOTATIONS": annotations, "WORKER_STATED": worker_stated,
                  "EXPECTED_POOL": self.expected_pool})
         return result.stdout.strip()
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+class TestInheritedLimit(_InheritedLimit):
 
     def setUp(self):
         self.expected_pool = "worker"
@@ -95,6 +102,52 @@ class TestInheritedLimit(unittest.TestCase):
         self.expected_pool = NAMES.pool
         value = self._inherited(config=f"rendered-{NAMES.pool}-{RENDER_HASH}", stated="8")
         self.assertEqual(value, "")
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+class TestAHostOfAnEarlierDeployment(_InheritedLimit):
+    """A cluster deployed again finds its hosts in the storage pool of the
+    deployment before it. That pool's maxUnavailable is a number this code
+    wrote, sized for that cluster, and reading it as the customer's limit
+    handed a redeployed cluster the last one's rack size. What the customer
+    stated is what that pool recorded when it was created."""
+
+    EARLIER = "storage-0a1b2c"
+
+    def setUp(self):
+        self.expected_pool = self.EARLIER
+
+    def _record(self, value):
+        return ('{"machineconfiguration.openshift.io/x":"y",'
+                f'"{NAMES.inherited_limit_annotation}":"{value}"' '}')
+
+    def _from_earlier(self, **kwargs):
+        kwargs.setdefault("stated", "3")
+        return self._inherited(config=f"rendered-{self.EARLIER}-{RENDER_HASH}", **kwargs)
+
+    def test_the_limit_the_earlier_pool_recorded_is_handed_on(self):
+        self.assertEqual(self._from_earlier(annotations=self._record("5")), "5")
+
+    def test_an_earlier_pool_that_inherited_nothing_hands_nothing_on(self):
+        """Its own maxUnavailable of 3 is not a limit anybody stated."""
+        self.assertEqual(self._from_earlier(annotations=self._record("")), "")
+
+    def test_a_record_that_is_not_a_number_hands_nothing_on(self):
+        self.assertEqual(self._from_earlier(annotations=self._record("many")), "")
+
+    def test_an_earlier_pool_with_no_record_is_read_as_the_worker_pool(self):
+        """A pool created before the record existed says nothing about where
+        its hosts came from, and storage hosts come from the worker pool."""
+        self.assertEqual(self._from_earlier(annotations="", worker_stated="2"), "2")
+        self.assertEqual(self._from_earlier(annotations='{"some/other":"1"}', worker_stated=""), "")
+
+    def test_a_pool_of_the_customers_own_keeps_its_stated_limit(self):
+        """Only a pool named as this code names them is taken for one of its
+        own; an annotation of somebody else's changes nothing."""
+        self.expected_pool = "storage-fast"
+        value = self._inherited(config=f"rendered-storage-fast-{RENDER_HASH}", stated="4",
+                                annotations='{"some/other":"1"}', worker_stated="1")
+        self.assertEqual(value, "4")
 
 
 class TestThePoolIsCreatedUnderTheInheritedLimit(unittest.TestCase):

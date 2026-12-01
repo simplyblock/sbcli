@@ -82,6 +82,25 @@ spec:
                   | sed -n 's/^rendered-\(.*\)-[0-9a-f]\{32\}$/\1/p')
                 [ -n "$SOURCE_POOL" ] || SOURCE_POOL=worker
                 [ "$SOURCE_POOL" != "$MCP_NAME" ] || return 0
+                # The storage pool of an earlier deployment states a
+                # maxUnavailable this code wrote, sized for that cluster. What
+                # the customer stated is what that pool recorded when it was
+                # created, and a pool from before the record existed is read
+                # as the worker pool its hosts came from.
+                RECORD='"{{ STORAGE_MCO.inherited_limit_annotation }}":"'
+                ANNOTATIONS=$(kubectl get machineconfigpool "$SOURCE_POOL" \
+                  -o jsonpath='{.metadata.annotations}' 2>/dev/null || true)
+                case "$ANNOTATIONS" in
+                  *"$RECORD"*)
+                    RECORDED=${ANNOTATIONS#*"$RECORD"}
+                    RECORDED=${RECORDED%%'"'*}
+                    case "$RECORDED" in ""|*[!0-9]*) return 0 ;; esac
+                    echo "$RECORDED"
+                    return 0 ;;
+                esac
+                case "$SOURCE_POOL" in
+                  storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) SOURCE_POOL=worker ;;
+                esac
                 STATED=$(kubectl get machineconfigpool "$SOURCE_POOL" \
                   -o jsonpath='{.spec.maxUnavailable}' 2>/dev/null || true)
                 case "$STATED" in
