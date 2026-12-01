@@ -9,6 +9,7 @@ import pytest
 
 from simplyblock_core import cluster_ops
 from simplyblock_core.db_controller import DBController
+from simplyblock_core.exceptions import BackupAlreadyConfiguredError
 from simplyblock_core.models.cluster import Cluster
 
 BUCKET = "test-bucket"
@@ -41,7 +42,7 @@ def test_sets_backup_config_from_none():
 def test_refuses_to_change_an_existing_backup_config():
     cluster = _seed_cluster(backup_config={"bucket_name": BUCKET})
 
-    with pytest.raises(ValueError):
+    with pytest.raises(BackupAlreadyConfiguredError):
         cluster_ops.set_backup_config(cluster.uuid, {"bucket_name": "other-bucket"})
 
     assert _stored(cluster).backup_config["bucket_name"] == BUCKET
