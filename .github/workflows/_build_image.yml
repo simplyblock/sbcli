@@ -2,8 +2,8 @@ name: Build Image
 
 # Reusable: builds and pushes the control-plane image to whichever
 # registries the caller toggles on. docker-image.yml (push trigger) enables
-# Docker Hub, ECR and the internal registry, same as before this workflow was
-# extracted; release.yml enables Docker Hub, ECR, Quay and the internal
+# only the internal registry, so dev images never reach the public
+# registries; release.yml enables Docker Hub, ECR, Quay and the internal
 # registry, so the internal registry also gets a copy of every released
 # image.
 
