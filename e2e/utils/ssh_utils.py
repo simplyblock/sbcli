@@ -3583,7 +3583,8 @@ class SshUtils:
                 "[node_dump] could not copy %s into %s -- is the NFS share "
                 "mounted on %s?", dump_file_path, dest, node_ip)
 
-    def dump_lvstore(self, node_ip, storage_node_id, logs_path=None):
+    def dump_lvstore(self, node_ip, storage_node_id, logs_path=None,
+                     dump_host=None):
         """
         Runs 'sn dump-lvstore' for a storage node and keeps the dump file.
 
@@ -3592,6 +3593,9 @@ class SshUtils:
             storage_node_id (str): The Storage Node ID to dump lvstore.
             logs_path (str): run directory on the shared NFS mount. When set,
                 the dump file is copied into ``<logs_path>/lvstore_dumps/``.
+            dump_host (str): the host the dump file lands on, i.e. the STORAGE
+                node. Defaults to *node_ip* for callers that do not say, which
+                is only right when the two are the same machine.
                 When None the file is left where it was written, which is the
                 old behaviour and loses it (see below).
 
@@ -3656,7 +3660,20 @@ class SshUtils:
                         "LVS dump file will be here:", 1)[1].strip()
                 self.logger.info(f"LVS dump file located: {dump_file_path}")
                 if logs_path:
-                    self._keep_lvstore_dump(node_ip, dump_file_path, logs_path)
+                    # The storage node, NOT node_ip. sbctl runs on the
+                    # management node, but the file is written by the storage
+                    # node's SPDK into its own /etc/simplyblock (bind-mounted
+                    # into the container, so it shows up on the host too).
+                    # Copying from the management node found nothing every
+                    # single time -- "never appeared" 8 of 8 in run
+                    # 46601152479, while vm201 had the file all along:
+                    #     vm210 (mgmt)    /etc/simplyblock/LVS_dump_*  -> 0
+                    #     vm201 (storage) /etc/simplyblock/LVS_dump_*  -> 1
+                    # The filename says which host it belongs to
+                    # (LVS_dump_vm201_4420_LVS_1_<iso>.txt), so the mistake
+                    # was visible in the path being copied.
+                    self._keep_lvstore_dump(dump_host or node_ip,
+                                            dump_file_path, logs_path)
                 return dump_file_path
             else:
                 self.logger.warning(
