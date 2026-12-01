@@ -6,7 +6,7 @@ from jinja2 import Environment, FileSystemLoader
 TEMPLATE_DIR = Path(__file__).resolve().parents[2] / "simplyblock_web" / "templates"
 
 
-def _render_storage_deploy(tls_provider: str, cpu_topology_enabled: bool = False) -> str:
+def _render_storage_deploy(cpu_topology_enabled: bool = False) -> str:
     env = Environment(
         loader=FileSystemLoader(str(TEMPLATE_DIR)),
         trim_blocks=True,
@@ -36,18 +36,11 @@ def _render_storage_deploy(tls_provider: str, cpu_topology_enabled: bool = False
         MEM_MEGA=1536,
         MEM2_MEGA=1024,
         TLS_ENABLED=True,
-        TLS_PROVIDER=tls_provider,
         SPDK_PROXY_TLS_SECRET="simplyblock-spdk-proxy-tls",
     )
 
 
 class TestStorageDeployTemplate(unittest.TestCase):
-
-    def test_openshift_uses_service_ca_key(self):
-        rendered = _render_storage_deploy("openshift")
-        self.assertIn("key: service-ca.crt", rendered)
-        self.assertIn('name: SB_TLS_PROVIDER', rendered)
-        self.assertIn('value: "openshift"', rendered)
 
     def test_containers_that_sudo_run_as_root(self):
         """Regression: 2026-09-29, k3s on Ubuntu 24.04. The SPDK and proxy
@@ -58,7 +51,7 @@ class TestStorageDeployTemplate(unittest.TestCase):
         connection refused on the RPC port. In the SPDK image sudo fails
         even as root, so the containers run as root without sudo."""
         import yaml
-        docs = [d for d in yaml.safe_load_all(_render_storage_deploy("cert-manager")) if d]
+        docs = [d for d in yaml.safe_load_all(_render_storage_deploy()) if d]
         pod = next(d for d in docs if d.get("kind") == "Pod")
         names = {c["name"] for c in pod["spec"]["containers"]
                  if c.get("securityContext", {}).get("runAsUser") == 0}
@@ -79,7 +72,7 @@ class TestStorageDeployTemplate(unittest.TestCase):
         to come out of the pool sized for the SPDK cores, and full-pcpus-only
         rejects an odd count on a hyperthreaded host (chess, R25.10 #940)."""
         import yaml
-        docs = [d for d in yaml.safe_load_all(_render_storage_deploy("cert-manager", cpu_topology_enabled=True)) if d]
+        docs = [d for d in yaml.safe_load_all(_render_storage_deploy(cpu_topology_enabled=True)) if d]
         pod = next(d for d in docs if d.get("kind") == "Pod")
         by_name = {c["name"]: c["resources"] for c in pod["spec"]["containers"]}
         for name, res in by_name.items():
@@ -89,10 +82,9 @@ class TestStorageDeployTemplate(unittest.TestCase):
         self.assertEqual(by_name["spdk-container"]["limits"]["cpu"], 2)
         self.assertEqual(by_name["spdk-proxy-container"]["limits"]["cpu"], "500m")
 
-    def test_cert_manager_mounts_secret_directly(self):
-        rendered = _render_storage_deploy("cert-manager")
+    def test_tls_volume_mounts_secret_directly(self):
+        rendered = _render_storage_deploy()
         self.assertIn('secretName: "simplyblock-spdk-proxy-tls"', rendered)
         self.assertNotIn("simplyblock-certificate-authority", rendered)
         self.assertNotIn("projected:", rendered)
-        self.assertIn('name: SB_TLS_PROVIDER', rendered)
-        self.assertIn('value: "cert-manager"', rendered)
+        self.assertNotIn("SB_TLS_PROVIDER", rendered)

@@ -1428,7 +1428,6 @@ def spdk_process_start(body: SPDKParams):
             'TLS_SERVE': settings.tls_serve,
             'TLS_CONNECT': settings.tls_connect,
             'TLS_CLIENT_AUTH': settings.model_dump()["tls_client_auth"],
-            'TLS_PROVIDER': settings.tls_provider,
             'SPDK_PROXY_TLS_SECRET': body.spdk_proxy_tls_secret,
             # The operator sets POD_IP when the agent is off the host network, whatever the
             # SPDK pod's network; the preparation job (host network) then calls it there.
