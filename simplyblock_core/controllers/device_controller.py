@@ -1599,27 +1599,86 @@ def queue_jm_raid_reshape(node_id: str) -> None:
         tasks_controller.add_jm_raid_reshape_task(snode.cluster_id, node_id)
 
 
-def _delete_jm_stack(snode: StorageNode, rpc_client: RPCClient) -> None:
+def _delete_jm_stack(snode: StorageNode, rpc_client: RPCClient, before_first_delete=None) -> None:
     """Take down the node's whole JM stack, from the nvmf subsystem to the
     raid0 legs, deleting what is there and skipping what is not, so that a
     second call after a failure half way finishes the job.
 
     The legs are deleted with the top raid: bdev_raid_create answers with the
     bdev that already has the name, so a leg left behind would be reused with
-    its old members by the build that follows."""
+    its old members by the build that follows.
+
+    ``before_first_delete`` is called once, right before the first call that
+    deletes something, and not at all when nothing is there to delete. The
+    calls before it only read: one of them failing leaves the stack as it
+    was."""
     jm = snode.jm_device
+    pending = [before_first_delete] if before_first_delete else []
+
+    def _delete(call, *args, **kwargs):
+        if pending:
+            pending.pop()()
+        return call(*args, **kwargs)
+
     if snode.enable_ha_jm and jm.nvmf_nqn and rpc_client.subsystem_get(jm.nvmf_nqn):
-        rpc_client.subsystem_delete(jm.nvmf_nqn)
+        _delete(rpc_client.subsystem_delete, jm.nvmf_nqn)
     if jm.pt_bdev and rpc_client.bdev_get(jm.pt_bdev):
-        rpc_client.bdev_PT_NoExcl_delete(jm.pt_bdev)
+        _delete(rpc_client.bdev_PT_NoExcl_delete, jm.pt_bdev)
     if jm.jm_bdev and rpc_client.bdev_get(jm.jm_bdev):
-        rpc_client.bdev_jm_delete(jm.jm_bdev, safe_removal=snode.enable_ha_jm)
+        _delete(rpc_client.bdev_jm_delete, jm.jm_bdev, safe_removal=snode.enable_ha_jm)
     if jm.alceml_bdev and rpc_client.bdev_get(jm.alceml_bdev):
-        rpc_client.bdev_alceml_delete(jm.alceml_bdev)
+        _delete(rpc_client.bdev_alceml_delete, jm.alceml_bdev)
     raids = [r.get("name", "") for r in rpc_client.bdev_raid_get_bdevs(category="all") or []]
     # Shortest name first: the top raid1 goes before the legs it sits on.
     for name in sorted((n for n in raids if jm_raid.is_jm_raid_bdev(n, snode.get_id())), key=len):
-        rpc_client.bdev_raid_delete(name)
+        _delete(rpc_client.bdev_raid_delete, name)
+
+
+#: What a rebuild of a node's JM raid did to the JM (jm_raid_rebuild_state).
+JM_REBUILD_UNTOUCHED = "untouched"
+JM_REBUILD_DOWN = "down"
+JM_REBUILD_BUILT = "built"
+
+
+def jm_raid_rebuild_state(snode: StorageNode, from_members) -> str:
+    """How far a rebuild of the JM raid of ``snode`` got that set out from the
+    member list ``from_members``.
+
+    - JM_REBUILD_DOWN: the rebuild began taking the stack down and no new one
+      is recorded (JMDevice.reshape_from, written right before the first
+      delete). The node has no JM, or pieces of one.
+    - JM_REBUILD_BUILT: the record names other members than the rebuild set
+      out from. The new JM is up, and it was created empty.
+    - JM_REBUILD_UNTOUCHED: the record still names ``from_members`` and nothing
+      was taken down. The JM the node had is the JM it has.
+
+    The answer comes from what the rebuild itself recorded, and from nothing
+    that changes for other reasons: not from the JM's status, which a device
+    restart and the removal of a raid leg write too, and not from the members
+    the node's devices call for now, which a second device change moves."""
+    jm = snode.jm_device
+    if jm is None or jm.reshape_from:
+        return JM_REBUILD_DOWN
+    if list(jm.jm_nvme_bdev_list) == list(from_members or []):
+        return JM_REBUILD_UNTOUCHED
+    return JM_REBUILD_BUILT
+
+
+def _mark_jm_rebuild_started(node_id: str) -> None:
+    """Record that the JM stack of the node is being taken down: the member
+    list it was built over (JMDevice.reshape_from) and the status, in one
+    write."""
+    def _mut(node):
+        jm = node.jm_device
+        if jm is None:
+            return False
+        if not jm.reshape_from:
+            jm.reshape_from = list(jm.jm_nvme_bdev_list)
+        jm.status = JMDevice.STATUS_UNAVAILABLE
+        return True
+
+    db_controller = DBController()
+    db_controller.atomic_update(db_controller.get_storage_node_by_id(node_id), _mut)
 
 
 #: How long the rebuild waits for the other nodes to let go of the JM it took
@@ -1761,8 +1820,10 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     needs is not there, or the JM is up and emptying it would lose the only
     copy of a journal (jm_raid_reshape_unsafe). Raises JMReshapeError or an
     RPCException once the old stack is down; calling again finishes the
-    rebuild. A call that finds the JM already built over the target members
-    returns them and builds nothing."""
+    rebuild. An RPCException can also come from a call that only reads,
+    before the first delete: jm_raid_rebuild_state tells the two apart. A call
+    that finds the JM already built over the target members returns them and
+    builds nothing."""
     db_controller = DBController()
     snode = db_controller.get_storage_node_by_id(node_id)
     reason = jm_raid_reshape_not_ready(snode)
@@ -1791,8 +1852,12 @@ def reshape_jm_raid(node_id: str) -> list[str]:
     layout = jm_raid.layout_of_record(jm.jm_nvme_bdev_list, jm.raid_bdev, jm.jm_leg_bdevs)
     logger.info("Rebuilding the JM raid of node %s: members %s -> %s (%s)",
                 node_id, jm.jm_nvme_bdev_list, target, layout)
-    set_jm_device_state(jm.get_id(), JMDevice.STATUS_UNAVAILABLE)
-    _delete_jm_stack(snode, rpc_client)
+    # The record says the stack is being taken down from the moment before
+    # the first delete, and not earlier: a call that fails before that leaves
+    # the JM up, and the caller has to be able to tell.
+    _delete_jm_stack(snode, rpc_client, before_first_delete=lambda: _mark_jm_rebuild_started(node_id))
+    # Nothing was there to delete: an earlier call took it all down.
+    _mark_jm_rebuild_started(node_id)
     _wait_for_peers_to_release_jm(snode)
     new_jm = storage_node_ops._create_jm_stack_on_raid(
         rpc_client, target, snode, after_restart=False, layout=layout)

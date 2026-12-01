@@ -9,7 +9,7 @@ from simplyblock_core.controllers import (
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.job_schedule import JobSchedule
-from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
+from simplyblock_core.models.nvme_device import NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
 from simplyblock_core.rpc_client import RPCException
 from simplyblock_core.services.task_runner_base import (
@@ -293,27 +293,12 @@ def _jm_reshape_blocker(task, node) -> str:
     return device_controller.jm_raid_reshape_not_ready(node)
 
 
-def _jm_is_online(node_id) -> bool:
-    """Whether the node's JM is recorded online: a rebuild sets it unavailable
-    before it takes anything down."""
-    jm = db.get_storage_node_by_id(node_id).jm_device
-    return bool(jm) and jm.status == JMDevice.STATUS_ONLINE
-
-
-def _jm_is_untouched(node_id) -> bool:
-    """Whether the node still runs the JM the rebuild is meant to replace:
-    recorded online, and built over other members than the node's devices
-    call for.
-
-    A rebuild sets the JM unavailable before it takes anything down and
-    records the new member list when it is built. So this is the state before
-    a rebuild did anything, and neither the state while the JM is down nor
-    the one after it was built anew, where it is online over the target
-    members and still empty."""
-    node = db.get_storage_node_by_id(node_id)
-    jm = node.jm_device
-    return (bool(jm) and jm.status == JMDevice.STATUS_ONLINE
-            and device_controller.jm_raid_reshape_needed(node))
+def _jm_rebuild_state(task) -> str:
+    """How far the rebuild of this task got: device_controller.
+    jm_raid_rebuild_state, from the member list the task recorded with the
+    "rebuild" stage."""
+    node = db.get_storage_node_by_id(task.node_id)
+    return device_controller.jm_raid_rebuild_state(node, task.function_params.get("from_members"))
 
 
 def task_runner_jm_reshape(task):
@@ -334,10 +319,16 @@ def task_runner_jm_reshape(task):
     was built empty and never synchronised, by a task that ended quietly, is
     the outcome this is written against.
 
-    The "rebuild" stage says that the old JM may be down, not that it is. A
-    task found in it while the old JM is still up (_jm_is_untouched) starts
-    over from "not started": the checks that let a rebuild begin were made
-    for a moment that has passed, and every one of them is made again."""
+    The "rebuild" stage says that the old JM may be down, not that it is.
+    Whether it is comes from what the rebuild recorded (_jm_rebuild_state). A
+    task found in the stage while the old JM is untouched starts over from
+    "not started": the checks that let a rebuild begin were made for a moment
+    that has passed, and every one of them is made again.
+
+    The node's devices can change again while the task runs. A task that
+    finds the raid no longer matching them when the journals are in sync
+    starts over as well, so that the change is not lost with a task that
+    reports the rebuild done."""
     try:
         node = db.get_storage_node_by_id(task.node_id)
     except KeyError:
@@ -348,8 +339,8 @@ def task_runner_jm_reshape(task):
         raise TaskDefer(f"node is {node.status}")
 
     phase = task.function_params.get("phase")
-    if phase == "rebuild" and _jm_is_untouched(task.node_id):
-        task = drop_params(task, "phase", "down_reported")
+    if phase == "rebuild" and _jm_rebuild_state(task) == device_controller.JM_REBUILD_UNTOUCHED:
+        task = drop_params(task, "phase", "from_members", "down_reported")
         if task is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
         phase = None
@@ -366,7 +357,8 @@ def task_runner_jm_reshape(task):
         blocker = _jm_reshape_blocker(task, node)
         if blocker:
             raise TaskDefer(f"JM raid rebuild waits: {blocker}")
-        task = checkpoint(task, phase="rebuild")
+        task = checkpoint(task, phase="rebuild",
+                          from_members=list(node.jm_device.jm_nvme_bdev_list))
         if task is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
         phase = "rebuild"
@@ -376,20 +368,19 @@ def task_runner_jm_reshape(task):
             members = device_controller.reshape_jm_raid(node.get_id())
         except (device_controller.JMReshapeNotReady, device_controller.JMReshapeError,
                 RPCException) as e:
-            if _jm_is_untouched(task.node_id):
+            state = _jm_rebuild_state(task)
+            if state == device_controller.JM_REBUILD_UNTOUCHED:
                 # Nothing was taken down: a member that is not there, or a
-                # call that failed before the rebuild began. The stage is
+                # call that failed before the first delete. The stage is
                 # dropped with it, so that the attempt that follows checks
                 # every precondition again and not only the one that failed
                 # here.
-                drop_params(task, "phase")
+                drop_params(task, "phase", "from_members")
                 raise TaskDefer(f"JM raid rebuild waits: {e}")
-            if _jm_is_online(task.node_id):
+            if state == device_controller.JM_REBUILD_BUILT:
                 # Built anew, and the call failed after that: the next cycle
                 # finds it built and goes on to the resync.
                 raise TaskProgress(f"JM raid is rebuilt, finishing the rebuild: {e}")
-            if isinstance(e, device_controller.JMReshapeNotReady):
-                raise TaskProgress(f"JM raid is down and cannot be built yet: {e}")
             if not task.function_params.get("down_reported"):
                 storage_events.jm_raid_rebuild_failing(node, str(e))
                 checkpoint(task, down_reported=True)
@@ -437,6 +428,13 @@ def task_runner_jm_reshape(task):
     if polls < JM_RESHAPE_READY_POLLS:
         checkpoint(task, ready_polls=polls)
         raise TaskProgress(f"journals in sync ({polls}/{JM_RESHAPE_READY_POLLS} polls)")
+    if device_controller.jm_raid_reshape_needed(node):
+        # A device of the node changed while this ran, and the task that
+        # change queued was folded into this one. The JM is in sync, so it
+        # starts over like a task that has touched nothing.
+        drop_params(task, "phase", "from_members", "members", "synced", "ready_polls",
+                    "sync_calls", "down_reported")
+        raise TaskProgress("the node's devices changed during the rebuild; rebuilding again")
     set_result(task, f"JM raid rebuilt over {task.function_params.get('members')}; journals in sync")
 
 
@@ -502,9 +500,9 @@ def _jm_reshape_owed(task) -> str:
     (device_controller.start_jm_resync), so nothing else would fill it and the
     gap would show at the node's next restart.
 
-    Nothing is owed before the rebuild started, when the old JM is still up
-    although the stage was recorded (_jm_is_untouched), or for a node that is
-    gone."""
+    Nothing is owed before the rebuild started, when the old JM is untouched
+    although the stage was recorded (_jm_rebuild_state), or for a node that
+    is gone."""
     phase = task.function_params.get("phase")
     if phase not in ("rebuild", "resync"):
         return ""
@@ -514,7 +512,7 @@ def _jm_reshape_owed(task) -> str:
         return ""
     if node.status == StorageNode.STATUS_REMOVED:
         return ""
-    if phase == "rebuild" and _jm_is_untouched(task.node_id):
+    if phase == "rebuild" and _jm_rebuild_state(task) == device_controller.JM_REBUILD_UNTOUCHED:
         return ""
     return phase
 
@@ -551,6 +549,10 @@ def _abandon_task(task):
     raises itself — leaves the target alone.
     """
     ceiling_reached = 0 <= task.max_retry <= task.retry
+
+    if task.function_name == JobSchedule.FN_JM_RAID_RESHAPE:
+        # Ended with nothing owed (_finish_task); it has no device to mark.
+        return
 
     if task.function_name == JobSchedule.FN_NODE_RESTART:
         if ceiling_reached and not task.canceled:

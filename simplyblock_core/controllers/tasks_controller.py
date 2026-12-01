@@ -1413,10 +1413,16 @@ def add_jm_raid_reshape_task(cluster_id, node_id):
 
 
 def get_active_jm_raid_reshape_tasks(cluster_id):
-    """The open JM raid rebuilds of the cluster."""
+    """The open JM raid rebuilds of the cluster.
+
+    A canceled task that has begun a rebuild counts: it is not ended by the
+    cancellation but kept until the rebuild is finished
+    (tasks_runner_restart._finish_task), and until its runner gets to it the
+    row is canceled, not DONE, and the JM of its node is down or empty."""
     return [task for task in db.get_job_tasks(cluster_id)
             if task.function_name == JobSchedule.FN_JM_RAID_RESHAPE
-            and task.status != JobSchedule.STATUS_DONE and task.canceled is False]
+            and task.status != JobSchedule.STATUS_DONE
+            and (task.canceled is False or task.function_params.get("phase"))]
 
 
 #: Work that moves data or takes a node's journal away. A JM raid rebuild
