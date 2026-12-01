@@ -118,7 +118,7 @@ def fdb_db():
     """Session-level real-FDB connection. Reused across tests."""
     fdb = _require_fdb()
     # Through the one place the version is selected, so this suite's client
-    # waits on thread semaphores as every other process's does.
+    # leaves no semaphore files, as every other process's does not.
     from simplyblock_core import fdb_client
     fdb_client.select_api_version()
     db = fdb.open(_fdb_cluster_file())
