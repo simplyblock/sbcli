@@ -35,6 +35,25 @@ def execute_command(command):
     result = subprocess.run(command, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return result
 
+def succeeded(result, what) -> bool:
+    """Whether the sbctl run *result* succeeded, logging its stderr accordingly.
+
+    sbctl writes its own log to stderr, so stderr alone is not a failure: a
+    node check that passed every probe still writes its INFO lines there, and
+    logging them as an error put an empty-looking "Error for node" in the log
+    for every node on every pass. A run fails on a non-zero exit or on an
+    ERROR or CRITICAL line, and only those lines are reported.
+    """
+    problems = [line for line in (result.stderr or "").splitlines()
+                if "ERROR" in line or "CRITICAL" in line]
+    if result.returncode != 0 or problems:
+        logger.error("%s failed (exit %s):\n%s", what, result.returncode,
+                     "\n".join(problems) or result.stderr)
+        return False
+    if result.stderr:
+        logger.debug("%s:\n%s", what, result.stderr)
+    return True
+
 def run_cluster_commands(cluster_id: str):
     """Fetch cluster ID and execute commands, logging results."""
     try:
@@ -44,8 +63,7 @@ def run_cluster_commands(cluster_id: str):
             logger.info(f"Executing command: {full_command}")
             result = execute_command(full_command)
             logger.debug(f"Output: {result.stdout}")
-            if result.stderr:
-                logger.error(f"Error: {result.stderr}")
+            succeeded(result, full_command)
     except Exception as e:
         logger.critical(f"Exception occurred: {e}")
 
@@ -54,8 +72,7 @@ def get_storage_node_ids(cluster_id: str):
     try:
         command = f"{SBCLI_NAME} storage-node list --json --cluster-id " + cluster_id
         result = execute_command(command)
-        if result.stderr:
-            logger.error(f"Error fetching storage node list: {result.stderr}")
+        if not succeeded(result, "Fetching the storage node list"):
             return []
 
         storage_nodes = json.loads(result.stdout)
@@ -74,8 +91,7 @@ def check_storage_node(node_id):
         result = execute_command(command)
         if result.stdout:
             logger.debug(f"Output for node {node_id}:\n{result.stdout}")
-        if result.stderr:
-            logger.error(f"Error for node {node_id}:\n{result.stderr}")
+        succeeded(result, f"Check of node {node_id}")
     except Exception as e:
         logger.critical(f"Exception occurred while checking storage node {node_id}: {e}")
 
@@ -84,8 +100,7 @@ def list_clusters():
     try:
         command = f"{SBCLI_NAME} cluster list --json"
         result = execute_command(command)
-        if result.stderr:
-            logger.error(f"Error fetching cluster list: {result.stderr}")
+        if not succeeded(result, "Fetching the cluster list"):
             return []
         
         output = result.stdout.strip()
