@@ -19,6 +19,7 @@ from simplyblock_core import utils as core_utils
 from simplyblock_core.controllers import control_plane_controller
 from simplyblock_core.exceptions import NodeTransitionInProgress, PreconditionError
 from simplyblock_core.settings import Settings
+from simplyblock_web import operations
 from simplyblock_web.api import v1, v2
 from simplyblock_web.settings import Settings as WebSettings
 
@@ -104,7 +105,9 @@ class StretchedControlPlaneMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-app: FastAPI = FastAPI()
+# The operations the API runs on its own threads are finished before it stops
+# (simplyblock_web/operations.py), for as long as the pod is given.
+app: FastAPI = FastAPI(lifespan=operations.lifespan(WebSettings().operation_wait_seconds))
 Instrumentator().instrument(app).expose(app, endpoint="/_meta/metrics")
 
 @app.exception_handler(PreconditionError)

@@ -1,5 +1,4 @@
 import builtins
-from threading import Thread
 from typing import Annotated, Union
 from uuid import UUID
 
@@ -13,6 +12,7 @@ from simplyblock_core.db_controller import DBController
 from simplyblock_core.exceptions import PromoteIncompleteError
 from simplyblock_core.models.storage_node import StorageNode as StorageNodeModel
 from simplyblock_core.storage_network import NetworkAttachment
+from simplyblock_web import operations
 
 from ... import util as util
 from ..._dependencies import Cluster, StorageNode
@@ -313,10 +313,11 @@ def shutdown(cluster: Cluster, storage_node: StorageNode, force: bool = False) -
         if not allowed:
             raise HTTPException(409, reason)
 
-    Thread(
-        target=storage_node_ops.shutdown_storage_node,
-        args=(storage_node.get_id(), force)
-    ).start()
+    operations.start(
+        storage_node_ops.shutdown_storage_node,
+        args=(storage_node.get_id(), force),
+        name=f"shutdown of storage node {storage_node.get_id()}",
+    )
 
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 
@@ -336,8 +337,9 @@ class _RestartParams(BaseModel):
 @instance_api.post('/start', name='clusters:storage-nodes:start', status_code=202, responses={202: {"content": None}})  # Same as restart for now
 @instance_api.post('/restart', name='clusters:storage-nodes:restart', status_code=202, responses={202: {"content": None}})
 def restart(cluster: Cluster, storage_node: StorageNode, parameters: _RestartParams) -> Response:
-    Thread(
-        target=storage_node_ops.restart_storage_node,
+    operations.start(
+        storage_node_ops.restart_storage_node,
+        name=f"restart of storage node {storage_node.get_id()}",
         kwargs={
             "node_id": storage_node.get_id(),
             "force": parameters.force,
@@ -347,7 +349,7 @@ def restart(cluster: Cluster, storage_node: StorageNode, parameters: _RestartPar
             "spdk_image": parameters.spdk_image or None,
             "spdk_proxy_image": parameters.spdk_proxy_image or None,
         }
-    ).start()
+    )
 
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 

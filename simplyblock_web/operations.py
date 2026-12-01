@@ -1,0 +1,95 @@
+"""The operations the API answers 202 for and runs on a thread of its own.
+
+A storage node's shutdown or restart, and a cluster's start, shutdown,
+activation or expansion, outlast the request that asked for them. They run in
+this process, so they end when it does, and the server ends it on SIGTERM as
+soon as its connections are closed: it re-raises the signal, which does not
+wait for a thread. A restart cut off there leaves the node in_restart under a
+restart claim nobody refreshes.
+
+Operations started through ``start`` are known here, and ``lifespan`` makes the
+application wait for them before it stops, for as long as the pod is given
+(``SB_OPERATION_WAIT_SECONDS``; the pod's termination grace period has to cover
+it, or the kubelet ends the wait).
+
+The set is this process's own threads. Nothing about it has to agree with
+another replica: an operation is driven by the process that started it, and
+the per-node restart claim is what tells the other processes about it.
+"""
+import asyncio
+import contextlib
+import logging
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_in_flight: set[threading.Thread] = set()
+_lock = threading.Lock()
+
+
+def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any] | None = None,
+          name: str | None = None) -> threading.Thread:
+    """Run ``target`` on a thread the API waits for when it stops."""
+    def run() -> None:
+        try:
+            target(*args, **(kwargs or {}))
+        finally:
+            with _lock:
+                _in_flight.discard(threading.current_thread())
+
+    thread = threading.Thread(target=run, name=name or getattr(target, "__name__", "operation"))
+    with _lock:
+        _in_flight.add(thread)
+    try:
+        thread.start()
+    except BaseException:
+        with _lock:
+            _in_flight.discard(thread)
+        raise
+    return thread
+
+
+def in_flight() -> list[str]:
+    """Names of the operations still running."""
+    with _lock:
+        return sorted(t.name for t in _in_flight if t.is_alive())
+
+
+def wait(seconds: float) -> list[str]:
+    """Wait for the operations in flight, ``seconds`` at most in all. Returns
+    the names of those still running, which is empty when all have finished."""
+    deadline = time.monotonic() + seconds
+    while True:
+        with _lock:
+            running = [t for t in _in_flight if t.is_alive()]
+        if not running:
+            return []
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return sorted(t.name for t in running)
+        running[0].join(left)
+
+
+def lifespan(wait_seconds: float) -> Callable[[Any], contextlib.AbstractAsyncContextManager[None]]:
+    """A FastAPI lifespan whose shutdown waits for the operations in flight.
+
+    The server runs the shutdown after it has stopped taking requests and
+    before it re-raises the signal that stopped it, so this is the last point
+    at which the process can still decide to stay."""
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Any) -> AsyncIterator[None]:
+        yield
+        running = in_flight()
+        if not running:
+            return
+        logger.warning("stopping: waiting up to %ss for %s to finish", wait_seconds, running)
+        left = await asyncio.to_thread(wait, wait_seconds)
+        if left:
+            logger.error("stopping with %s still running after %ss; they end here", left, wait_seconds)
+        else:
+            logger.info("stopping: every operation has finished")
+
+    return _lifespan

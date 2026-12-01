@@ -103,6 +103,18 @@ class Settings(BaseSettings):
         BeforeValidator(_parse_secret_str_list),
     ] = []
 
+    operation_wait_seconds: Annotated[
+        float,
+        Field(
+            ge=0,
+            description=(
+                "How long a stopping API waits for the operations it is running on its own "
+                "threads: a storage node's shutdown or restart, a cluster's start, shutdown, "
+                "activation or expansion. The pod's termination grace period has to cover it."
+            ),
+        ),
+    ] = 270
+
     @model_validator(mode="after")
     def validate_cluster_secret_auth(self) -> "Settings":
         if not self.enable_cluster_secret_auth and 1 in self.api_versions:
