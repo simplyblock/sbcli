@@ -113,6 +113,40 @@ spec:
                 [ "$STATED" -ge 1 ] || STATED=1
                 echo "$STATED"
               }
+              # A host that joins a pool another host's Job created was not
+              # asked what limit it had been under: the pool records the first
+              # host's. Storage hosts can come from pools with different limits,
+              # and which Job creates the pool is a race when nodes are added
+              # together, so a joining host lowers the record, and the pool's
+              # maxUnavailable with it, when its own limit is the stricter. It
+              # asks again after writing, because two Jobs can write at once,
+              # and the last word has to be the smaller number. A record this
+              # cannot lower is reported and does not stop the node add.
+              keep_to_stricter_limit() {
+                [ -n "$INHERITED" ] || return 0
+                RECORD='"{{ STORAGE_MCO.inherited_limit_annotation }}":"'
+                for ATTEMPT in 1 2 3 4 5; do
+                  ANNOTATIONS=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.annotations}' 2>/dev/null || true)
+                  RECORDED=""
+                  case "$ANNOTATIONS" in
+                    *"$RECORD"*)
+                      RECORDED=${ANNOTATIONS#*"$RECORD"}
+                      RECORDED=${RECORDED%%'"'*} ;;
+                  esac
+                  case "$RECORDED" in *[!0-9]*) RECORDED="" ;; esac
+                  if [ -n "$RECORDED" ] && [ "$RECORDED" -le "$INHERITED" ]; then
+                    return 0
+                  fi
+                  echo "[INFO] This host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
+                  kubectl annotate machineconfigpool "$MCP_NAME" --overwrite "{{ STORAGE_MCO.inherited_limit_annotation }}=$INHERITED" > /dev/null 2>&1 || true
+                  CURRENT=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.spec.maxUnavailable}' 2>/dev/null || true)
+                  case "$CURRENT" in ""|*[!0-9]*) CURRENT="" ;; esac
+                  if [ -z "$CURRENT" ] || [ "$CURRENT" -gt "$INHERITED" ]; then
+                    kubectl patch machineconfigpool "$MCP_NAME" --type merge -p "{\"spec\":{\"maxUnavailable\":$INHERITED}}" > /dev/null 2>&1 || true
+                  fi
+                done
+                echo "[WARN] Could not record the limit of $INHERITED worker(s) on $MCP_NAME"
+              }
               INHERITED=$(inherited_limit)
               MAX_UNAVAILABLE={{ MCP_MAX_UNAVAILABLE }}
               if [ -n "$INHERITED" ] && [ "$INHERITED" -lt "$MAX_UNAVAILABLE" ]; then
@@ -163,7 +197,7 @@ spec:
                 echo "[INFO] Created MCP $MCP_NAME, selecting no host until it has rendered"
               else
                 case "$CREATE_OUT" in
-                  *AlreadyExists*) echo "[INFO] MCP $MCP_NAME already exists" ;;
+                  *AlreadyExists*) echo "[INFO] MCP $MCP_NAME already exists"; keep_to_stricter_limit ;;
                   *) echo "[ERROR] Creating MCP $MCP_NAME failed: $CREATE_OUT"; exit 1 ;;
                 esac
               fi

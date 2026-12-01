@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -148,6 +149,72 @@ class TestAHostOfAnEarlierDeployment(_InheritedLimit):
         value = self._inherited(config=f"rendered-storage-fast-{RENDER_HASH}", stated="4",
                                 annotations='{"some/other":"1"}', worker_stated="1")
         self.assertEqual(value, "4")
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+class TestAHostJoiningAPoolThatExists(unittest.TestCase):
+    """The pool records the limit of the host whose Job created it. Storage
+    hosts can come from pools with different limits, and which Job creates the
+    pool is a race when nodes are added together, so a host that joins a pool
+    that exists lowers the record, and the pool's maxUnavailable with it, when
+    the limit it was under is the stricter one. The strictest of the hosts'
+    limits is then the pool's, whatever the order."""
+
+    def _join(self, *, own, recorded, current="8", record_present=True):
+        function = re.search(r"^keep_to_stricter_limit\(\) \{\n.*?^\}\n", _script(),
+                             re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(function, "the Job defines no keep_to_stricter_limit")
+        key = NAMES.inherited_limit_annotation
+        stub = (
+            'kubectl() { case "$*" in\n'
+            '  *"{.metadata.annotations}"*) cat "$STATE/annotations" ;;\n'
+            '  *spec.maxUnavailable*) cat "$STATE/max" ;;\n'
+            '  annotate*) echo "$*" >> "$STATE/calls"\n'
+            f'    for a in "$@"; do case "$a" in {key}=*) printf \'{{"{key}":"%s"}}\' "${{a#*=}}" > "$STATE/annotations" ;; esac; done ;;\n'
+            '  patch*) echo "$*" >> "$STATE/calls"\n'
+            '    for a in "$@"; do case "$a" in *maxUnavailable*) v=${a##*:}; printf %s "${v%%\\}*}" > "$STATE/max" ;; esac; done ;;\n'
+            'esac; }\n'
+        )
+        with tempfile.TemporaryDirectory() as state:
+            annotations = f'{{"{key}":"{recorded}"}}' if record_present else '{"some/other":"1"}'
+            Path(state, "annotations").write_text(annotations)
+            Path(state, "max").write_text(current)
+            Path(state, "calls").write_text("")
+            script = (f'set -e\nMCP_NAME={NAMES.pool}\nINHERITED={own}\n{stub}'
+                      f'{function.group(0)}keep_to_stricter_limit\n')
+            subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True,
+                           env={"PATH": os.environ["PATH"], "STATE": state.replace("\\", "/")})
+            recorded_now = Path(state, "annotations").read_text()
+            return (recorded_now.split(f'"{key}":"')[-1].split('"')[0] if key in recorded_now else None,
+                    Path(state, "max").read_text(),
+                    Path(state, "calls").read_text())
+
+    def test_a_stricter_limit_lowers_the_record_and_the_pool(self):
+        self.assertEqual(self._join(own="1", recorded="5", current="5")[:2], ("1", "1"))
+
+    def test_a_looser_limit_changes_nothing(self):
+        recorded, current, calls = self._join(own="5", recorded="1", current="1")
+        self.assertEqual((recorded, current, calls), ("1", "1", ""))
+
+    def test_a_host_under_a_limit_joins_a_pool_that_inherited_none(self):
+        self.assertEqual(self._join(own="2", recorded="", current="8")[:2], ("2", "2"))
+
+    def test_a_host_under_a_limit_joins_a_pool_with_no_record(self):
+        self.assertEqual(self._join(own="2", recorded="", current="8", record_present=False)[:2],
+                         ("2", "2"))
+
+    def test_a_host_under_no_limit_changes_nothing(self):
+        recorded, current, calls = self._join(own="", recorded="3", current="3")
+        self.assertEqual((recorded, current, calls), ("3", "3", ""))
+
+    def test_a_pool_already_narrower_keeps_its_value(self):
+        """The record is lowered and the pool is not widened to it."""
+        self.assertEqual(self._join(own="3", recorded="5", current="2")[:2], ("3", "2"))
+
+    def test_the_job_keeps_to_the_stricter_limit_when_the_pool_exists(self):
+        script = _script()
+        exists = script.index("*AlreadyExists*)")
+        self.assertIn("keep_to_stricter_limit", script[exists:exists + 200])
 
 
 class TestThePoolIsCreatedUnderTheInheritedLimit(unittest.TestCase):
