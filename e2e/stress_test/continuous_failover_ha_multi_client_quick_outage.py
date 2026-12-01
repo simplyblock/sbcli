@@ -580,21 +580,36 @@ class RandomRapidFailoverNoGap(RapidFioLifecycle, TestLvolHACluster):
     def _fio_running_for(self, name, client):
         """Is a fio for this volume alive on this client?
 
-        Unknown counts as running. Getting this wrong in that direction costs
-        a relaunch we skip; getting it wrong the other way puts a second writer
-        on the volume, which is the failure this whole path exists to avoid.
+        Asks the tmux session, via the same check the lifecycle uses. This
+        used to count pids from
+
+            ps -ef | grep -i '<name>_fio' | awk '{print $2}'
+
+        and call it running at more than two. find_process_name brackets
+        nothing and does not pass -w, so its own pipeline always matches, and
+        "more than two" was a guess at how much of that self-noise to tolerate
+        -- on a client already running twenty other jobs the grep, the `sh -c`
+        around it and the ssh invocation clear that bar between them with no
+        fio for this volume anywhere.
+
+        Run 46581662580 is what that costs. nscAEFH4IUK was created at
+        05:40:46, mounted at 05:40:58, and never had fio started for it at
+        all; at 05:50:23 this check reported it "already running", the caller
+        skipped the launch, and the lifecycle then declined to relaunch a job
+        that had written no summary -- correctly, since that is how it avoids
+        hiding a real failure. The volume sat idle until the FIO-log validator
+        failed the whole run twenty minutes later, four outages in.
+
+        fio_job_alive asks `tmux list-sessions | grep -qx '[f]io_<name>_fio'`:
+        exact match, bracketed, and true only when the session this harness
+        started is really there. Its docstring names this same bug from
+        September. One question, asked one way, in both places.
+
+        Unknown still counts as running. Getting that wrong this way costs a
+        relaunch we skip; the other way puts a second writer on the volume,
+        which is the failure this whole path exists to avoid.
         """
-        try:
-            pids = [p.strip() for p in self.ssh_obj.find_process_name(
-                client, f"{name}_fio", return_pid=True) or []]
-        except Exception as exc:                      # noqa: BLE001
-            self.logger.warning(
-                "[fio-launch] cannot tell whether %s is running on %s (%s); "
-                "assuming it is", name, client, str(exc)[:100])
-            return True
-        # find_process_name greps ps, so its own pipeline is in the output.
-        # Two or fewer is that noise, the threshold _kill_fio_on_client uses.
-        return len([p for p in pids if p.isdigit()]) > 2
+        return self.fio_job_alive(name, {"Client": client})
 
     def _kick_fio_for_all(self, runtime=None):
         """Start verified fio (PID-checked; auto-rerun) for all lvols + clones."""
