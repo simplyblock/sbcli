@@ -800,8 +800,12 @@ class TestNodeConfigureKeepsExistingLayout(unittest.TestCase):
                                  return_value=True) as generated:
                 node_configure.main()
             self.assertFalse(os.path.exists(config))
+            # The devices stay known beside the configuration that was discarded.
+            with open(config + "_lblk_known") as handle:
+                self.assertEqual(json.load(handle), ["SER-sdb", "SER-sdc"])
         selection = generated.call_args.kwargs["lblk_selection"]
         self.assertEqual(selection["keep_serials"], ["SER-sdb", "SER-sdc"])
+        self.assertEqual(selection["known_serials"], ["SER-sdb", "SER-sdc"])
         self.assertFalse(selection["journal_device"])
 
 

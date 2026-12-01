@@ -2994,7 +2994,9 @@ def previous_lblk_serials(config_paths=None) -> set:
     return serials
 
 
-_LBLK_KNOWN_SERIALS_FILE = f"{constants.NODES_CONFIG_FILE}_lblk_known"
+def _lblk_known_serials_file() -> str:
+    """Beside the node configuration, wherever that is."""
+    return f"{constants.NODES_CONFIG_FILE}_lblk_known"
 
 
 def remembered_lblk_serials(path=None, config_paths=None) -> set:
@@ -3011,7 +3013,7 @@ def remembered_lblk_serials(path=None, config_paths=None) -> set:
     start from then on."""
     serials = previous_lblk_serials(config_paths)
     try:
-        with open(path or _LBLK_KNOWN_SERIALS_FILE) as handle:
+        with open(path or _lblk_known_serials_file()) as handle:
             stored = json.load(handle)
     except (OSError, ValueError):
         stored = []
@@ -3023,7 +3025,7 @@ def remembered_lblk_serials(path=None, config_paths=None) -> set:
 def remember_lblk_serials(serials, path=None) -> None:
     """Record ``serials`` for remembered_lblk_serials. The file is replaced
     whole, through a rename, so a reader never finds half of it."""
-    path = path or _LBLK_KNOWN_SERIALS_FILE
+    path = path or _lblk_known_serials_file()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     scratch = f"{path}.tmp"
     with open(scratch, "w") as handle:
