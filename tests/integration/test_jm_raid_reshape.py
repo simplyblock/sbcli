@@ -26,9 +26,10 @@ from simplyblock_core.controllers import (
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.job_schedule import JobSchedule
+from simplyblock_core.models.lock import DbLock
 from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
-from simplyblock_core.rpc_client import RPCException
+from simplyblock_core.rpc_client import RPCException, RPCRemoteError
 from simplyblock_core.services import tasks_runner_restart
 from tests.integration.task_driver import drive
 
@@ -471,8 +472,8 @@ def test_no_sync_without_a_confirmed_leader(env):
     task_id = env.queue()
     original = device_controller.reshape_jm_raid
 
-    def _reshape_then_lose_the_leader(node_id):
-        members = original(node_id)
+    def _reshape_then_lose_the_leader(node_id, **kwargs):
+        members = original(node_id, **kwargs)
         del env.leaders["LVS_1"]
         return members
 
@@ -496,8 +497,8 @@ def test_a_journal_being_replicated_is_synchronised_once_that_is_over(env):
     task_id = env.queue()
     original = device_controller.reshape_jm_raid
 
-    def _reshape_then_replicate(node_id):
-        members = original(node_id)
+    def _reshape_then_replicate(node_id, **kwargs):
+        members = original(node_id, **kwargs)
         env.replicating.add(2)                          # starts as the new JM connects
         return members
 
@@ -712,7 +713,7 @@ def test_a_rebuild_that_fails_before_it_took_anything_down_starts_from_the_check
     task_id = env.queue()
     original = device_controller.reshape_jm_raid
 
-    def _refused(node_id):
+    def _refused(node_id, **kwargs):
         raise error
 
     with patch.object(device_controller, "reshape_jm_raid", side_effect=_refused):
@@ -806,20 +807,36 @@ def test_a_read_that_fails_before_the_first_delete_leaves_the_jm_up_and_the_stag
     _assert_untouched(env, env.drive(task_id), "cluster is degraded")
 
 
-def test_a_first_delete_that_fails_and_deletes_nothing_leaves_the_jm_up(env):
+@pytest.mark.parametrize("canceled_meanwhile", [False, True], ids=["", "canceled meanwhile"])
+def test_a_first_delete_the_node_refuses_leaves_the_jm_up(env, canceled_meanwhile):
     """Review, 2026-12-01 (third pass): the task had recorded the JM as taken
-    down when the first delete was sent. The delete failed, the JM was up, and
-    later attempts took it down with no cluster-level check."""
+    down when the first delete was sent. The node refused it, the JM was up,
+    and later attempts took it down with no cluster-level check. Canceled
+    while the delete was on its way, the task could not take its record back
+    and was kept for a rebuild it had not begun."""
     env.set_device(0, 1, MIGRATED)
     rpc = env.rpcs[NODES[0]].mock
-    rpc.bdev_jm_delete.side_effect = RPCException("timed out")
     task_id = env.queue()
+
+    def _refuse(*args, **kwargs):
+        if canceled_meanwhile:
+            _cancel(env, task_id)
+        raise RPCRemoteError("busy", -1)
+
+    rpc.bdev_jm_delete.side_effect = _refuse
 
     task = env.drive(task_id)
 
-    _assert_untouched(env, task, "timed out")
-    assert "taken_down" not in task.function_params
+    assert "phase" not in task.function_params and "taken_down" not in task.function_params
+    assert env.created == []
+    assert env.node().jm_device.jm_nvme_bdev_list == _members(4)
+    assert env.node().jm_device.status == JMDevice.STATUS_ONLINE
     env.failing_event.assert_not_called()
+    if canceled_meanwhile:
+        # Nothing is owed: the cancellation holds.
+        assert env.drive(task_id).status == JobSchedule.STATUS_DONE
+        return
+    _assert_untouched(env, task, "busy")
 
     rpc.bdev_jm_delete.side_effect = env.rpcs[NODES[0]]._jm_taken_down
     env.set_cluster(status=Cluster.STATUS_DEGRADED)
@@ -876,21 +893,18 @@ def test_a_jm_rebuilt_over_the_members_it_began_with_is_still_owed_its_resync(en
     assert sorted(set(env.synced)) == ALL_SYNCED
 
 
-def test_of_two_tasks_that_found_the_cluster_quiet_at_once_one_stands_back(env):
-    """Two runner hosts, each with the task of another node: the checks and
-    the record of the stage are not one step. The stage of the other task is
-    on its row when this one has recorded its own."""
+def test_the_checks_and_the_record_of_the_stage_are_one_step_for_the_cluster(env):
+    """Two runner hosts, each with the task of another node: neither task is
+    in a stage the other's check could see, and both found the cluster
+    quiet."""
     env.set_device(0, 1, MIGRATED)
-    env.set_device(1, 1, MIGRATED)
-    first, second = env.queue(0), env.queue(1)
-    tasks_runner_restart.checkpoint(env.task(second), phase="rebuild", from_members=_members(4))
+    task_id = env.queue()
 
-    # As if the checks had been made before the other task recorded its stage.
-    with patch.object(tasks_runner_restart, "_jm_reshape_blocker", return_value=""):
-        task = env.drive(first)
+    with DbLock(f"jm_raid_reshape/{CLUSTER}"):
+        task = env.drive(task_id)
 
-    _assert_untouched(env, task, f"the JM raid of node {NODES[1]} is being rebuilt")
-    assert "from_members" not in task.function_params
+    _assert_untouched(env, task, "another node's rebuild is being started")
+    env.run_to_done(task_id)
 
 
 def test_a_canceled_task_that_took_nothing_down_does_not_swallow_a_new_request(env):

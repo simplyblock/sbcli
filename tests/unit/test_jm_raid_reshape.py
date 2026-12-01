@@ -26,7 +26,7 @@ from simplyblock_core.controllers import device_controller, tasks_controller
 from simplyblock_core.models.job_schedule import JobSchedule
 from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
-from simplyblock_core.rpc_client import RPCException
+from simplyblock_core.rpc_client import RPCConnectionError, RPCException, RPCRemoteError
 
 ONLINE = NVMeDevice.STATUS_ONLINE
 MIGRATED = NVMeDevice.STATUS_FAILED_AND_MIGRATED
@@ -348,37 +348,48 @@ def test_the_teardown_announces_its_first_delete_and_no_read_before_it():
     assert calls.count(("mark", "")) == 1
 
 
-def test_a_first_delete_that_fails_and_leaves_its_piece_says_the_stack_is_untouched():
+def test_a_first_delete_the_node_refuses_with_its_piece_in_place_says_the_stack_is_untouched():
     rpc = MagicMock()
     rpc.bdev_get.return_value = {"name": "jm_x"}
-    rpc.bdev_jm_delete.side_effect = RPCException("timed out")
+    rpc.bdev_jm_delete.side_effect = RPCRemoteError("busy", -1)
 
     with pytest.raises(device_controller.JMStackUntouched):
-        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc, before_first_delete=lambda: None)
 
     rpc.bdev_alceml_delete.assert_not_called()
 
 
-def test_a_first_delete_that_fails_and_took_its_piece_is_a_plain_failure():
+@pytest.mark.parametrize("error, still_there, announced", [
+    # The node may still carry out a delete whose answer did not arrive.
+    (RPCConnectionError("timed out"), True, True),
+    # Refused, and the piece is gone all the same.
+    (RPCRemoteError("busy", -1), False, True),
+    # A caller that did not ask to be told gets the error as it is: removing
+    # the JM device handles an RPCException, and nothing else.
+    (RPCRemoteError("busy", -1), True, False),
+], ids=["no answer", "refused and gone", "nobody asked"])
+def test_a_first_delete_that_fails_otherwise_is_a_plain_failure(error, still_there, announced):
     rpc = MagicMock()
-    rpc.bdev_get.side_effect = [{"name": "jm_x"}, None]
-    rpc.bdev_jm_delete.side_effect = RPCException("connection lost")
+    rpc.bdev_get.side_effect = [{"name": "jm_x"}, {"name": "jm_x"} if still_there else None]
+    rpc.bdev_jm_delete.side_effect = error
 
     with pytest.raises(RPCException) as raised:
-        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc,
+                                           before_first_delete=(lambda: None) if announced else None)
 
-    assert not isinstance(raised.value, device_controller.JMStackUntouched)
+    assert raised.value is error
 
 
-def test_a_later_delete_that_fails_is_a_plain_failure():
+def test_a_later_delete_that_is_refused_is_a_plain_failure():
     rpc = MagicMock()
     rpc.bdev_get.return_value = {"name": "x"}
-    rpc.bdev_alceml_delete.side_effect = RPCException("timed out")
+    error = RPCRemoteError("busy", -1)
+    rpc.bdev_alceml_delete.side_effect = error
 
     with pytest.raises(RPCException) as raised:
-        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc)
+        device_controller._delete_jm_stack(_node_with_jm(["a", "b"]), rpc, before_first_delete=lambda: None)
 
-    assert not isinstance(raised.value, device_controller.JMStackUntouched)
+    assert raised.value is error
 
 
 @pytest.mark.parametrize("params, owed", [

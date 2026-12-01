@@ -223,18 +223,24 @@ def checkpoint(task: JobSchedule, **params) -> JobSchedule | None:
     return _frozen_or_none(_commit(task, _apply))
 
 
-def drop_params(task: JobSchedule, *names: str) -> JobSchedule | None:
+def drop_params(task: JobSchedule, *names: str, on_canceled: bool = False) -> JobSchedule | None:
     """Remove keys from the task's ``function_params``, atomically.
 
     The counterpart to :func:`checkpoint`, for a marker whose absence is what
     the next attempt reads — a migration start marker dropped so the attempt
     starts a fresh migration rather than polling the one that just errored.
+
+    Like every handler write it is refused on a task canceled meanwhile, and
+    returns None. ``on_canceled`` drops the keys from a canceled row as well,
+    for a marker the task's terminal commit reads (:attr:`RunnerSpec.finish`):
+    left behind by a refused write, it would be read as still true. The row
+    stays canceled, and a DONE row is refused all the same.
     """
     def _apply(fresh: JobSchedule) -> None:
         fresh.function_params = {k: v for k, v in fresh.function_params.items()
                                  if k not in names}
 
-    return _frozen_or_none(_commit(task, _apply))
+    return _frozen_or_none(_commit(task, _apply, terminal=on_canceled))
 
 
 def set_result(task: JobSchedule, message: str) -> JobSchedule | None:

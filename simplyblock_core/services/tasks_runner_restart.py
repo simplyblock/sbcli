@@ -9,6 +9,7 @@ from simplyblock_core.controllers import (
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.job_schedule import JobSchedule
+from simplyblock_core.models.lock import DbLock, DbLockBusyError
 from simplyblock_core.models.nvme_device import NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
 from simplyblock_core.rpc_client import RPCException
@@ -348,31 +349,34 @@ def task_runner_jm_reshape(task):
             storage_events.jm_raid_not_rebuilt(node, unsafe)
             set_result(task, f"JM raid not rebuilt: {unsafe}")
             return
-        blocker = _jm_reshape_blocker(task, node)
-        if blocker:
-            raise TaskDefer(f"JM raid rebuild waits: {blocker}")
-        task = checkpoint(task, phase="rebuild",
-                          from_members=list(node.jm_device.jm_nvme_bdev_list))
+        # The checks and the record of the stage are one step for the whole
+        # cluster: two runner hosts would otherwise each find it quiet for a
+        # different node at the same moment, as neither task is in a stage
+        # the other's check could see. The lock is not held for the rebuild;
+        # from here on the stage on the row is what holds the others up.
+        try:
+            with DbLock(f"jm_raid_reshape/{task.cluster_id}", timeout=0):
+                blocker = _jm_reshape_blocker(task, node)
+                if blocker:
+                    raise TaskDefer(f"JM raid rebuild waits: {blocker}")
+                task = checkpoint(task, phase="rebuild",
+                                  from_members=list(node.jm_device.jm_nvme_bdev_list))
+        except DbLockBusyError:
+            raise TaskDefer("JM raid rebuild waits: another node's rebuild is being started")
         if task is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
-        # Two runner hosts can each find the cluster quiet for a different
-        # node at the same moment. The stage is on the row now, so of two
-        # such tasks at least one sees the other here, and stands back.
-        for other in tasks_controller.get_active_jm_raid_reshape_tasks(task.cluster_id):
-            if other.uuid != task.uuid and other.function_params.get("phase"):
-                drop_params(task, "phase", "from_members")
-                raise TaskDefer(f"JM raid rebuild waits: the JM raid of node {other.node_id} "
-                                f"is being rebuilt")
         phase = "rebuild"
 
     if phase == "rebuild":
         was_down = bool(task.function_params.get("taken_down"))
+        down = [was_down]
 
         def _taking_down():
             # The last moment before the JM goes: recorded on the task, so
             # that whatever ends this attempt, the task knows the JM is gone.
             if not was_down and checkpoint(task, taken_down=True) is None:
                 raise TaskAbort("canceled before the JM was taken down")
+            down[0] = True
 
         try:
             members = device_controller.reshape_jm_raid(
@@ -381,14 +385,15 @@ def task_runner_jm_reshape(task):
         except (device_controller.JMReshapeNotReady, device_controller.JMReshapeError,
                 RPCException) as e:
             if isinstance(e, device_controller.JMStackUntouched) and not was_down:
-                drop_params(task, "taken_down")
-            if not db.get_task_by_id(task.uuid).function_params.get("taken_down"):
+                down[0] = False
+            if not down[0]:
                 # Nothing was taken down: a member that is not there, a call
-                # that failed before the first delete, or that delete failing
+                # that failed before the first delete, or that delete refused
                 # with its piece left in place. The stage is dropped with it,
                 # so that the attempt that follows checks every precondition
-                # again and not only the one that failed here.
-                drop_params(task, "phase", "from_members")
+                # again and not only the one that failed here. On a task
+                # canceled meanwhile as well: its terminal commit reads these.
+                drop_params(task, "phase", "from_members", "taken_down", on_canceled=True)
                 raise TaskDefer(f"JM raid rebuild waits: {e}")
             if not task.function_params.get("down_reported"):
                 storage_events.jm_raid_rebuild_failing(node, str(e))
@@ -437,7 +442,7 @@ def task_runner_jm_reshape(task):
     if polls < JM_RESHAPE_READY_POLLS:
         checkpoint(task, ready_polls=polls)
         raise TaskProgress(f"journals in sync ({polls}/{JM_RESHAPE_READY_POLLS} polls)")
-    if device_controller.jm_raid_reshape_needed(node):
+    if device_controller.jm_raid_reshape_needed(db.get_storage_node_by_id(task.node_id)):
         # A device of the node changed while this ran, and the task that
         # change queued was folded into this one. The JM is in sync, so it
         # starts over like a task that has touched nothing.

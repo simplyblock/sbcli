@@ -1513,9 +1513,10 @@ class JMReshapeError(Exception):
 
 
 class JMStackUntouched(JMReshapeError):
-    """The first call that would have deleted a piece of a node's JM stack
-    failed, and the piece is still there: the teardown was announced
-    (_delete_jm_stack, ``before_first_delete``) and took nothing down."""
+    """The first call that would have deleted a piece of a node's JM stack was
+    refused by the node, and the piece is still there: the teardown was
+    announced (_delete_jm_stack, ``before_first_delete``) and took nothing
+    down."""
 
 
 def _devices_of_jm_member(snode: StorageNode, member: str) -> list[NVMeDevice]:
@@ -1617,9 +1618,11 @@ def _delete_jm_stack(snode: StorageNode, rpc_client: RPCClient, before_first_del
     ``before_first_delete`` is called once, right before the first call that
     deletes something, and not at all when nothing is there to delete. The
     calls before it only read: one of them failing leaves the stack as it
-    was. When that first delete fails and the piece is found still there,
-    JMStackUntouched is raised in place of the RPCException; a piece that
-    cannot be asked for counts as gone."""
+    was. For a caller that asked to be told, a first delete that the node
+    refuses, with the piece found still there, raises JMStackUntouched in
+    place of the RPCRemoteError. Only a refusal counts: a delete that timed
+    out or lost its connection may still be carried out by the node, and a
+    piece that cannot be asked for counts as gone."""
     jm = snode.jm_device
     pending = [before_first_delete] if before_first_delete else []
     deleted: list = []
@@ -1629,8 +1632,8 @@ def _delete_jm_stack(snode: StorageNode, rpc_client: RPCClient, before_first_del
             pending.pop()()
         try:
             result = call(*args, **kwargs)
-        except RPCException as e:
-            if not deleted and present():
+        except RPCRemoteError as e:
+            if before_first_delete and not deleted and present():
                 raise JMStackUntouched(str(e)) from e
             raise
         deleted.append(call)
@@ -1803,8 +1806,8 @@ def reshape_jm_raid(node_id: str, from_members=None, taken_down: bool = False,
       stack is deleted, or before the build when nothing was left to delete.
       An RPCException raised before it came from a call that only reads. It
       may raise, which stops the rebuild with the stack as it was.
-    - JMStackUntouched is raised when that first delete failed and left its
-      piece in place; the JM is as it was, its status included.
+    - JMStackUntouched is raised when the node refused that first delete and
+      its piece is in place; the JM is as it was, its status included.
     - ``taken_down`` says an earlier call of the same rebuild got past that
       point, and ``from_members`` names the members the JM had then. A JM
       found built over the target is then taken for the result of the
