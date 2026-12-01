@@ -177,6 +177,10 @@ LBLK_JM_MIN_SIZE = 2 * 1024 * 1024 * 1024
 #: cluster size whatever geometry they are placed with.
 FLEX_GEOMETRY_LVS_CLUSTER_SIZE = 8 * 1024 * 1024
 LBLK_JM_SPLIT_MAX_FRACTION = 0.5
+#: How long a JM raid rebuild task waits for the cluster's lock around the
+#: start of a rebuild (tasks_runner_restart.task_runner_jm_reshape). The lock
+#: is held for a few database reads and one write.
+JM_RESHAPE_START_LOCK_WAIT_SEC = 5
 
 PMEM_DIR = '/tmp/pmem'
 

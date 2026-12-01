@@ -9,7 +9,12 @@ from simplyblock_core.controllers import (
 )
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.job_schedule import JobSchedule
-from simplyblock_core.models.lock import DbLock, DbLockBusyError
+from simplyblock_core.models.lock import (
+    DbLock,
+    DbLockBusyError,
+    DbLockLostError,
+    DbLockUnavailableError,
+)
 from simplyblock_core.models.nvme_device import NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
 from simplyblock_core.rpc_client import RPCException
@@ -264,15 +269,9 @@ def task_runner(task):
 JM_RESHAPE_READY_POLLS = 3
 
 
-def _jm_reshape_blocker(task, node) -> str:
-    """Why the JM raid rebuild of ``node`` must not start now, or "".
-
-    The rebuild leaves the node without a journal copy of its own until the
-    resync is done, so it starts only when nothing else is in the way: every
-    node online, the cluster active, no data movement or restart queued, no
-    other node being rebuilt, every journal this JM belongs to in sync and
-    held by another JM that is online (device_controller.
-    jm_raid_reshape_unsafe), and every member of the new raid present."""
+def _jm_reshape_record_blocker(task) -> str:
+    """The part of _jm_reshape_blocker that is read from the database alone:
+    the cluster, its nodes and its open tasks. No node is asked anything."""
     cluster = db.get_cluster_by_id(task.cluster_id)
     if cluster.status != Cluster.STATUS_ACTIVE:
         return f"cluster is {cluster.status}"
@@ -285,6 +284,21 @@ def _jm_reshape_blocker(task, node) -> str:
     for other in tasks_controller.get_active_jm_raid_reshape_tasks(task.cluster_id):
         if other.uuid != task.uuid and other.function_params.get("phase"):
             return f"the JM raid of node {other.node_id} is being rebuilt"
+    return ""
+
+
+def _jm_reshape_blocker(task, node) -> str:
+    """Why the JM raid rebuild of ``node`` must not start now, or "".
+
+    The rebuild leaves the node without a journal copy of its own until the
+    resync is done, so it starts only when nothing else is in the way: every
+    node online, the cluster active, no data movement or restart queued, no
+    other node being rebuilt, every journal this JM belongs to in sync and
+    held by another JM that is online (device_controller.
+    jm_raid_reshape_unsafe), and every member of the new raid present."""
+    blocker = _jm_reshape_record_blocker(task)
+    if blocker:
+        return blocker
     pending = device_controller.jm_resync_pending(node)
     if pending:
         return f"journal not in sync: {'; '.join(pending)}"
@@ -349,22 +363,34 @@ def task_runner_jm_reshape(task):
             storage_events.jm_raid_not_rebuilt(node, unsafe)
             set_result(task, f"JM raid not rebuilt: {unsafe}")
             return
-        # The checks and the record of the stage are one step for the whole
-        # cluster: two runner hosts would otherwise each find it quiet for a
-        # different node at the same moment, as neither task is in a stage
-        # the other's check could see. The lock is not held for the rebuild;
-        # from here on the stage on the row is what holds the others up.
+        blocker = _jm_reshape_blocker(task, node)
+        if blocker:
+            raise TaskDefer(f"JM raid rebuild waits: {blocker}")
+        # What the checks read from the database, and the record of the
+        # stage, are one step for the whole cluster: two runner hosts would
+        # otherwise each find it quiet for a different node at the same
+        # moment, as neither task is in a stage the other's check could see.
+        # The nodes were asked above, outside the lock, which is held for
+        # these reads and one write only; from here on the stage on the row
+        # is what holds the others up.
         try:
-            with DbLock(f"jm_raid_reshape/{task.cluster_id}", timeout=0):
-                blocker = _jm_reshape_blocker(task, node)
+            with DbLock(f"jm_raid_reshape/{task.cluster_id}",
+                        timeout=constants.JM_RESHAPE_START_LOCK_WAIT_SEC):
+                blocker = _jm_reshape_record_blocker(task)
                 if blocker:
                     raise TaskDefer(f"JM raid rebuild waits: {blocker}")
-                task = checkpoint(task, phase="rebuild",
-                                  from_members=list(node.jm_device.jm_nvme_bdev_list))
-        except DbLockBusyError:
-            raise TaskDefer("JM raid rebuild waits: another node's rebuild is being started")
-        if task is None:
+                staged = checkpoint(task, phase="rebuild",
+                                    from_members=list(node.jm_device.jm_nvme_bdev_list))
+        except (DbLockBusyError, DbLockUnavailableError) as e:
+            raise TaskDefer(f"JM raid rebuild waits: the start of a rebuild is not free ({e})")
+        except DbLockLostError as e:
+            # The stage may be on the row, and another task may have recorded
+            # its own since: this one starts over.
+            drop_params(task, "phase", "from_members")
+            raise TaskDefer(f"JM raid rebuild waits: the start of the rebuild was interrupted ({e})")
+        if staged is None:
             raise TaskAbort("canceled before the JM raid rebuild started")
+        task = staged
         phase = "rebuild"
 
     if phase == "rebuild":

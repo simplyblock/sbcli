@@ -900,10 +900,11 @@ def test_the_checks_and_the_record_of_the_stage_are_one_step_for_the_cluster(env
     env.set_device(0, 1, MIGRATED)
     task_id = env.queue()
 
-    with DbLock(f"jm_raid_reshape/{CLUSTER}"):
+    with DbLock(f"jm_raid_reshape/{CLUSTER}"), \
+            patch.object(tasks_runner_restart.constants, "JM_RESHAPE_START_LOCK_WAIT_SEC", 0):
         task = env.drive(task_id)
 
-    _assert_untouched(env, task, "another node's rebuild is being started")
+    _assert_untouched(env, task, "the start of a rebuild is not free")
     env.run_to_done(task_id)
 
 
