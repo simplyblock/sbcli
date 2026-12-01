@@ -5,6 +5,7 @@ import json
 import pytest
 
 from simplyblock_core import constants
+from simplyblock_core.exceptions import BackupAlreadyConfiguredError
 from simplyblock_core.models.cluster import Cluster
 from tests.unit.web.api.v2._factories import CLUSTER_ID, EVENT_ID, make_event
 
@@ -391,16 +392,30 @@ class TestUpdateCluster:
 
     def test_refuses_a_backup_config_change_once_one_is_already_set(self, client, cluster, cluster_ops):
         """check_backup_config refuses before anything else in the request is
-        applied -- the cluster already has a backup configuration."""
-        cluster_ops.check_backup_config.side_effect = ValueError('already configured')
+        applied -- the cluster already has a backup configuration. This is a
+        state conflict (409), distinct from an invalid configuration (400):
+        the operator relies on the status code alone to tell the two apart,
+        with no message parsing."""
+        cluster_ops.check_backup_config.side_effect = BackupAlreadyConfiguredError('already configured')
 
         response = client.put(
             f'/api/v2/clusters/{CLUSTER_ID}/',
             json={'name': 'renamed', 'backup_config': {'bucket_name': 'other'}})
 
-        assert response.status_code == 400
+        assert response.status_code == 409
         cluster_ops.set_name.assert_not_called()
         cluster_ops.set_backup_config.assert_not_called()
+
+    def test_refuses_an_invalid_backup_config_with_400(self, client, cluster, cluster_ops):
+        """Distinct from the 409 above: an invalid configuration is a 400,
+        never confused with "already configured" by status code alone."""
+        cluster_ops.set_backup_config.side_effect = ValueError('bucket_name is required')
+
+        response = client.put(
+            f'/api/v2/clusters/{CLUSTER_ID}/',
+            json={'backup_config': {'endpoint': 'https://s3.example.com'}})
+
+        assert response.status_code == 400
 
 
 class TestDeleteCluster:

@@ -16,7 +16,10 @@ from simplyblock_core.controllers import (
     sync_replication_controller,
 )
 from simplyblock_core.db_controller import DBController
-from simplyblock_core.exceptions import ReachabilityAddressError
+from simplyblock_core.exceptions import (
+    BackupAlreadyConfiguredError,
+    ReachabilityAddressError,
+)
 from simplyblock_core.models.cluster import Cluster as ClusterModel
 
 from .. import util as util
@@ -251,7 +254,8 @@ class UpdatableClusterParameters(BaseModel):
 
 @instance_api.put('/', name='clusters:update',
                   responses={400: {"description": "A refused field (detail.message)"},
-                             409: {"description": "leader_site names the lost site (detail.message)"}})
+                             409: {"description": "leader_site names the lost site, or backup_config names a "
+                                                   "cluster that already has one (detail.message)"}})
 def update(cluster: Cluster, parameters: UpdatableClusterParameters):
     flag = parameters.two_node_arbitration
     leader_site = parameters.leader_site
@@ -265,8 +269,8 @@ def update(cluster: Cluster, parameters: UpdatableClusterParameters):
     if parameters.backup_config is not None:
         try:
             cluster_ops.check_backup_config(cluster)
-        except ValueError as e:
-            raise util.sync_error(400, str(e)) from e
+        except BackupAlreadyConfiguredError as e:
+            raise util.sync_error(409, str(e)) from e
     if parameters.name is not None:
         cluster_ops.set_name(cluster.get_id(), parameters.name)
     with util.sync_http_errors():
@@ -280,6 +284,8 @@ def update(cluster: Cluster, parameters: UpdatableClusterParameters):
                 cluster.get_id(),
                 parameters.backup_config.model_dump(exclude_none=True),
             )
+        except BackupAlreadyConfiguredError as e:
+            raise util.sync_error(409, str(e)) from e
         except ValueError as e:
             raise util.sync_error(400, str(e)) from e
     if parameters.two_node_fencing_authority is not None:

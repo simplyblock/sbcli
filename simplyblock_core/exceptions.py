@@ -180,6 +180,13 @@ class ControlPlaneTakeoverRefusedError(ControlPlaneError):
         self.alive = alive
 
 
+class BackupAlreadyConfiguredError(PreconditionError):
+    """A cluster's backup configuration is settable once; refused because the
+    cluster already has one. Distinct from an invalid configuration (plain
+    ``ValueError``), which is a 400: this is a state conflict, reported as
+    409, so a caller tells the two apart by status code alone."""
+
+
 class MonitoringConfigError(Exception):
     """A monitoring component (Grafana, Prometheus) refused a configuration
     change or could not be reached to apply it."""

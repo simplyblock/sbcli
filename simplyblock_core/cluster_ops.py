@@ -63,6 +63,7 @@ from simplyblock_core.controllers.cluster_expansion.planner import (
 )
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.exceptions import (
+    BackupAlreadyConfiguredError,
     MonitoringConfigError,
     SyncReplicationSiteError,
     reject_on_sync_replication,
@@ -1227,20 +1228,29 @@ def set_two_node_arbitration(cl_id, enabled: bool) -> None:
 
 
 def check_backup_config(cluster) -> None:
-    """Raise ValueError if ``cluster`` already has a backup configuration.
+    """Raise BackupAlreadyConfiguredError if ``cluster`` already has a backup
+    configuration.
 
     The backup location is create-once: set at cluster creation, or through
     exactly this transition from none, and never changed again afterward.
+
+    Raises:
+        BackupAlreadyConfiguredError: the cluster already has one.
     """
     if cluster.backup_config:
-        raise ValueError(f"Cluster {cluster.get_id()} already has a backup configuration")
+        raise BackupAlreadyConfiguredError(f"Cluster {cluster.get_id()} already has a backup configuration")
 
 
 def set_backup_config(cl_id, config: t.Mapping[str, t.Any]) -> None:
     """Set a cluster's backup configuration; refused unless the cluster
     currently has none (check_backup_config), judged on the record the
     transaction writes. ``config`` is validated the same way cluster creation
-    validates it (Cluster.set_backup_config)."""
+    validates it (Cluster.set_backup_config).
+
+    Raises:
+        BackupAlreadyConfiguredError: the cluster already has one.
+        ValueError: ``config`` is not one this cluster could act on.
+    """
     cluster = db_controller.get_cluster_by_id(cl_id)
     check_backup_config(cluster)
 
