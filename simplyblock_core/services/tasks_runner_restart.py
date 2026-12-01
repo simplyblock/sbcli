@@ -669,6 +669,16 @@ def _restart_backoff_seconds(retry):
 # holds no task and looks ownerless to this check) may be driving it, and
 # resetting under it would kill the SPDK it just started — so wait long
 # enough for any legitimate restart to finish.
+#
+# A restart's driver is seen through the per-node restart claim it refreshes
+# while it runs (constants.RESTART_CLAIM_TTL_SEC). For a node in_restart the
+# claim decides before the tiers do: under a fresh claim a driver is at work
+# and the node is left alone however long it has been seen, and under an
+# expired one the driver is gone, an API pod replaced by a rollout of its
+# Deployment mid-restart, and the node is recovered when it is seen. The tiers
+# remain for a node that carries no claim, and for a shutdown, which takes
+# none (2026-12-01: a MachineConfig rollout stood still for 20 minutes on a
+# node whose claim was 17 minutes past its 3-minute lifetime).
 _transitional_first_seen: dict = {}
 ORPHANED_STATE_GRACE_SEC = 20 * 60
 ORPHANED_STATE_FAST_GRACE_SEC = 5 * 60
@@ -710,14 +720,24 @@ def _watchdog_orphaned_transitional_nodes(cluster_id):
         if not _validate_no_task_node_restart(cluster_id, node_id):
             _transitional_first_seen.pop(node_id, None)
             continue
+        restarting = node.status == StorageNode.STATUS_RESTARTING
+        if restarting and db_controller.restart_claim_active(node):
+            _transitional_first_seen.pop(node_id, None)
+            continue
         first_seen = _transitional_first_seen.setdefault(node_id, time.time())
         elapsed = time.time() - first_seen
-        grace = ORPHANED_STATE_GRACE_SEC if _spdk_pod_exists(node) else ORPHANED_STATE_FAST_GRACE_SEC
-        if elapsed < grace:
-            continue
-        logger.warning(
-            f"Node {node_id} stuck in {node.status} for {int(elapsed)}s with no "
-            f"restart task owning it; attempting reset to OFFLINE")
+        if restarting and db_controller.restart_claim_expired(node):
+            logger.warning(
+                f"Node {node_id} is {node.status} under a restart claim that "
+                f"{node.restart_claim_owner} last refreshed at {node.restart_claim_ts}; "
+                f"its driver is gone, attempting reset to OFFLINE")
+        else:
+            grace = ORPHANED_STATE_GRACE_SEC if _spdk_pod_exists(node) else ORPHANED_STATE_FAST_GRACE_SEC
+            if elapsed < grace:
+                continue
+            logger.warning(
+                f"Node {node_id} stuck in {node.status} for {int(elapsed)}s with no "
+                f"restart task owning it; attempting reset to OFFLINE")
         _reset_if_transient(node_id)
         node = db.get_storage_node_by_id(node_id)
         if node.status == StorageNode.STATUS_OFFLINE:

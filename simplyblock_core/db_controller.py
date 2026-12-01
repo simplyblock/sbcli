@@ -70,6 +70,30 @@ def restart_claim_active(node, claim_owner=""):
     owner = getattr(node, "restart_claim_owner", "") or ""
     if not owner or owner == claim_owner:
         return None
+    age = _restart_claim_age(node)
+    if age is None or age > constants.RESTART_CLAIM_TTL_SEC:
+        return None
+    return owner
+
+
+def restart_claim_expired(node):
+    """Whether ``node`` carries a restart claim whose driver has stopped
+    refreshing it: an owner, and a timestamp older than
+    ``constants.RESTART_CLAIM_TTL_SEC``.
+
+    This is not the negation of ``restart_claim_active``. No claim, and a
+    claim whose timestamp cannot be read, are neither active nor expired:
+    they say nothing about whether a driver is at work.
+    """
+    if not (getattr(node, "restart_claim_owner", "") or ""):
+        return False
+    age = _restart_claim_age(node)
+    return age is not None and age > constants.RESTART_CLAIM_TTL_SEC
+
+
+def _restart_claim_age(node):
+    """Seconds since the node's restart claim was last refreshed, or ``None``
+    when its timestamp is missing or unreadable."""
     ts = getattr(node, "restart_claim_ts", "") or ""
     try:
         claimed = datetime.datetime.fromisoformat(ts)
@@ -77,10 +101,7 @@ def restart_claim_active(node, claim_owner=""):
         return None
     if claimed.tzinfo is None:
         claimed = claimed.replace(tzinfo=datetime.UTC)
-    age = (datetime.datetime.now(datetime.UTC) - claimed).total_seconds()
-    if age > constants.RESTART_CLAIM_TTL_SEC:
-        return None
-    return owner
+    return (datetime.datetime.now(datetime.UTC) - claimed).total_seconds()
 
 
 class Singleton(type):
