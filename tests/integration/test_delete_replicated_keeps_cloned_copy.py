@@ -107,8 +107,6 @@ def test_a_copy_this_control_plane_does_not_hold_is_not_an_error(db, monkeypatch
     has already deleted it through the peer client; the same holds for a copy
     already gone. Nothing is left to delete here, and nothing went wrong
     (realbed 2026-11-30: 86 'Snapshot not found' errors in four hours)."""
-    import logging
-
     _write_snapshot(db, "SRC", _write_lvol(db, "SRC_LV"), target="ON_THE_PEER")
     deleted = []
     monkeypatch.setattr(snapshot_controller, "delete",
