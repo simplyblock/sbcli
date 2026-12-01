@@ -118,15 +118,34 @@ spec:
               # host's. Storage hosts can come from pools with different limits,
               # and which Job creates the pool is a race when nodes are added
               # together, so a joining host lowers the record, and the pool's
-              # maxUnavailable with it, when its own limit is the stricter. It
-              # asks again after writing, because two Jobs can write at once,
-              # and the last word has to be the smaller number. A record this
-              # cannot lower is reported and does not stop the node add.
+              # maxUnavailable with it, when its own limit is the stricter.
+              #
+              # The record, the value and the version they were read at come
+              # from one read, and the write names that version: the API server
+              # refuses it when another Job wrote in between, and this one reads
+              # again. A stricter limit written meanwhile is then left alone,
+              # where a write from the stale read would have loosened it.
+              #
+              # Only a value that was read and is a wider number is narrowed. A
+              # read that failed is not an unset value, an unset value is
+              # OpenShift's one at a time, and a percentage is somebody's own.
+              #
+              # A limit that cannot be recorded stops the node add, as a pool
+              # that cannot be joined does. Going on would leave the pool with a
+              # looser record than this host was under, and activation takes
+              # the record for the customer's limit.
               keep_to_stricter_limit() {
                 [ -n "$INHERITED" ] || return 0
                 RECORD='"{{ STORAGE_MCO.inherited_limit_annotation }}":"'
-                for ATTEMPT in 1 2 3 4 5; do
-                  ANNOTATIONS=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.annotations}' 2>/dev/null || true)
+                for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                  if ! POOL=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.resourceVersion}{"|"}{.spec.maxUnavailable}{"|"}{.metadata.annotations}' 2>/dev/null); then
+                    sleep 2
+                    continue
+                  fi
+                  VERSION=${POOL%%"|"*}
+                  POOL=${POOL#*"|"}
+                  CURRENT=${POOL%%"|"*}
+                  ANNOTATIONS=${POOL#*"|"}
                   RECORDED=""
                   case "$ANNOTATIONS" in
                     *"$RECORD"*)
@@ -134,18 +153,24 @@ spec:
                       RECORDED=${RECORDED%%'"'*} ;;
                   esac
                   case "$RECORDED" in *[!0-9]*) RECORDED="" ;; esac
-                  if [ -n "$RECORDED" ] && [ "$RECORDED" -le "$INHERITED" ]; then
+                  CHANGE=""
+                  if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED" ]; then
+                    CHANGE="\"annotations\":{\"{{ STORAGE_MCO.inherited_limit_annotation }}\":\"$INHERITED\"}"
+                  fi
+                  NARROW=""
+                  case "$CURRENT" in
+                    ""|*[!0-9]*) ;;
+                    *) [ "$CURRENT" -le "$INHERITED" ] || NARROW=",\"spec\":{\"maxUnavailable\":$INHERITED}" ;;
+                  esac
+                  if [ -z "$CHANGE" ] && [ -z "$NARROW" ]; then
                     return 0
                   fi
                   echo "[INFO] This host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
-                  kubectl annotate machineconfigpool "$MCP_NAME" --overwrite "{{ STORAGE_MCO.inherited_limit_annotation }}=$INHERITED" > /dev/null 2>&1 || true
-                  CURRENT=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.spec.maxUnavailable}' 2>/dev/null || true)
-                  case "$CURRENT" in ""|*[!0-9]*) CURRENT="" ;; esac
-                  if [ -z "$CURRENT" ] || [ "$CURRENT" -gt "$INHERITED" ]; then
-                    kubectl patch machineconfigpool "$MCP_NAME" --type merge -p "{\"spec\":{\"maxUnavailable\":$INHERITED}}" > /dev/null 2>&1 || true
-                  fi
+                  [ -z "$CHANGE" ] || CHANGE=",$CHANGE"
+                  kubectl patch machineconfigpool "$MCP_NAME" --type merge -p "{\"metadata\":{\"resourceVersion\":\"$VERSION\"$CHANGE}$NARROW}" > /dev/null 2>&1 || sleep 2
                 done
-                echo "[WARN] Could not record the limit of $INHERITED worker(s) on $MCP_NAME"
+                echo "[ERROR] Could not keep $MCP_NAME to the limit of $INHERITED worker(s) this host was under"
+                exit 1
               }
               INHERITED=$(inherited_limit)
               MAX_UNAVAILABLE={{ MCP_MAX_UNAVAILABLE }}

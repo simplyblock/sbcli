@@ -158,43 +158,76 @@ class TestAHostJoiningAPoolThatExists(unittest.TestCase):
     pool is a race when nodes are added together, so a host that joins a pool
     that exists lowers the record, and the pool's maxUnavailable with it, when
     the limit it was under is the stricter one. The strictest of the hosts'
-    limits is then the pool's, whatever the order."""
+    limits is then the pool's, whatever the order.
 
-    def _join(self, *, own, recorded, current="8", record_present=True):
+    The function runs against a kubectl that keeps the pool in files: it can
+    refuse a read or a write, and it refuses a write made from a stale read,
+    as the API server does."""
+
+    STUB = r'''
+sleep() { :; }
+kubectl() {
+  case "$1" in
+    get)
+      n=$(cat "$STATE/fail_get")
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STATE/fail_get"; return 1; fi
+      printf '%s|%s|%s' "$(cat "$STATE/version")" "$(cat "$STATE/max")" "$(cat "$STATE/annotations")" ;;
+    patch)
+      for a in "$@"; do body=$a; done
+      echo "$body" >> "$STATE/calls"
+      n=$(cat "$STATE/fail_patch")
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STATE/fail_patch"; return 1; fi
+      if [ -s "$STATE/race" ]; then
+        # Another Job wrote between this one's read and its write.
+        read -r their_record their_max < "$STATE/race"
+        printf '{"KEY":"%s"}' "$their_record" > "$STATE/annotations"
+        printf %s "$their_max" > "$STATE/max"
+        echo $(( $(cat "$STATE/version") + 1 )) > "$STATE/version"
+        : > "$STATE/race"
+      fi
+      sent=${body#*'"resourceVersion":"'}; sent=${sent%%'"'*}
+      [ "$sent" = "$(cat "$STATE/version")" ] || { echo conflict >> "$STATE/calls"; return 1; }
+      case "$body" in *'"KEY":"'*)
+        v=${body#*'"KEY":"'}; printf '{"KEY":"%s"}' "${v%%'"'*}" > "$STATE/annotations" ;;
+      esac
+      case "$body" in *'"maxUnavailable":'*)
+        v=${body##*'"maxUnavailable":'}; printf %s "${v%%[!0-9]*}" > "$STATE/max" ;;
+      esac
+      echo $(( $(cat "$STATE/version") + 1 )) > "$STATE/version" ;;
+  esac
+}
+'''
+
+    def _join(self, *, own, recorded, current="8", record_present=True,
+              fail_get=0, fail_patch=0, race="", check=True):
         function = re.search(r"^keep_to_stricter_limit\(\) \{\n.*?^\}\n", _script(),
                              re.DOTALL | re.MULTILINE)
         self.assertIsNotNone(function, "the Job defines no keep_to_stricter_limit")
         key = NAMES.inherited_limit_annotation
-        stub = (
-            'kubectl() { case "$*" in\n'
-            '  *"{.metadata.annotations}"*) cat "$STATE/annotations" ;;\n'
-            '  *spec.maxUnavailable*) cat "$STATE/max" ;;\n'
-            '  annotate*) echo "$*" >> "$STATE/calls"\n'
-            f'    for a in "$@"; do case "$a" in {key}=*) printf \'{{"{key}":"%s"}}\' "${{a#*=}}" > "$STATE/annotations" ;; esac; done ;;\n'
-            '  patch*) echo "$*" >> "$STATE/calls"\n'
-            '    for a in "$@"; do case "$a" in *maxUnavailable*) v=${a##*:}; printf %s "${v%%\\}*}" > "$STATE/max" ;; esac; done ;;\n'
-            'esac; }\n'
-        )
         with tempfile.TemporaryDirectory() as state:
-            annotations = f'{{"{key}":"{recorded}"}}' if record_present else '{"some/other":"1"}'
-            Path(state, "annotations").write_text(annotations)
-            Path(state, "max").write_text(current)
-            Path(state, "calls").write_text("")
-            script = (f'set -e\nMCP_NAME={NAMES.pool}\nINHERITED={own}\n{stub}'
+            files = {
+                "annotations": f'{{"{key}":"{recorded}"}}' if record_present else '{"some/other":"1"}',
+                "max": current, "version": "7\n", "calls": "",
+                "fail_get": f"{fail_get}\n", "fail_patch": f"{fail_patch}\n",
+                "race": f"{race}\n" if race else "",
+            }
+            for name, content in files.items():
+                Path(state, name).write_text(content, newline="\n")
+            script = (f'set -e\nMCP_NAME={NAMES.pool}\nINHERITED={own}\n'
+                      f'{self.STUB.replace("KEY", key)}'
                       f'{function.group(0)}keep_to_stricter_limit\n')
-            subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True,
-                           env={"PATH": os.environ["PATH"], "STATE": state.replace("\\", "/")})
-            recorded_now = Path(state, "annotations").read_text()
-            return (recorded_now.split(f'"{key}":"')[-1].split('"')[0] if key in recorded_now else None,
-                    Path(state, "max").read_text(),
-                    Path(state, "calls").read_text())
+            result = subprocess.run(
+                ["sh", "-c", script], capture_output=True, text=True, check=check,
+                env={"PATH": os.environ["PATH"], "STATE": state.replace("\\", "/")})
+            annotations = Path(state, "annotations").read_text()
+            record = annotations.split(f'"{key}":"')[-1].split('"')[0] if key in annotations else None
+            return record, Path(state, "max").read_text(), Path(state, "calls").read_text(), result
 
     def test_a_stricter_limit_lowers_the_record_and_the_pool(self):
         self.assertEqual(self._join(own="1", recorded="5", current="5")[:2], ("1", "1"))
 
     def test_a_looser_limit_changes_nothing(self):
-        recorded, current, calls = self._join(own="5", recorded="1", current="1")
-        self.assertEqual((recorded, current, calls), ("1", "1", ""))
+        self.assertEqual(self._join(own="5", recorded="1", current="1")[:3], ("1", "1", ""))
 
     def test_a_host_under_a_limit_joins_a_pool_that_inherited_none(self):
         self.assertEqual(self._join(own="2", recorded="", current="8")[:2], ("2", "2"))
@@ -204,12 +237,53 @@ class TestAHostJoiningAPoolThatExists(unittest.TestCase):
                          ("2", "2"))
 
     def test_a_host_under_no_limit_changes_nothing(self):
-        recorded, current, calls = self._join(own="", recorded="3", current="3")
-        self.assertEqual((recorded, current, calls), ("3", "3", ""))
+        self.assertEqual(self._join(own="", recorded="3", current="3")[:3], ("3", "3", ""))
 
     def test_a_pool_already_narrower_keeps_its_value(self):
         """The record is lowered and the pool is not widened to it."""
         self.assertEqual(self._join(own="3", recorded="5", current="2")[:2], ("3", "2"))
+
+    def test_a_read_that_failed_does_not_widen_the_pool(self):
+        """A pool whose value could not be read is not one whose value is
+        unset. Written on that reading, a pool at 1 went to 3."""
+        self.assertEqual(self._join(own="3", recorded="5", current="1", fail_get=1)[:2], ("3", "1"))
+
+    def test_a_pool_that_states_no_value_is_left_at_the_default(self):
+        """Unset is OpenShift's one at a time, which no limit is stricter than."""
+        self.assertEqual(self._join(own="3", recorded="5", current="")[:2], ("3", ""))
+
+    def test_a_percentage_somebody_set_is_left_alone(self):
+        self.assertEqual(self._join(own="3", recorded="5", current="10%")[:2], ("3", "10%"))
+
+    def test_a_write_that_failed_is_made_again(self):
+        self.assertEqual(self._join(own="1", recorded="5", current="5", fail_patch=1)[:2], ("1", "1"))
+
+    def test_a_record_already_lowered_does_not_excuse_a_pool_still_wide(self):
+        """A sibling Job that recorded the limit and died before it narrowed
+        the pool left a record that looked finished."""
+        self.assertEqual(self._join(own="1", recorded="1", current="5")[:2], ("1", "1"))
+
+    def test_a_stricter_limit_written_meanwhile_is_not_overwritten(self):
+        """Another Job writes a limit of 1 after this one read 5. This one's
+        write is refused for the stale read, and on reading again it finds
+        nothing left to do: a limit of 2 must not be the last word."""
+        record, current, calls, _ = self._join(own="2", recorded="5", current="5", race="1 1")
+        self.assertEqual((record, current), ("1", "1"))
+        self.assertIn("conflict", calls)
+
+    def test_a_looser_limit_written_meanwhile_is_lowered(self):
+        record, current, _, _ = self._join(own="2", recorded="5", current="5", race="4 4")
+        self.assertEqual((record, current), ("2", "2"))
+
+    def test_a_limit_that_cannot_be_recorded_stops_the_node_add(self):
+        """Going on would leave the pool recording a looser limit than this
+        host was under, and activation then treats that record as the
+        customer's. The Job fails as it does when it cannot join the pool."""
+        record, current, _, result = self._join(own="1", recorded="5", current="5",
+                                                fail_get=99, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("[ERROR]", result.stdout)
+        self.assertEqual((record, current), ("5", "5"))
 
     def test_the_job_keeps_to_the_stricter_limit_when_the_pool_exists(self):
         script = _script()

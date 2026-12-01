@@ -1659,7 +1659,8 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
     # replication the nodes are on two sites while the pool selects the workers
     # of one: sized by failure domain, the pool would let a rollout take a
     # site's worth of workers at once.
-    over_sites = cluster.sync_replication or any(n.site for n in nodes)
+    over_sites = (cluster.sync_replication or cluster.stretched_control_plane
+                  or any(n.site for n in nodes))
     if cluster.enable_failure_domain and cluster.distr_npcs >= 1 and not over_sites \
             and nodes and all(n.failure_domain >= 0 for n in nodes):
         workers_by_domain: dict[int, set] = {}

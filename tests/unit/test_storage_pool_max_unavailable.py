@@ -116,6 +116,18 @@ class TestAClusterSpreadOverSites(unittest.TestCase):
         cluster.sync_replication = True
         self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3)), 1)
 
+    def test_a_stretched_control_plane_is_counted_in_workers(self):
+        """Whatever its node records say: the flag is the cluster's own word."""
+        cluster = _cluster()
+        cluster.stretched_control_plane = True
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3)), 1)
+
+    def test_a_site_on_a_removed_node_does_not_count(self):
+        nodes = _racks(3, 3, 3)
+        gone = _node("10.0.9.9", 0, status=StorageNode.STATUS_REMOVED)
+        gone.site = "site-a"
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), [*nodes, gone]), 3)
+
     def test_nodes_that_carry_a_site_are_counted_in_workers(self):
         nodes = _racks(3, 3)
         for node in nodes:
