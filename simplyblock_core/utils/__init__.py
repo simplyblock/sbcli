@@ -1740,7 +1740,9 @@ def resolve_lblk_entries(configured_entries, host_devices, *, name_fallback=True
     twice, the second ``bdev_examine`` answered "File exists", and the node
     could not be restarted. So a live device that an entry identifies by its
     path, serial or partuuid is that entry's alone, and so is one a name has
-    already been matched to."""
+    already been matched to. Nor is one device returned for two entries that
+    both identify it (one by its serial, another by its partuuid): the first
+    keeps it and the other is missing."""
     by_path = _index_by_selector(host_devices)
     # A path of a multipath map shares the map's serial; the map is the device.
     by_serial = {d["serial"]: d for d in host_devices if not d.get("multipath_map")}
@@ -1766,23 +1768,33 @@ def resolve_lblk_entries(configured_entries, host_devices, *, name_fallback=True
     # entry a name would rob may come later in the list.
     taken = {id(live) for live, _ in map(_by_identity, configured_entries) if live is not None}
     resolved, missing = [], []
+    returned: set = set()
     for entry in configured_entries:
         path = entry.get("path")
         live, matched_by = _by_identity(entry)
+        if live is not None and id(live) in returned:
+            logger.warning(
+                f"Configured block device {entry.get('name')} (serial "
+                f"{entry.get('serial')}) is matched by {matched_by} to "
+                f"{live.get('name')}, which an earlier entry already is; it is "
+                f"not used twice")
+            missing.append(entry)
+            continue
         if live is None and not path and (name_fallback or not entry.get("serial")):
             named = by_name.get(entry.get("name"))
             if named is not None and id(named) in taken:
                 logger.warning(
                     f"Configured block device {entry.get('name')} (serial "
                     f"{entry.get('serial')}) is not on the host, and its name is now "
-                    f"that of another configured device (serial {named.get('serial')}); "
-                    f"it is not matched by name")
+                    f"that of a device another entry is matched to (serial "
+                    f"{named.get('serial')}); it is not matched by name")
             elif named is not None:
                 live, matched_by = named, "name"
                 taken.add(id(named))
         if live is None:
             missing.append(entry)
             continue
+        returned.add(id(live))
         unsafe_reason = _unsafe_live_device_reason(live)
         if unsafe_reason:
             logger.warning(

@@ -321,6 +321,21 @@ class TestResolveLblkEntries(unittest.TestCase):
         self.assertEqual([e["serial"] for e in resolved], ["B-part-j", "B-part-d"])
         self.assertEqual([e["serial"] for e in missing], ["A-part-j", "A-part-d"])
 
+    def test_a_taken_name_is_not_matched_with_the_fallback_off_either(self):
+        host = [_blk("sdb", serial="S2")]
+        resolved, missing = utils.resolve_lblk_entries(self.CONFIGURED, host, name_fallback=False)
+        self.assertEqual([e["serial"] for e in resolved], ["S2"])
+        self.assertEqual([e["serial"] for e in missing], ["S1"])
+
+    def test_one_device_is_not_returned_for_two_entries_that_both_identify_it(self):
+        live = _blk("sdb1", serial="P-1", dtype="part")
+        live["partuuid"] = "aaaa-bbbb"
+        configured = [{"name": "sdb1", "serial": "P-1", "type": "part"},
+                      {"name": "sdz9", "serial": "OLD", "type": "part", "partuuid": "AAAA-BBBB"}]
+        resolved, missing = utils.resolve_lblk_entries(configured, [live])
+        self.assertEqual([e["serial"] for e in resolved], ["P-1"])
+        self.assertEqual([e["serial"] for e in missing], ["OLD"])
+
     def test_serial_less_entry_still_falls_back_by_name(self):
         configured = [{"name": "sdb", "serial": "", "by_id": "", "size": 100, "numa": 0}]
         resolved, missing = utils.resolve_lblk_entries(configured, [_blk("sdb", serial="X")],
