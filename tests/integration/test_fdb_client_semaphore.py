@@ -8,6 +8,7 @@ creates no ``sem.mp-*`` file and starts no multiprocessing resource tracker
 
 import multiprocessing.resource_tracker
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import fdb
@@ -74,6 +75,11 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     multiprocessing lock while this runs fails it for no fault of the client:
     run one integration env at a time on a shared machine.
 
+    The files are listed once every thread has its semaphore. A semaphore
+    exists under a name for the moment between its creation and its unlink,
+    and a thread that listed the directory in that moment of another thread
+    found a file that was gone an instant later (two CI runs of 2026-12-02).
+
     The tracker assertion says something only where none was running when the
     test began, which the skip below makes the only case it runs in; the files
     are judged either way."""
@@ -82,16 +88,21 @@ def test_waiting_for_a_result_leaves_no_file_and_starts_no_tracker():
     files_before = _semaphore_files()
     tracker_before = multiprocessing.resource_tracker._resource_tracker._pid
 
+    threads = 16
+    all_have_read = threading.Barrier(threads, timeout=120)
+
     def read():
         blocked_on = _read_until_blocked(db)
-        # While the thread is alive its semaphore is too, which is when a
-        # file-backed one would be on disk.
+        # A semaphore is made once for a thread, so past this point none is
+        # being created. While the thread is alive its semaphore is too, which
+        # is when a file-backed one would be on disk.
+        all_have_read.wait()
         return blocked_on, _semaphore_files() - files_before
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        results = [future.result() for future in [pool.submit(read) for _ in range(16)]]
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        results = [future.result() for future in [pool.submit(read) for _ in range(threads)]]
 
     assert all(blocked_on is not None for blocked_on, _new in results)
-    assert [new for _blocked_on, new in results] == [set()] * 16
+    assert [new for _blocked_on, new in results] == [set()] * threads
     if tracker_before is None:
         assert multiprocessing.resource_tracker._resource_tracker._pid is None, "reading the database started a resource tracker"
