@@ -49,6 +49,8 @@ class TestJmMeshCoverage(unittest.TestCase):
     def _run(self, nodes, bdevs_by_node, repair=False, reconnect_result=None):
         """bdevs_by_node: {node_uuid: set(bdev names present on that node)}"""
         db = MagicMock()
+        # A node is written against its stored record; this store holds none.
+        db.kv_store.get.return_value = None
         db.get_storage_nodes_by_cluster_id.return_value = nodes
         db.get_storage_node_by_id.side_effect = lambda nid: next(
             n for n in nodes if n.get_id() == nid)
