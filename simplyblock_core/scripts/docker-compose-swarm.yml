@@ -416,36 +416,6 @@ services:
       SIMPLYBLOCK_LOG_LEVEL: "$LOG_LEVEL"
       NODE_HOSTNAME: "{{.Node.Hostname}}"
 
-  TasksRunnerSyncResync:
-    <<: *service-base
-    image: $SIMPLYBLOCK_DOCKER_IMAGE
-    command: "simplyblock-task-runner tasks-runner-sync-resync"
-    deploy:
-      placement:
-        constraints: [node.role == manager]
-    volumes:
-      - "/etc/foundationdb:/etc/foundationdb"
-    networks:
-      - hostnet
-    environment:
-      SIMPLYBLOCK_LOG_LEVEL: "$LOG_LEVEL"
-      NODE_HOSTNAME: "{{.Node.Hostname}}"
-
-  TasksRunnerSyncPromote:
-    <<: *service-base
-    image: $SIMPLYBLOCK_DOCKER_IMAGE
-    command: "simplyblock-task-runner tasks-runner-sync-promote"
-    deploy:
-      placement:
-        constraints: [node.role == manager]
-    volumes:
-      - "/etc/foundationdb:/etc/foundationdb"
-    networks:
-      - hostnet
-    environment:
-      SIMPLYBLOCK_LOG_LEVEL: "$LOG_LEVEL"
-      NODE_HOSTNAME: "{{.Node.Hostname}}"
-
   TasksRunnerLVolSyncDelete:
     <<: *service-base
     image: $SIMPLYBLOCK_DOCKER_IMAGE

@@ -185,5 +185,44 @@ class TestRecoverLeaderlessLvs(unittest.TestCase):
         self.taker._rpc.bdev_lvol_set_leader.assert_called_once()
 
 
+
+class TestLeaderCandidatesOfSitelessNodes(unittest.TestCase):
+    """_lvs_leader_candidates of nodes that carry no site: the caller's list."""
+
+    def test_callers_list_unchanged(self):
+        nodes = [types.SimpleNamespace(site="", lvstore="LVS_1", get_id=lambda i=i: i) for i in ("p", "s")]
+        candidates = storage_node_ops._lvs_leader_candidates(nodes, "LVS_1")
+        self.assertEqual(candidates.nodes, nodes)
+        self.assertTrue(candidates.grants_allowed)
+        self.assertIsNone(candidates.owner_id)
+        self.assertIsNone(candidates.taker_id)
+
+    def test_duck_typed_nodes_without_site_attribute(self):
+        nodes = [types.SimpleNamespace(lvstore="LVS_1", get_id=lambda: "p")]
+        self.assertEqual(storage_node_ops._lvs_leader_candidates(nodes, "LVS_1").nodes, nodes)
+
+
+class TestTakerJournalQuorum(unittest.TestCase):
+    """_taker_jm_quorum_ok: at least two ready journal copies, on the taker's
+    own journal unless the LVS's journal is named."""
+
+    @staticmethod
+    def _taker(status):
+        rpc = MagicMock()
+        rpc.jc_get_jm_status.return_value = status
+        return types.SimpleNamespace(jm_vuid=7, get_id=lambda: "taker", rpc_client=lambda **kwargs: rpc), rpc
+
+    def test_counts_every_ready_journal_copy(self):
+        taker, rpc = self._taker({"jm_b0": False, "remote_jm_b1n1": True, "remote_jm_b2n1": True})
+        self.assertIs(storage_node_ops._taker_jm_quorum_ok(taker), True)
+        rpc.jc_get_jm_status.assert_called_once_with(7)
+
+    def test_named_journal_is_asked_instead_of_takers_own(self):
+        """The owner-aware recovery passes the LVS owner's journal vuid."""
+        taker, rpc = self._taker({"jm_b0": True, "remote_jm_b1n1": True})
+        self.assertIs(storage_node_ops._taker_jm_quorum_ok(taker, 42), True)
+        rpc.jc_get_jm_status.assert_called_once_with(42)
+
+
 if __name__ == "__main__":
     unittest.main()

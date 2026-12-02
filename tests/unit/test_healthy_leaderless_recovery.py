@@ -104,7 +104,7 @@ class TestHealthyLeadershipState(_Base):
         self.p.lvstore_status, self.p.health_check = "ready", False
         self.assertEqual(storage_node_ops.healthy_lvs_leadership_state("P")[0], "skip")
 
-    def test_not_on_sync_or_two_node_clusters(self):
+    def test_not_on_primary_with_site_or_two_node_clusters(self):
         self.p.site = "site-a"
         self.assertEqual(storage_node_ops.healthy_lvs_leadership_state("P")[0], "skip")
         self.p.site = ""

@@ -295,7 +295,7 @@ class TestDeleteLvolSourceOrder(unittest.TestCase):
         body = self._delete_lvol_body()
         # Look for the persisting call specifically (not the short-circuit
         # check earlier in the function): _mark_in_deletion writes the status
-        # (under the site-rule lock on a sync-replication cluster).
+        # (under the site-rule lock on a node with a site).
         assign_pos = body.find("lvol = _mark_in_deletion(")
         helper = self._read_source()
         helper = helper[helper.find("def _mark_in_deletion("):]

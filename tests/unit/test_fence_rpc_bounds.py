@@ -15,12 +15,18 @@ loop, eight cycles of draining the cluster to all-offline and back.
 
 The fence window itself is tuned and stays as it is, and a plain restart
 keeps the bound even when unfenced: a healthy node answers far inside it.
-These cover the decision ``_fenced()`` makes per call.
+These cover the decision ``_fenced()`` makes per call, and the bounds the
+fence applies to a real call and to the grant.
 """
+import time
+
 import pytest
 
 from simplyblock_core import constants
+from simplyblock_core import storage_node_ops as ops
+from simplyblock_core.rpc_client import RPCConnectionError
 from simplyblock_core.storage_node_ops import _fence_rpc_bounds
+from tests.unit.test_lvs_fence import _lvs_owner, _taker
 
 BUDGET = constants.FENCE_RPC_TIMEOUT_SEC
 RETRY = constants.FENCE_RPC_RETRY
@@ -97,3 +103,70 @@ def test_run63_set_leader_fails_fenced_and_in_a_plain_restart_but_passes_during_
         timeout, _ = bounds
         assert timeout is not None and observed > timeout
     assert _fence_rpc_bounds(False, 0.0, removal_in_progress=True) == (None, None)
+
+
+class TestFencedBounds:
+    """The bounds _LvsFence.fenced applies to a real call."""
+
+    @staticmethod
+    def _fence(calls, answers=None, *, removal=False, held_for=None):
+        fence = ops._LvsFence(_lvs_owner(), _taker(calls, answers), None,
+                              removal_in_progress=removal)
+        if held_for is not None:
+            fence.block_started["s"] = time.monotonic() - held_for
+        return fence
+
+    def test_unfenced_during_removal_uses_ordinary_client(self):
+        calls: list = []
+        assert self._fence(calls, removal=True).fenced("bdev_lvol_set_leader", "LVS_1", leader=True)
+        assert calls == [({}, "bdev_lvol_set_leader")]
+
+    def test_unfenced_failure_during_removal_names_it(self):
+        calls: list = []
+        fence = self._fence(calls, {"bdev_lvol_set_leader": RPCConnectionError("down")}, removal=True)
+        with pytest.raises(ops.LeadershipTransferError, match="no port fenced during a removal"):
+            fence.fenced("bdev_lvol_set_leader", "LVS_1", leader=True)
+
+    def test_unfenced_without_removal_keeps_bound(self):
+        calls: list = []
+        self._fence(calls).fenced("get_lvstore", "LVS_1")
+        assert calls == [({"timeout": BUDGET, "retry": RETRY}, "get_lvstore")]
+
+    @pytest.mark.parametrize("removal", [False, True])
+    def test_held_fence_clamps_either_way(self, removal):
+        calls: list = []
+        left = 0.2
+        self._fence(calls, removal=removal,
+                    held_for=constants.FENCE_DEADLINE_SEC - left).fenced("get_lvstore", "LVS_1")
+        [(kwargs, method)] = calls
+        assert method == "get_lvstore"
+        assert kwargs["retry"] == RETRY
+        assert 0 < kwargs["timeout"] <= left
+
+
+class TestGrantBudget:
+    """bdev_lvol_set_leader of a grant gets its own budget, still clamped to
+    the fence deadline."""
+
+    @staticmethod
+    def _grant(held_for):
+        calls: list = []
+        taker = _taker(calls, {"get_lvstore": {"name": "LVS_1", "lvs leadership": True}})
+        fence = ops._LvsFence(_lvs_owner(), taker, None)
+        fence.block_started["s"] = time.monotonic() - held_for
+        ops._grant_lvs_leadership(fence)
+        assert fence.granted is True
+        return {method: kwargs["timeout"] for kwargs, method in calls}
+
+    def test_leader_set_gets_its_own_budget(self):
+        timeouts = self._grant(held_for=0.0)
+        assert timeouts["bdev_lvol_set_leader"] == pytest.approx(SET_LEADER, abs=0.05)
+        assert timeouts["bdev_lvol_set_lvs_opts"] == pytest.approx(BUDGET, abs=0.05)
+        assert timeouts["get_lvstore"] == pytest.approx(BUDGET, abs=0.05)
+
+    def test_near_deadline_leader_set_is_clamped_too(self):
+        left = 1.0
+        timeouts = self._grant(held_for=constants.FENCE_DEADLINE_SEC - left)
+        assert timeouts["bdev_lvol_set_leader"] <= left
+        assert timeouts["bdev_lvol_set_leader"] > BUDGET
+        assert timeouts["bdev_lvol_set_lvs_opts"] == pytest.approx(BUDGET, abs=0.05)

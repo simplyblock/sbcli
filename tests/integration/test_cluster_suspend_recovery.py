@@ -43,10 +43,15 @@ with no restart queued.
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from simplyblock_core import storage_node_ops
 from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.nvme_device import NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
+from simplyblock_core.services import storage_node_monitor as monitor
 from tests._mocks import unique_ip
+from tests.integration import stretched_layout as layout
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -901,6 +906,102 @@ class TestSetClusterStatusDrainReset(unittest.TestCase):
     def test_kept_on_suspended(self):
         cl = self._call(Cluster.STATUS_IN_ACTIVATION, Cluster.STATUS_SUSPENDED)
         self.assertTrue(cl.suspend_drain_complete)
+
+
+
+# ---------------------------------------------------------------------------
+# The monitor pass over the real database: a suspended stretched cluster
+# (3 + 3 nodes on two sites, npcs 1)
+# ---------------------------------------------------------------------------
+
+db = layout.db
+rpcs = layout.rpcs
+
+
+class _Pass:
+    """One monitor pass over the real database: the probe of the verdict
+    answers from ``majority`` (the node ids a peer majority reports
+    disconnected), every status write is recorded."""
+
+    def __init__(self, db):
+        self.db = db
+        self.majority: set = set()
+        self.status_writes: list = []
+
+    def probes(self, snodes):
+        return {}, {node_id: True for node_id in self.majority}
+
+    def run(self, cluster):
+        monitor.update_cluster_status(cluster.get_id())
+        return self.db.get_cluster_by_id(cluster.get_id())
+
+
+@pytest.fixture()
+def monitor_pass(db, rpcs):
+    """The pass with its RPC-backed and threaded side effects patched at their
+    boundaries: the probes, the drain's shutdown thread, the activation, the
+    ANA fail-over and the distr broadcasts of a status change."""
+    from simplyblock_core import cluster_ops
+    p = _Pass(db)
+    set_status = cluster_ops.set_cluster_status
+
+    def _set_status(cluster_id, status):
+        p.status_writes.append(status)
+        return set_status(cluster_id, status)
+
+    with patch.object(monitor, "_collect_status_probes", side_effect=p.probes), \
+            patch.object(monitor, "_spawn_recovery_shutdown") as shutdown, \
+            patch.object(cluster_ops, "set_cluster_status", side_effect=_set_status), \
+            patch.object(cluster_ops, "cluster_activate") as activate, \
+            patch.object(monitor, "_maybe_enable_shared_placement"), \
+            patch.object(monitor, "_maybe_switch_write_protection"), \
+            patch.object(storage_node_ops, "trigger_ana_failover_for_node"), \
+            patch("simplyblock_core.distr_controller.send_node_status_event"), \
+            patch("simplyblock_core.distr_controller.send_dev_status_event"):
+        p.shutdown, p.activate = shutdown, activate
+        yield p
+
+
+def _seed_suspend_cluster(db, **fields):
+    """A stored SUSPENDED cluster whose suspend drain has not run, with 3 + 3
+    ONLINE nodes on two sites."""
+    cluster = layout._seed_cluster(db, status=Cluster.STATUS_SUSPENDED, suspend_drain_complete=False,
+                                   **fields)
+    a, b = layout._sites(db, cluster)
+    return cluster, a, b
+
+
+def _statuses(db, nodes):
+    return [(layout._fresh(db, n).status, layout._fresh(db, n).nvme_devices[0].status) for n in nodes]
+
+
+OFFLINE_DEV = (StorageNode.STATUS_OFFLINE, NVMeDevice.STATUS_UNAVAILABLE)
+
+
+class TestStretchedSuspendDrain:
+
+    def test_suspension_is_drained_then_reactivated(self, db, monitor_pass):
+        cluster, a, b = _seed_suspend_cluster(db)
+        monitor_pass.run(cluster)
+        assert monitor_pass.shutdown.call_count == 6
+        monitor_pass.activate.assert_called_once_with(cluster.get_id(), force=True)
+
+    def test_suspension_drain_escalates_every_unreachable_node(self, db, monitor_pass):
+        # the suspend drain shuts down every ONLINE / DOWN node and escalates
+        # every UNREACHABLE one, whatever a peer reports
+        monitor_pass.shutdown.side_effect = lambda node: layout._update(
+            db, node, status=StorageNode.STATUS_OFFLINE)
+        cluster, a, b = _seed_suspend_cluster(db)
+        layout._update(db, a[1], status=StorageNode.STATUS_UNREACHABLE)
+        layout._update(db, a[2], status=StorageNode.STATUS_DOWN)
+        layout._update(db, b[1], status=StorageNode.STATUS_UNREACHABLE)
+        layout._update(db, b[2], status=StorageNode.STATUS_OFFLINE)
+        after = monitor_pass.run(cluster)
+        assert (sorted(c.args[0].get_id() for c in monitor_pass.shutdown.call_args_list)
+                == sorted(n.get_id() for n in (a[0], a[2], b[0])))
+        assert _statuses(db, [a[1], b[1]]) == [OFFLINE_DEV] * 2
+        assert after.status == Cluster.STATUS_SUSPENDED
+        assert after.suspend_drain_complete is True
 
 
 if __name__ == "__main__":

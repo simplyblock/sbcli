@@ -17,24 +17,21 @@ from simplyblock_core.controllers import replication_recovery_points as rrp
 from simplyblock_core.models.lvol_model import LVol, LVolReplication
 from simplyblock_core.models.replication import ConsistencyGroup
 from simplyblock_core.models.snapshot import SnapShot
-from tests.integration import test_sync_replication_lvol_publish as publish
-from tests.integration import test_sync_replication_lvs_stack as stack
+from tests.integration import stretched_layout as layout
 
 SRC = "split-failover-site-a"          # cut off: nothing of it is in site B's database
 GROUP = f"{SRC}/G"
 SOURCE_POOL = "split-failover-pool-a"
 
-db = stack.db
+db = layout.db
 
 
 class _SiteB:
     def __init__(self, db):
         self.db = db
-        self.cluster = stack._seed_cluster(db)
-        self.cluster.sync_replication = False
-        self.cluster.write_to_db(db.kv_store)
-        self.node = stack._seed_node(db, self.cluster, "b1", "")
-        self.pool = publish._pool(db, self.cluster)
+        self.cluster = layout._seed_cluster(db)
+        self.node = layout._seed_node(db, self.cluster, "b1", "")
+        self.pool = layout._pool(db, self.cluster)
         self.landing = self.volume()
 
     @property
@@ -42,8 +39,8 @@ class _SiteB:
         return self.cluster.get_id()
 
     def volume(self, **fields):
-        vol = publish._volume(self.db, self.cluster, self.node, self.pool, active_site="",
-                              nodes=[self.node.get_id()])
+        vol = layout._volume(self.db, self.cluster, self.node, self.pool,
+                             nodes=[self.node.get_id()])
         for key, value in fields.items():
             setattr(vol, key, value)
         vol.write_to_db(self.db.kv_store)

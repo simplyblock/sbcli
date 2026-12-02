@@ -27,10 +27,16 @@ plane links without a destructive restart.
 """
 
 import unittest
+import uuid
 from unittest.mock import MagicMock, patch
 
+from simplyblock_core.controllers import tasks_controller
 from simplyblock_core.models.cluster import Cluster
+from simplyblock_core.models.job_schedule import JobSchedule
 from simplyblock_core.models.storage_node import StorageNode
+from simplyblock_core.services import tasks_runner_restart as restart_runner
+from tests.integration import stretched_layout as layout
+from tests.integration.task_driver import handler_reached
 
 
 def _make_cluster(status=Cluster.STATUS_ACTIVE, distr_npcs=2,
@@ -424,6 +430,56 @@ class TestDeliberateShutdownWiring(unittest.TestCase):
         body = self._func_body(src, "def _requeue_stuck_auto_restarts(")
         self.assertIn("auto_restart_disabled", body,
                       "the re-queue scan must skip deliberately shut-down nodes")
+
+
+
+# ---------------------------------------------------------------------------
+# Against the real database: a stretched cluster of 3 + 3 nodes on two
+# sites, npcs 1, no failure domains
+# ---------------------------------------------------------------------------
+
+db = layout.db
+
+
+def _stretched(db, status, **fields):
+    """The cluster stored ``status``; nodes a0..a2 OFFLINE, b0..b2 ONLINE."""
+    cluster = layout._seed_cluster(db, status=status, enable_failure_domain=False, **fields)
+    a, b = layout._sites(db, cluster)
+    a = [layout._update(db, node, status=StorageNode.STATUS_OFFLINE) for node in a]
+    return cluster, a, b
+
+
+def _restart_task(db, cluster, node_id):
+    """A queued restart task of ``node_id``, as stored."""
+    task = JobSchedule()
+    task.uuid = str(uuid.uuid4())
+    task.cluster_id = cluster.get_id()
+    task.function_name = JobSchedule.FN_NODE_RESTART
+    task.node_id = node_id
+    task.status = JobSchedule.STATUS_NEW
+    task.max_retry = 10
+    task.write_to_db(db.kv_store)
+    return task
+
+
+def _deferred(task):
+    """The restart runner, driven through its spec, leaves ``task`` waiting."""
+    return not handler_reached(restart_runner.SPEC, task)
+
+
+def test_runner_with_task_of_missing_node_waits_for_suspend_drain(db):
+    # the cluster-wide pause of an undrained suspension holds a task whose
+    # node is gone as well
+    cluster, _, _ = _stretched(db, Cluster.STATUS_SUSPENDED, suspend_drain_complete=False)
+    assert _deferred(_restart_task(db, cluster, "no-such-node")) is True
+
+
+def test_stretched_cluster_keeps_flat_guard(db):
+    # three nodes offline with npcs 1 on a DEGRADED cluster without failure
+    # domains: the flat past-FTT node-count guard refuses the restart
+    cluster, a, _ = _stretched(db, Cluster.STATUS_DEGRADED)
+    assert tasks_controller.add_node_to_auto_restart(layout._fresh(db, a[0])) is False
+    assert tasks_controller.get_active_node_restart_task(cluster.get_id(), a[0].get_id()) is False
 
 
 if __name__ == "__main__":

@@ -194,7 +194,6 @@ class TestTheV2NodeAdd:
 
         cluster = MagicMock()
         cluster.get_id.return_value = "00000000-0000-0000-0000-0000000000c1"
-        cluster.sync_replication = False
         parameters = StorageNodeParams(node_address="10.0.0.1:5000", interface_name="", pod_network=True)
 
         with patch.object(v2.tasks_controller, "add_node_add_task", return_value="00000000-0000-0000-0000-000000000001") as add, \
@@ -285,6 +284,21 @@ class TestTheMigrationPathsBindTheListenAddressAndConnectToTheService:
             path = step._path_entry(node, "LVS_1")
 
         assert path["ip"] == path["listen_ip"] == "10.10.10.223"
+
+
+class TestAVolumeListenerIsMatchedOnTheListenAddress:
+    def test_listener_of_pod_network_node_is_its_listen_address(self):
+        from simplyblock_core import storage_node_ops as ops
+        from simplyblock_core.models.lvol_model import LVol
+
+        node = _pod_node("p", 4420)
+        lvol = LVol({"uuid": "lv-1", "fabric": "tcp", "nqn": "nqn:1"})
+        rpc = MagicMock()
+        rpc.subsystem_get.return_value = {"listen_addresses": [
+            {"trtype": "TCP", "traddr": "10.244.5.31", "trsvcid": "4432"}]}
+
+        assert ops._lvol_listener_nics(lvol, node) == [("TCP", "10.244.5.31")]
+        assert ops.live_listener_nics(rpc, lvol, node, 4432) == [("TCP", "10.244.5.31")]
 
 
 class TestTheArbiterProbesThePeersOwnAddress:

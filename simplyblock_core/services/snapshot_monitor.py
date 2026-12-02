@@ -57,8 +57,7 @@ def sync_delete_peer_ids(lvol_ha_type, snode, primary_node_id):
     for registrations they never had, so their peer set is empty.
 
     The members are the ones a snapshot is registered on
-    (lvol_controller.role_secondary_ids): on a sync-replication cluster the
-    LVS's remote triplet too."""
+    (lvol_controller.role_secondary_ids)."""
     secondary_ids = []
     if lvol_ha_type != "single":
         secondary_ids = lvol_controller.role_secondary_ids(snode)
@@ -313,20 +312,10 @@ def process_snap_delete(snap, snode, all_mini_lvols=None, leader_cache=None):
     # Leadership moves mid-cycle are handled by the poll's error codes
     # (-35/4 reset deletion_status and re-resolve next cycle).
     leader_node = None
-    # Sync replication: the cached leader is only valid for the triplet that
-    # led when it was found - the key carries the owner's lvs_active_site (a
-    # promote in the same cycle changes it), and nothing is cached while the
-    # leadership is being moved.
-    cache_key = snode.get_id()
-    if leader_cache is not None and snode.site:
-        from simplyblock_core.storage_node_ops import LVS_MOVING_PREFIX
-        active_site = db.get_storage_node_by_id(snode.get_id()).lvs_active_site
-        cache_key = None if active_site.startswith(LVS_MOVING_PREFIX) else (snode.get_id(), active_site)
-    if leader_cache is not None and cache_key in leader_cache:
-        leader_node = leader_cache[cache_key]
+    if leader_cache is not None and snode.get_id() in leader_cache:
+        leader_node = leader_cache[snode.get_id()]
     if leader_node is None:
-        # The members that may lead snode's LVS: its home triplet, or on a
-        # sync-replication cluster the active triplet
+        # The members that may lead snode's LVS: its triplet
         # (storage_node_ops._lvs_leader_candidates). Every member is asked
         # about snode's LVS - a peer's own lvstore says nothing about it.
         from simplyblock_core.storage_node_ops import _lvs_leader_candidates
@@ -351,8 +340,8 @@ def process_snap_delete(snap, snode, all_mini_lvols=None, leader_cache=None):
             if lvs_info.get('lvs leadership'):
                 leader_node = member
                 break
-        if leader_node is not None and leader_cache is not None and cache_key is not None:
-            leader_cache[cache_key] = leader_node
+        if leader_node is not None and leader_cache is not None:
+            leader_cache[snode.get_id()] = leader_node
 
     if all_mini_lvols is None:
         all_mini_lvols = db.get_mini_lvols()
@@ -859,38 +848,6 @@ def partition_by_group(pairs):
     return grouped, ungrouped
 
 
-def _cadence_waits_for_leader(node_id, lvs_name, leaderless):
-    """Whether a cadence snapshot on the LVS ``lvs_name`` of ``node_id`` (its
-    owner) has to wait because nobody leads the LVS. Sync replication only.
-
-    Between a promote and the first client IO a sync LVS has no leader, and
-    that is not a fault. The snapshot's own lookup (snapshot_controller.add,
-    create_group_snapshot_for_group) would answer it with the leaderless
-    recovery - an RPC grant. A timer must never make a leader, so it asks
-    first, without recovery (find_leader_with_failover ``recover=False``).
-
-    ``leaderless`` is the tick's memo of "nobody leads", keyed like
-    process_snap_delete's leader cache: by the owner's lvs_active_site, read
-    fresh for every snapshot, and never while the leadership is being moved.
-    A leader found is not remembered at all: a promote can complete between
-    two volumes of one tick."""
-    from simplyblock_core.storage_node_ops import (
-        LVS_MOVING_PREFIX,
-        find_leader_with_failover,
-    )
-    owner = db.get_storage_node_by_id(node_id)
-    active_site = owner.lvs_active_site
-    key = None if active_site.startswith(LVS_MOVING_PREFIX) else (node_id, active_site)
-    if key is None or key not in leaderless:
-        leader, _ = find_leader_with_failover([owner], lvs_name, recover=False)
-        if leader is not None:
-            return False
-        if key is not None:
-            leaderless.add(key)
-    _warn_leaderless(lvs_name, "scheduled snapshots")
-    return True
-
-
 def _cutover_endgame_lvol_ids(cluster_id):
     """Ids of the volumes whose cutover endgame is in progress: a live
     FN_REPLICATION_FINAL task that took its first shrink snapshot or holds the
@@ -954,13 +911,7 @@ def take_due_internal_snapshots(cluster_id, now_ts):
     everything ``_due_for_internal_snapshot`` reads (lvol id, snap_type,
     created_at). The previous unconditional full-SnapShot scan here ran twice
     per monitor cycle and was a steady multi-second FDB load at 10k+
-    snapshots (mass-snapshot run 2026-07-21) with zero replicated volumes.
-
-    Sync replication: a volume or a consistency group whose LVS nobody leads
-    is deferred to a later tick (_cadence_waits_for_leader), checked right
-    before each snapshot. The check and the snapshot's own leader lookup are
-    two lookups: a promote that completes between them still reaches the
-    leaderless recovery of the snapshot."""
+    snapshots (mass-snapshot run 2026-07-21) with zero replicated volumes."""
     repl_lvols = [lv for lv in db.get_lvols(cluster_id)
                   if lv.do_replicate and lv.replication_interval_min > 0]
     if not repl_lvols:
@@ -989,8 +940,6 @@ def take_due_internal_snapshots(cluster_id, now_ts):
             if not repl_lvols:
                 return
     all_snaps = db.get_mini_snapshots()
-    sync = db.get_cluster_by_id(cluster_id).sync_replication
-    leaderless: set = set()
 
     # Members of a consistency group snapshot together as ONE crash-consistent
     # generation — a single group-snapshot call per tick, never per-volume.
@@ -1066,9 +1015,6 @@ def take_due_internal_snapshots(cluster_id, now_ts):
             if held:
                 continue
             group = db.get_consistency_group_by_id(group_id)
-            # A group is pinned to one LVS: one lookup defers it as a whole.
-            if sync and _cadence_waits_for_leader(group.node_id, group.lvs_name, leaderless):
-                continue
             logger.info("Taking consistency-group snapshot for group %s "
                         "(%d members)", group_id, len(members))
             _seq, err = consistency_group_controller.create_group_snapshot_for_group(
@@ -1091,8 +1037,6 @@ def take_due_internal_snapshots(cluster_id, now_ts):
                     "previous one (%s, taken %ss ago) has not replicated yet",
                     lvol.get_id(), outstanding.get_id(),
                     max(0, now_ts - outstanding.created_at))
-                continue
-            if sync and _cadence_waits_for_leader(lvol.node_id, lvol.lvs_name, leaderless):
                 continue
             backlog = _deletion_backlog(lvol)
             if backlog >= constants.REPL_MAX_DELETION_BACKLOG:

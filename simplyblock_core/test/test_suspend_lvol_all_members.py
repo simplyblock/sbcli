@@ -36,7 +36,7 @@ def lvs():
     db = MagicMock()
     db.get_lvol_by_id.return_value = lvol
     db.get_storage_node_by_id.side_effect = lambda nid: nodes[nid]
-    with patch.object(lc, "DBController", return_value=db),             patch.object(lc, "reject_on_sync_replication", lambda *a, **k: None):
+    with patch.object(lc, "DBController", return_value=db):
         yield nodes
 
 

@@ -23,6 +23,8 @@ and phase 3c reports a replica holding the wrong role.
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from simplyblock_core import storage_node_ops as sno
 from simplyblock_core.models.storage_node import StorageNode
 from tests.unit.test_node_removal import FakeDB, _cluster, _lvol, _node
@@ -45,6 +47,44 @@ class TestNonLeaderRole(unittest.TestCase):
     def test_a_role_that_is_not_a_non_leader_role_is_refused(self):
         with self.assertRaises(ValueError):
             sno._non_leader_role(_node("a"), _node("p"), "primary")
+
+
+def _lvs_owner(**fields):
+    """The owner p of LVS_1 with its secondary s and tertiary t."""
+    node = StorageNode()
+    node.uuid = "p"
+    node.lvstore = "LVS_1"
+    node.secondary_node_id = "s"
+    node.tertiary_node_id = "t"
+    for key, value in fields.items():
+        setattr(node, key, value)
+    return node
+
+
+@pytest.mark.parametrize("node_id, role", [
+    ("s", "secondary"), ("t", "tertiary"),
+    ("p", "secondary"),     # the owner rebuilt as a non-leader
+])
+def test_non_leader_role_by_position(node_id, role):
+    """Without a named role the node's slot decides; never "primary"."""
+    node = StorageNode()
+    node.uuid = node_id
+    assert sno._non_leader_role(node, _lvs_owner()) == role
+
+
+@pytest.mark.parametrize("node_id, leading, role", [
+    ("p", True, "primary"), ("p", False, "secondary"),
+    ("s", True, "secondary"), ("s", False, "secondary"),
+    ("t", True, "tertiary"), ("t", False, "tertiary"),
+])
+def test_instance_role_follows_slot_but_primary_must_lead(node_id, leading, role):
+    assert sno.lvs_instance_role(_lvs_owner(), node_id, leading=leading) == role
+
+
+@pytest.mark.parametrize("tertiary_node_id, expected", [("t", ("p", "s", "t")), ("", ("p", "s", ""))])
+def test_lvs_triplet_preserves_slots(tertiary_node_id, expected):
+    """The position source of the roles above: (owner, secondary, tertiary)."""
+    assert sno.lvs_triplet(_lvs_owner(tertiary_node_id=tertiary_node_id)) == expected
 
 
 class TestNonLeaderCntlidWindow(unittest.TestCase):
@@ -119,7 +159,7 @@ class TestTheBuildUsesTheNamedRole(unittest.TestCase):
         db = MagicMock()
         db.get_storage_node_by_id = MagicMock(return_value=snode)
         db.get_lvols_by_node_id = MagicMock(return_value=[])
-        # A real (non-sync) Cluster: a MagicMock one reads as sync-replication.
+        # A real Cluster: a MagicMock one reads every flag as set.
         db.get_cluster_by_id = MagicMock(return_value=_cluster())
 
         with patch.object(sno, "DBController", return_value=db), \

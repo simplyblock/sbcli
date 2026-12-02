@@ -157,10 +157,10 @@ class CLIWrapper(CLIWrapperBase):
         if self.developer_mode:
             subcommand.add_argument('--enable-test-device', help='Enable creation of test device.', dest='enable_test_device', action='store_true')
         if self.developer_mode:
-            subcommand.add_argument('--disable-ha-jm', help='Disable HA JM for distrib creation. Default: `true`. Ignored on sync-replication clusters, which always use HA JM.', dest='enable_ha_jm', action='store_false')
-        subcommand.add_argument('--ha-jm-count', help='HA JM count. Defaults to 4 for FT=2 clusters or with failure domains, otherwise 3. On sync-replication clusters the count covers both sites: an even number up to 8, default 8 for FT=2 clusters or with failure domains, otherwise 6.', type=int, dest='ha_jm_count')
+            subcommand.add_argument('--disable-ha-jm', help='Disable HA JM for distrib creation. Default: `true`.', dest='enable_ha_jm', action='store_false')
+        subcommand.add_argument('--ha-jm-count', help='HA JM count. Defaults to 4 for FT=2 clusters or with failure domains, otherwise 3.', type=int, dest='ha_jm_count')
         subcommand.add_argument('--failure-domain', help='The failure-domain id (a non-negative integer identifying the rack/cabinet/DC) this node belongs to. Required when the cluster was created with --enable-failure-domain; must be omitted otherwise.', type=int, dest='failure_domain')
-        subcommand.add_argument('--site', help='The sync-replication site this node belongs to (1-63 characters from [A-Za-z0-9._-]). Required when the cluster was created with --sync-replication; must be omitted otherwise. All nodes of one host belong to the same site.', type=str, dest='site')
+        subcommand.add_argument('--site', help='The site this node belongs to (1-63 characters from [A-Za-z0-9._-], starting with a letter or digit). Required when the cluster was created with --stretched-control-plane; must be omitted otherwise. All nodes of one host belong to the same site.', type=str, dest='site')
         subcommand.add_argument('--namespace', help='The Kubernetes namespace to deploy on.', type=str, dest='namespace')
         if self.developer_mode:
             subcommand.add_argument('--id-device-by-nqn', help='Use the device NQN instead of the serial number for identification. Default: `false`.', dest='id_device_by_nqn', action='store_true')
@@ -428,7 +428,6 @@ class CLIWrapper(CLIWrapperBase):
         self.init_cluster__replication_policy_remove(subparser)
         self.init_cluster__replication_policy_failover(subparser)
         self.init_cluster__replication_policy_snapshot(subparser)
-        self.init_cluster__sync_status(subparser)
 
 
     def init_cluster__create(self, subparser):
@@ -476,11 +475,10 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('--ftt', help='Node failures to tolerate in multi-attach mode (1 or 2; 2 adds a tertiary LVS node and needs at least 3 storage nodes). Required with --multi-attach, refused without it.', type=int, dest='ftt', choices=[1,2,])
         subcommand.add_argument('--enable-failure-domain', help='Enable failure-domain anti-affinity. Each storage node must then be added with a --failure-domain tag (rack/cabinet/DC); data, journal and secondary/tertiary copies are spread across distinct failure domains (best-effort). Deploy-time only: a cluster cannot be upgraded into this feature, it must be redeployed.', dest='enable_failure_domain', action='store_true')
         subcommand.add_argument('--disable-lvol-geometry', help='Create new logical volumes with ndcs=npcs=0 instead of the cluster\'s erasure coding geometry. Enabled by default; can be changed later with `cluster set-lvol-geometry`.', dest='disable_lvol_geometry', action='store_true')
-        subcommand.add_argument('--sync-replication', help='Enable site-level synchronous replication over exactly two sites. Each storage node must then be added with --site; every lvstore is replicated to the other site. Requires --ha-type ha. Deploy-time only: a cluster cannot be upgraded into this feature, it must be redeployed.', dest='sync_replication', action='store_true')
-        subcommand.add_argument('--stretched-control-plane', help='Run a control plane on each of the cluster\'s two sites over one FoundationDB, one of them leading (docs/stretched-control-plane.md). Requires --ha-type ha and one of: --sync-replication (any n+k over two sites); --enable-failure-domain with 1+1 (two sites) or 1+2 (three storage sites), where a node\'s failure domain is its site. Deploy-time only.', dest='stretched_control_plane', action='store_true')
+        subcommand.add_argument('--stretched-control-plane', help='Run a control plane on each of the cluster\'s two control-plane sites over one FoundationDB, one of them leading (docs/stretched-control-plane.md). Requires --ha-type ha and --enable-failure-domain with 1+1 (two sites) or 1+2 (three storage sites), where a node\'s failure domain is its site. Deploy-time only.', dest='stretched_control_plane', action='store_true')
         subcommand.add_argument('--site', help='With --stretched-control-plane: the site this control plane runs in (1-63 characters from [A-Za-z0-9._-]).', type=str, dest='site')
         subcommand.add_argument('--site-api-endpoint', help='With --stretched-control-plane: this site\'s API endpoint (https://host:port), where the other site\'s standby control plane redirects mutating calls.', type=str, dest='site_api_endpoint')
-        subcommand.add_argument('--leader-site', help='With --stretched-control-plane or --sync-replication: the site that leads (defaults to --site on a stretched control plane).', type=str, dest='leader_site')
+        subcommand.add_argument('--leader-site', help='With --stretched-control-plane: the site whose control plane should lead (defaults to --site).', type=str, dest='leader_site')
         subcommand.add_argument('--device-mode', help='Storage-device mode for the whole cluster. \'nvme\' (default): NVMe PCIe devices auto-detected and attached via the SPDK nvme driver. \'lblk\': arbitrary Linux block devices wrapped in SPDK AIO bdevs; devices are selected at \'sn configure\' by name or serial number. Deploy-time only; inter-node fabric (nvme-tcp/rdma) is unaffected.', type=str, default='nvme', dest='device_mode', choices=['nvme','lblk',])
         subcommand.add_argument('--enable-inline-checksum', help='Enable inline CRC checksum validation on every IO for silent-data-error protection. Cannot be enabled or disabled after cluster creation. Per-device alceml mode (md-on-device vs fallback) is auto-detected at add-node.', dest='inline_checksum', action='store_true')
         subcommand.add_argument('--4k_atomic', help='Declare that devices guarantee 4K write atomicity even with a <4K logical block size (e.g. AWS NVMe is 512B but atomic at 4K). Allows fallback-mode inline checksum on such devices by skipping the data-plane 4K block-size requirement. Only meaningful with --enable-inline-checksum. Cannot be changed after cluster creation.', dest='atomic_4k', action='store_true')
@@ -535,11 +533,10 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('--ftt', help='Node failures to tolerate in multi-attach mode (1 or 2; 2 adds a tertiary LVS node and needs at least 3 storage nodes). Required with --multi-attach, refused without it.', type=int, dest='ftt', choices=[1,2,])
         subcommand.add_argument('--enable-failure-domain', help='Enable failure-domain anti-affinity. Each storage node must then be added with a --failure-domain tag (rack/cabinet/DC); data, journal and secondary/tertiary copies are spread across distinct failure domains (best-effort). Deploy-time only: a cluster cannot be upgraded into this feature, it must be redeployed.', dest='enable_failure_domain', action='store_true')
         subcommand.add_argument('--disable-lvol-geometry', help='Create new logical volumes with ndcs=npcs=0 instead of the cluster\'s erasure coding geometry. Enabled by default; can be changed later with `cluster set-lvol-geometry`.', dest='disable_lvol_geometry', action='store_true')
-        subcommand.add_argument('--sync-replication', help='Enable site-level synchronous replication over exactly two sites. Each storage node must then be added with --site; every lvstore is replicated to the other site. Requires --ha-type ha. Deploy-time only: a cluster cannot be upgraded into this feature, it must be redeployed.', dest='sync_replication', action='store_true')
-        subcommand.add_argument('--stretched-control-plane', help='Run a control plane on each of the cluster\'s two sites over one FoundationDB, one of them leading (docs/stretched-control-plane.md). Requires --ha-type ha and one of: --sync-replication (any n+k over two sites); --enable-failure-domain with 1+1 (two sites) or 1+2 (three storage sites), where a node\'s failure domain is its site. Deploy-time only.', dest='stretched_control_plane', action='store_true')
+        subcommand.add_argument('--stretched-control-plane', help='Run a control plane on each of the cluster\'s two control-plane sites over one FoundationDB, one of them leading (docs/stretched-control-plane.md). Requires --ha-type ha and --enable-failure-domain with 1+1 (two sites) or 1+2 (three storage sites), where a node\'s failure domain is its site. Deploy-time only.', dest='stretched_control_plane', action='store_true')
         subcommand.add_argument('--site', help='With --stretched-control-plane: the site this control plane runs in (1-63 characters from [A-Za-z0-9._-]).', type=str, dest='site')
         subcommand.add_argument('--site-api-endpoint', help='With --stretched-control-plane: this site\'s API endpoint (https://host:port), where the other site\'s standby control plane redirects mutating calls.', type=str, dest='site_api_endpoint')
-        subcommand.add_argument('--leader-site', help='With --stretched-control-plane or --sync-replication: the site that leads (defaults to --site on a stretched control plane).', type=str, dest='leader_site')
+        subcommand.add_argument('--leader-site', help='With --stretched-control-plane: the site whose control plane should lead (defaults to --site).', type=str, dest='leader_site')
         subcommand.add_argument('--device-mode', help='Storage-device mode for the whole cluster. \'nvme\' (default): NVMe PCIe devices auto-detected and attached via the SPDK nvme driver. \'lblk\': arbitrary Linux block devices wrapped in SPDK AIO bdevs; devices are selected at \'sn configure\' by name or serial number. Deploy-time only; inter-node fabric (nvme-tcp/rdma) is unaffected.', type=str, default='nvme', dest='device_mode', choices=['nvme','lblk',])
         subcommand.add_argument('--enable-inline-checksum', help='Enable inline CRC checksum validation on every IO for silent-data-error protection. Cannot be enabled or disabled after cluster creation.', dest='inline_checksum', action='store_true')
         subcommand.add_argument('--4k_atomic', help='Declare that devices guarantee 4K write atomicity even with a <4K logical block size (e.g. AWS NVMe is 512B but atomic at 4K). Allows fallback-mode inline checksum on such devices by skipping the data-plane 4K block-size requirement. Only meaningful with --enable-inline-checksum. Cannot be changed after cluster creation.', dest='atomic_4k', action='store_true')
@@ -843,11 +840,6 @@ class CLIWrapper(CLIWrapperBase):
         subcommand = self.add_sub_command(subparser, 'replication-policy-snapshot', 'Takes ONE crash-consistent snapshot of every volume in the policy\'s consistency group, as a new group generation')
         subcommand.add_argument('policy_id', help='Replication policy id (must be a consistency-group policy)', type=str)
 
-    def init_cluster__sync_status(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'sync-status', 'Shows the sync-replication status of a sync-replication cluster: the aggregate (the worst over all lvstores) and one row per lvstore')
-        subcommand.add_argument('cluster_id', help='Cluster id', type=str).completer = self._completer_get_cluster_list
-        subcommand.add_argument('--json', help='Print outputs in json format.', dest='json', action='store_true')
-
 
     def init_volume(self):
         subparser = self.add_command('volume', 'Logical Volume Commands', aliases=['lvol',])
@@ -877,9 +869,6 @@ class CLIWrapper(CLIWrapperBase):
         self.init_volume__replication_status(subparser)
         self.init_volume__replication_info(subparser)
         self.init_volume__replication_trigger(subparser)
-        self.init_volume__sync_promote(subparser)
-        self.init_volume__sync_demote(subparser)
-        self.init_volume__sync_status(subparser)
         self.init_volume__suspend(subparser)
         self.init_volume__resume(subparser)
         self.init_volume__clone_lvol(subparser)
@@ -953,7 +942,6 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('volume_id', help='The logical volume id.', type=str)
         subcommand.add_argument('--ctrl-loss-tmo', help='The control loss timeout for this volume.', type=int, dest='ctrl_loss_tmo')
         subcommand.add_argument('--host-nqn', help='Host NQN for DH-HMAC-CHAP authentication (required when volume has allowed hosts with secrets).', type=str, dest='host_nqn')
-        subcommand.add_argument('--site', help='Site whose paths to print (sync-replication clusters only, optional): defaults to the site the volume\'s LVS is led from; only the paths of that site\'s triplet.', type=str, dest='site')
 
     def init_volume__resize(self, subparser):
         subcommand = self.add_sub_command(subparser, 'resize', 'Resizes a logical volume.')
@@ -1048,23 +1036,6 @@ class CLIWrapper(CLIWrapperBase):
         subcommand = self.add_sub_command(subparser, 'replication-trigger', 'Start replication for lvol')
         subcommand.add_argument('lvol_id', help='Logical volume id', type=str)
 
-    def init_volume__sync_promote(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'sync-promote', 'Sync-replication clusters: promotes a volume on a site (planned leadership move, or a disaster fail-over with --force); prints the connection strings of that site once done')
-        subcommand.add_argument('volume_id', help='The logical volume id.', type=str)
-        subcommand.add_argument('--site', help='The site to promote the volume on.', type=str, dest='site', required=True)
-        subcommand.add_argument('--force', help='Disaster fail-over: the site the volume is served from is lost.', dest='force', action='store_true')
-
-    def init_volume__sync_demote(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'sync-demote', 'Sync-replication clusters: demotes (fences) a volume on a site. A no-op when the volume is not served there; refused while the replicas are not in sync.')
-        subcommand.add_argument('volume_id', help='The logical volume id.', type=str)
-        subcommand.add_argument('--site', help='The site to demote the volume on.', type=str, dest='site', required=True)
-
-    def init_volume__sync_status(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'sync-status', 'Sync-replication clusters: shows the sync-replication status of a volume seen from a site (its role there and the cluster-wide state)')
-        subcommand.add_argument('volume_id', help='The logical volume id.', type=str)
-        subcommand.add_argument('--site', help='The site to look from.', type=str, dest='site', required=True)
-        subcommand.add_argument('--json', help='Print outputs in json format.', dest='json', action='store_true')
-
     def init_volume__suspend(self, subparser):
         subcommand = self.add_sub_command(subparser, 'suspend', 'Suspend lvol subsystems')
         subcommand.add_argument('lvol_id', help='Logical volume id', type=str)
@@ -1142,7 +1113,7 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('--json', help='Print outputs in json format.', dest='json', action='store_true')
 
     def init_control_plane__set_leader_site(self, subparser):
-        subcommand = self.add_sub_command(subparser, 'set-leader-site', 'Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, the site recorded lost, a site activation, sync replication not settled, tasks running) unless --force.')
+        subcommand = self.add_sub_command(subparser, 'set-leader-site', 'Stretched control plane: the planned leadership move. Refused while a readiness gate of the site is red (FoundationDB region lag, nodes not online, tasks running) unless --force.')
         subcommand.add_argument('cluster_id', help='The cluster id.', type=str).completer = self._completer_get_cluster_list
         subcommand.add_argument('site', help='The site whose control plane should lead.', type=str)
         subcommand.add_argument('--force', help='Move even while a readiness gate is red (audited).', dest='force', action='store_true')
@@ -1901,8 +1872,6 @@ class CLIWrapper(CLIWrapperBase):
                     ret = self.cluster__replication_policy_failover(sub_command, args)
                 elif sub_command in ['replication-policy-snapshot']:
                     ret = self.cluster__replication_policy_snapshot(sub_command, args)
-                elif sub_command in ['sync-status']:
-                    ret = self.cluster__sync_status(sub_command, args)
                 else:
                     self.parser.print_help()
 
@@ -1969,12 +1938,6 @@ class CLIWrapper(CLIWrapperBase):
                     ret = self.volume__replication_info(sub_command, args)
                 elif sub_command in ['replication-trigger']:
                     ret = self.volume__replication_trigger(sub_command, args)
-                elif sub_command in ['sync-promote']:
-                    ret = self.volume__sync_promote(sub_command, args)
-                elif sub_command in ['sync-demote']:
-                    ret = self.volume__sync_demote(sub_command, args)
-                elif sub_command in ['sync-status']:
-                    ret = self.volume__sync_status(sub_command, args)
                 elif sub_command in ['suspend']:
                     ret = self.volume__suspend(sub_command, args)
                 elif sub_command in ['resume']:

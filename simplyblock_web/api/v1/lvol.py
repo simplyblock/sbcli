@@ -269,15 +269,11 @@ def resize_lvol(uuid):
 def connect_lvol(uuid):
     try:
         lvol = db.get_lvol_by_id(uuid)
-        cluster = db.get_cluster_by_id(db.get_storage_node_by_id(lvol.node_id).cluster_id)
+        # A volume whose storage node or cluster record is gone is not found
+        # either, rather than failing inside the connect.
+        db.get_cluster_by_id(db.get_storage_node_by_id(lvol.node_id).cluster_id)
     except KeyError as e:
         return utils.get_response_error(str(e), 404)
-    if cluster.sync_replication:
-        # A sync-replication volume is connected through the site its LVS is
-        # led from; only the v2 route resolves that.
-        return utils.get_response_error(
-            "lvol connect is not supported on a sync-replication cluster by the v1 API: "
-            "use the v2 volume connect", 400)
 
     host_nqn = request.args.get('host_nqn')
     try:

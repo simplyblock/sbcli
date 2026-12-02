@@ -41,11 +41,11 @@ class TakeoverParams(BaseModel):
 
 def _control_plane_errors(e: Exception) -> HTTPException:
     if isinstance(e, ControlPlaneNotReadyError):
-        return util.sync_error(409, str(e), problems=e.problems)
+        return util.error_response(409, str(e), problems=e.problems)
     if isinstance(e, ControlPlaneTakeoverRefusedError):
-        return util.sync_error(409, str(e), alive=e.alive)
+        return util.error_response(409, str(e), alive=e.alive)
     if isinstance(e, ControlPlaneError):
-        return util.sync_error(400, str(e))
+        return util.error_response(400, str(e))
     raise e
 
 
@@ -65,7 +65,7 @@ def set_leader_site(cluster: Cluster, parameters: LeaderSiteParams) -> SiteReadi
     unless ``force``; the lease then drains on the holder and moves within
     a few seconds."""
     try:
-        with util.sync_http_errors():
+        with util.precondition_http_errors():
             readiness = control_plane_controller.move_leader_site(
                 cluster.get_id(), parameters.site, force=parameters.force)
     except ControlPlaneError as e:
@@ -82,7 +82,7 @@ def takeover(cluster: Cluster, parameters: TakeoverParams) -> ControlPlaneStatus
     answer on the surviving site: when the coordinator majority was lost
     with the leader, the FDB recovery comes first."""
     try:
-        with util.sync_http_errors():
+        with util.precondition_http_errors():
             result = control_plane_controller.takeover(
                 cluster.get_id(), parameters.site, parameters.confirm_site_down,
                 operator=parameters.operator)

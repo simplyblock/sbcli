@@ -208,14 +208,6 @@ def test_create_refuses_a_member_without_a_record(db, world):
     assert db.subsystem_move_reservations("N1") == (set(), 0)
 
 
-def test_create_refuses_on_a_stretched_cluster(db, world):
-    group, _, _ = world
-    with mock.patch.object(mv, "_is_stretched", return_value=True):
-        with pytest.raises(cgl.ColocationError, match="stretched"):
-            mv.create_subsystem_move(group, "j", "req-1")
-    assert db.subsystem_move_reservations("N1") == (set(), 0)
-
-
 def test_create_at_the_node_limit_is_refused_and_reserves_nothing(db, world):
     group, _, _ = world
     _write_node(db, "N1", max_lvol=2)

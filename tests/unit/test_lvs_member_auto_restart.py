@@ -50,7 +50,7 @@ class _DB:
                     n.lvstore_stack_secondary = p.uuid
                 if p.tertiary_node_id == nid:
                     n.lvstore_stack_tertiary = p.uuid
-        c = dict(status=Cluster.STATUS_ACTIVE, sync_replication=False, two_node_arbitration=False)
+        c = dict(status=Cluster.STATUS_ACTIVE, two_node_arbitration=False)
         c.update(cluster_kw or {})
         self.cluster = SimpleNamespace(**c)
         self.cluster.get_id = lambda: "C"
@@ -81,7 +81,6 @@ class _DB:
 @pytest.fixture
 def env():
     with patch.object(rep.storage_events, "snode_lvs_member_auto_restart") as ev, \
-            patch("simplyblock_core.controllers.activation_gate.site_activation_blocks", return_value=""), \
             patch("simplyblock_core.controllers.tasks_controller.get_active_node_restart_task",
                   return_value=False) as active:
         yield SimpleNamespace(ev=ev, active=active)
@@ -159,12 +158,6 @@ def test_only_on_an_active_cluster(env, status):
     _skipped(env, _DB(cluster_kw={"status": status}), "not active")
 
 
-def test_not_during_a_site_activation(env):
-    with patch("simplyblock_core.controllers.activation_gate.site_activation_blocks",
-               return_value="site b is being activated; retry"):
-        _skipped(env, _DB(), "site activation")
-
-
 @pytest.mark.parametrize("status", [StorageNode.STATUS_RESTARTING, StorageNode.STATUS_IN_SHUTDOWN,
                                     StorageNode.STATUS_OFFLINE, StorageNode.STATUS_UNREACHABLE,
                                     StorageNode.STATUS_DOWN, StorageNode.STATUS_SCHEDULABLE])
@@ -230,10 +223,6 @@ def _manual(env, db, word):
     assert outcome == rep.RESTART_MANUAL, why
     assert word in why and deferred == []
     assert _stages(env.ev) == ["manual"]
-
-
-def test_sync_replication_clusters_are_never_auto_restarted_for_this(env):
-    _manual(env, _DB(cluster_kw={"sync_replication": True}), "sync-replication")
 
 
 def test_two_node_clusters_are_never_auto_restarted_for_this(env):

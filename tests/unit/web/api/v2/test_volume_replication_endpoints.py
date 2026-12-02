@@ -526,16 +526,6 @@ class TestCutover:
         assert response.status_code == 204
         lvol_controller.demote_lvol.assert_called_once_with(VOLUME_ID, superseded=True)
 
-    def test_a_superseded_demote_on_a_sync_cluster_is_400(self, client, db, cluster, volume,
-                                                          lvol_controller):
-        """Sync replication has no failover record on another site to defer to."""
-        cluster.sync_replication = True
-
-        response = client.post(REPLICATION_URL + 'demote?superseded=true&site=a')
-
-        assert response.status_code == 400
-        lvol_controller.demote_lvol.assert_not_called()
-
     def test_failback(self, client, db, volume, lvol_controller):
         lvol_controller.replication_failback.return_value = True
 
@@ -559,6 +549,20 @@ class TestCutover:
         lvol_controller.replication_failback.return_value = False
 
         assert client.post(REPLICATION_URL + 'failback', json={}).status_code == 500
+
+    def test_failover_warnings_are_200(self, client, db, volume, lvol_controller):
+        lvol_controller.replicate_lvol_on_target_cluster.return_value = {'warnings': ['member x left']}
+
+        response = client.post(REPLICATION_URL + 'failover')
+
+        assert response.status_code == 200
+        assert response.json() == {'warnings': ['member x left']}
+
+    def test_failover_documents_warnings_body(self, client):
+        path = (REPLICATION_URL.replace(VOLUME_ID, '{volume_id}').replace(CLUSTER_ID, '{cluster_id}')
+                .replace(POOL_ID, '{pool_id}') + 'failover')
+        responses = client.app.openapi()['paths'][path]['post']['responses']
+        assert 'warnings' in responses['200']['description']
 
 
 class TestTasks:

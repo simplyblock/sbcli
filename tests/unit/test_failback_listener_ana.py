@@ -7,13 +7,13 @@ b) Listeners: a new one is created in its intended ANA state; an existing
    nvmf_subsystem_listener_set_ana_state (ensure_listener,
    demote_old_leader_listeners, publish_lvol_listeners).
 """
-import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 from simplyblock_core import storage_node_ops
 from simplyblock_core.controllers import lvol_controller
+from simplyblock_core.rpc_client import RPCClient, RPCRemoteError
 from simplyblock_core.utils import nvmf_listener
 
 NQN = "nqn.2023-02.io.simplyblock:c:lvol:abc"
@@ -172,43 +172,12 @@ class PublishLvolListenersTest(unittest.TestCase):
 
 class PresumedActingLeaderTest(unittest.TestCase):
 
-    def _lvs(self, owner="prim", sec="sec", ter="ter", remote=("", "", "")):
+    def _lvs(self, owner="prim", sec="sec", ter="ter"):
         lvs = MagicMock()
         lvs.get_id.return_value = owner
         lvs.secondary_node_id = sec
         lvs.tertiary_node_id = ter
-        (lvs.remote_primary_node_id, lvs.remote_secondary_node_id,
-         lvs.remote_tertiary_node_id) = remote
         return lvs
-
-    def test_sync_remote_primary_presumes_its_triplets_secondary(self):
-        # The active remote primary rebuilding the leader: the peer that took
-        # over is the remote triplet's secondary, not the owner's home one.
-        snode = _node("rprim")
-        rsec, rter = _node("rsec"), _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, rter], set(), snode)
-        self.assertIs(got, rsec)
-
-    def test_sync_remote_primary_presumes_the_tertiary_when_the_secondary_is_out(self):
-        snode = _node("rprim")
-        rsec, rter = _node("rsec"), _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, rter], {"rsec"}, snode)
-        self.assertIs(got, rter)
-
-    def test_sync_remote_secondary_is_not_a_rebuilding_primary(self):
-        snode = _node("rsec")
-        rter = _node("rter")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        self.assertIsNone(storage_node_ops._presumed_acting_leader(lvs, [rter], set(), snode))
-
-    def test_sync_owner_keeps_its_home_peers(self):
-        snode = _node("prim")
-        sec, rsec = _node("sec"), _node("rsec")
-        lvs = self._lvs(remote=("rprim", "rsec", "rter"))
-        got = storage_node_ops._presumed_acting_leader(lvs, [rsec, sec], set(), snode)
-        self.assertIs(got, sec)
 
     def test_secondary_is_presumed_when_connected(self):
         snode = _node("prim")
@@ -271,12 +240,11 @@ class RecreateUsesPresumedLeaderTest(unittest.TestCase):
         i_disable = fence.index(".jc_disable_replication(lvs_jm_vuid)")
         self.assertLess(i_block, i_disable)
 
-        # both branches (the caller's fence, a fence of its own) demote first
+        # the hand-off demotes before the examine
         transfer = self._src(storage_node_ops.transfer_lvs_leadership)
-        demotes = [m.start() for m in re.finditer(r"_fence_and_demote_leader\(", transfer)]
-        self.assertEqual(len(demotes), 2)
-        for i_demote in demotes:
-            self.assertLess(i_demote, transfer.index("before_grant()", i_demote))
+        i_demote = transfer.index("_fence_and_demote_leader(")
+        self.assertEqual(transfer.count("_fence_and_demote_leader("), 1)
+        self.assertLess(i_demote, transfer.index("before_grant()", i_demote))
 
     def test_fallback_only_when_the_probe_found_no_leader(self):
         src = self._src()
@@ -290,3 +258,25 @@ class RecreateUsesPresumedLeaderTest(unittest.TestCase):
         window = src[max(0, i - 600):i]
         self.assertIn("demote_old_leader_listeners(", window)
         self.assertNotIn("listeners_create(", window)
+
+
+class SendLvolAnaTest(unittest.TestCase):
+    """_send_lvol_ana flips the volume's ANA group on every listener NIC; a
+    failed flip is logged and the next NIC is still flipped."""
+
+    def test_failed_nic_does_not_stop_next(self):
+        rpc = create_autospec(RPCClient, instance=True)
+        rpc.nvmf_subsystem_listener_set_ana_state.side_effect = [
+            RPCRemoteError(message="boom", code=-1), True]
+        node = MagicMock()
+        node.active_tcp = True
+        node.rpc_client.return_value = rpc
+        node.get_lvol_subsys_port.return_value = 4402
+        node.data_nics = [SimpleNamespace(ip4_address="10.0.0.1", listen_address="10.0.0.1", trtype="TCP"),
+                          SimpleNamespace(ip4_address="10.0.0.2", listen_address="10.0.0.2", trtype="TCP")]
+        lvol = SimpleNamespace(nqn="nqn.v1", fabric="tcp", ns_id=3, lvs_name="LVS_1")
+        storage_node_ops._send_lvol_ana(lvol, node, "inaccessible")
+        self.assertEqual(
+            [(c.args[1], c.kwargs["ana"], c.kwargs["anagrpid"])
+             for c in rpc.nvmf_subsystem_listener_set_ana_state.call_args_list],
+            [("10.0.0.1", "inaccessible", 3), ("10.0.0.2", "inaccessible", 3)])

@@ -34,12 +34,11 @@ from simplyblock_core.models.snapshot import SnapShot
 from simplyblock_core.peer.client import PeerRefusedError, PeerUnreachableError
 from simplyblock_core.peer.protocol import PlaceResponse
 from simplyblock_core.services import snapshot_replication as sr
-from tests.integration import test_sync_replication_lvol_publish as publish
-from tests.integration import test_sync_replication_lvs_stack as stack
+from tests.integration import stretched_layout as layout
 
 PEER_CLUSTER = "deferred-peer-cluster-b"
 
-db = stack.db
+db = layout.db
 
 
 class _Peer:
@@ -74,11 +73,9 @@ def peer(monkeypatch):
 def _site_a(db, members=1):
     """Site A: a cluster, a node, a policy toward site B through its peer
     control plane, and *members* volumes on it."""
-    cluster = stack._seed_cluster(db)
-    cluster.sync_replication = False
-    cluster.write_to_db(db.kv_store)
-    node = stack._seed_node(db, cluster, "a1", "")
-    pool = publish._pool(db, cluster)
+    cluster = layout._seed_cluster(db)
+    node = layout._seed_node(db, cluster, "a1", "")
+    pool = layout._pool(db, cluster)
 
     target = ReplicationTarget()
     target.uuid = str(uuid.uuid4())
@@ -101,7 +98,7 @@ def _site_a(db, members=1):
 
     vols = []
     for _ in range(members):
-        vol = publish._volume(db, cluster, node, pool, active_site="", nodes=[node.get_id()])
+        vol = layout._volume(db, cluster, node, pool, nodes=[node.get_id()])
         vols.append(vol)
     return cluster, node, policy, vols
 

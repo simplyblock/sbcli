@@ -153,14 +153,12 @@ def restart_gate(node, cluster, db, now):
     RESTART_MANUAL (no automation for it) or RESTART_SKIPPED (a gate holds now;
     tried again at the next alert)."""
     from simplyblock_core import floors
-    from simplyblock_core.controllers import activation_gate, tasks_controller
+    from simplyblock_core.controllers import tasks_controller
     from simplyblock_core.models.job_schedule import JobSchedule
 
     nodes = [n for n in db.get_storage_nodes_by_cluster_id(cluster.get_id())
              if n.status != StorageNode.STATUS_REMOVED]
-    # Never automated for these cluster types: event only.
-    if cluster.sync_replication is True:
-        return RESTART_MANUAL, "sync-replication clusters are never restarted automatically for this"
+    # Never automated for a two-node cluster: event only.
     if floors.is_two_node_cluster(cluster, len(nodes)):
         return RESTART_MANUAL, "two-node clusters are never restarted automatically for this"
     if node.auto_restart_disabled:
@@ -175,9 +173,6 @@ def restart_gate(node, cluster, db, now):
         return RESTART_SKIPPED, f"the node is {node.status}"
     if cluster.status != Cluster.STATUS_ACTIVE:
         return RESTART_SKIPPED, f"the cluster is {cluster.status}, not active"
-    blocks = activation_gate.site_activation_blocks(cluster)
-    if blocks:
-        return RESTART_SKIPPED, f"a site activation runs ({blocks})"
     not_online = [f"{n.get_id()[:8]} {n.status}" for n in nodes
                   if n.get_id() != node.get_id() and n.status != StorageNode.STATUS_ONLINE]
     if not_online:

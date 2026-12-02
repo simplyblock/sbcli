@@ -1,12 +1,12 @@
-"""The leader site of a sync-replication (stretched) cluster on the v2 cluster
-routes (design-stretched-sync-replication-ramen §5.1, §11.1, §13): the create
-body's ``leader_site``, ``ClusterDTO.leader_site``, and the PUT that moves it.
+"""The leader site of a cluster with a stretched control plane on the v2
+cluster routes: the create body's ``leader_site``, ``ClusterDTO.leader_site``,
+and the PUT that moves it.
 
 The routes run in their own FastAPI app: the cluster lookup is overridden
 with an in-memory model and the core modules are mocked at the router module,
 so no database API is touched - these tests pin the HTTP contract (status
 codes, ``detail.message``, the order of check / apply). The behavior against
-the real database is in tests/integration/test_sync_replication_leader_site.py.
+the real database is in tests/integration/test_leader_site.py.
 """
 from unittest.mock import MagicMock
 
@@ -19,9 +19,8 @@ import simplyblock_web.api.v2._auth as auth_module
 import simplyblock_web.api.v2._dependencies as dependencies_module
 import simplyblock_web.api.v2.cluster as cluster_module
 from simplyblock_core.exceptions import (
-    SyncLeaderSiteRefusedError,
-    SyncReplicationSiteError,
-    SyncReplicationUnsupportedError,
+    LeaderSiteError,
+    StretchedControlPlaneRequiredError,
 )
 from simplyblock_web.api.v2._dtos import ClusterDTO
 from tests.unit.web.api.v2 import _factories as factories
@@ -33,7 +32,7 @@ SIZING = {'max_subsys': 40, 'spdk_vcpu_count': 4}
 
 @pytest.fixture()
 def cluster():
-    return factories.make_cluster(sync_replication=True)
+    return factories.make_cluster(stretched_control_plane=True)
 
 
 @pytest.fixture()
@@ -46,9 +45,9 @@ def client(cluster):
 
 
 @pytest.fixture()
-def src(monkeypatch):
+def cpc(monkeypatch):
     mock = MagicMock()
-    monkeypatch.setattr(cluster_module, 'sync_replication_controller', mock)
+    monkeypatch.setattr(cluster_module, 'control_plane_controller', mock)
     return mock
 
 
@@ -66,7 +65,7 @@ def _message(response):
 class TestDTO:
 
     def test_exposes_the_leader_site(self):
-        dto = ClusterDTO.from_model(factories.make_cluster(sync_replication=True, leader_site='site-a'))
+        dto = ClusterDTO.from_model(factories.make_cluster(stretched_control_plane=True, leader_site='site-a'))
         assert dto.leader_site == 'site-a'
 
     def test_defaults_to_unset(self):
@@ -76,21 +75,20 @@ class TestDTO:
 class TestCreate:
 
     def test_a_refused_leader_site_is_400_with_a_message(self, client, ops):
-        ops.add_cluster.side_effect = SyncReplicationSiteError(
-            'leader_site is only allowed together with sync_replication')
+        ops.add_cluster.side_effect = LeaderSiteError(
+            'leader_site is only allowed together with stretched_control_plane')
 
         response = client.post('/api/v2/clusters/', json={'leader_site': 'site-a', **SIZING})
 
         assert response.status_code == 400
-        assert 'sync_replication' in _message(response)
+        assert 'stretched_control_plane' in _message(response)
 
     def test_the_leader_site_reaches_add_cluster(self, client, ops):
-        ops.add_cluster.side_effect = SyncReplicationSiteError('stop here')
+        ops.add_cluster.side_effect = LeaderSiteError('stop here')
 
-        client.post('/api/v2/clusters/', json={'sync_replication': True, 'leader_site': 'site-a', **SIZING})
+        client.post('/api/v2/clusters/', json={'leader_site': 'site-a', **SIZING})
 
         kwargs = ops.add_cluster.call_args.kwargs
-        assert kwargs['sync_replication'] is True
         assert kwargs['leader_site'] == 'site-a'
 
     def test_a_name_conflict_is_still_409(self, client, ops):
@@ -101,50 +99,31 @@ class TestCreate:
 
 class TestUpdate:
 
-    def test_sets_the_leader_site(self, client, cluster, src, ops):
+    def test_sets_the_leader_site(self, client, cluster, cpc, ops):
         response = client.put(URL, json={'leader_site': 'site-b'})
 
         assert response.status_code == 204
-        src.check_leader_site.assert_called_once_with(cluster, 'site-b')
-        src.set_leader_site.assert_called_once_with(CLUSTER_ID, 'site-b')
+        cpc.check_leader_site.assert_called_once_with(cluster, 'site-b')
+        cpc.set_leader_site.assert_called_once_with(CLUSTER_ID, 'site-b')
 
     @pytest.mark.parametrize('error', [
-        SyncReplicationUnsupportedError(f'cluster {CLUSTER_ID} is not a sync-replication cluster'),
-        SyncReplicationSiteError('leader_site must not be empty'),
-        SyncReplicationSiteError("site 'site-x' is not a site of cluster"),
+        StretchedControlPlaneRequiredError(
+            f'cluster {CLUSTER_ID} has no stretched control plane; it has no leader site'),
+        LeaderSiteError('leader_site must not be empty'),
+        LeaderSiteError("site 'site-x' is not a site of cluster"),
     ])
-    def test_a_refused_check_is_400_and_changes_nothing(self, client, src, ops, error):
-        src.check_leader_site.side_effect = error
+    def test_a_refused_check_is_400_and_changes_nothing(self, client, cpc, ops, error):
+        cpc.check_leader_site.side_effect = error
 
         response = client.put(URL, json={'name': 'renamed', 'leader_site': 'site-x'})
 
         assert response.status_code == 400
         assert _message(response) == str(error)
         ops.set_name.assert_not_called()
-        src.set_leader_site.assert_not_called()
+        cpc.set_leader_site.assert_not_called()
 
-    def test_a_lost_site_is_409_and_changes_nothing(self, client, src, ops):
-        src.check_leader_site.side_effect = SyncLeaderSiteRefusedError(
-            "site 'site-a' is recorded lost; a lost site cannot lead")
-
-        response = client.put(URL, json={'name': 'renamed', 'leader_site': 'site-a'})
-
-        assert response.status_code == 409
-        assert 'cannot lead' in _message(response)
-        ops.set_name.assert_not_called()
-        src.set_leader_site.assert_not_called()
-
-    def test_a_site_lost_after_the_check_is_409(self, client, src, ops):
-        """set_leader_site judges the record its transaction writes: a site
-        recorded lost between the check and the write is still refused."""
-        src.set_leader_site.side_effect = SyncLeaderSiteRefusedError("site 'site-a' is recorded lost")
-
-        response = client.put(URL, json={'leader_site': 'site-a'})
-
-        assert response.status_code == 409
-
-    def test_validation_runs_before_the_arbitration_flag_and_the_rename(self, client, src, ops):
-        src.check_leader_site.side_effect = SyncReplicationSiteError('nope')
+    def test_validation_runs_before_the_arbitration_flag_and_the_rename(self, client, cpc, ops):
+        cpc.check_leader_site.side_effect = LeaderSiteError('nope')
 
         response = client.put(URL, json={'name': 'n', 'two_node_arbitration': False, 'leader_site': 'x'})
 
@@ -152,9 +131,9 @@ class TestUpdate:
         ops.set_name.assert_not_called()
         ops.set_two_node_arbitration.assert_not_called()
 
-    def test_a_rename_alone_does_not_touch_the_leader_site(self, client, src, ops):
+    def test_a_rename_alone_does_not_touch_the_leader_site(self, client, cpc, ops):
         response = client.put(URL, json={'name': 'renamed'})
 
         assert response.status_code == 204
-        src.check_leader_site.assert_not_called()
-        src.set_leader_site.assert_not_called()
+        cpc.check_leader_site.assert_not_called()
+        cpc.set_leader_site.assert_not_called()

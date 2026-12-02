@@ -52,7 +52,7 @@ def add(request: Request, cluster: Cluster, parameters: ManagementNodeParams,
             parameters.mgmt_ip, parameters.mode, cluster.get_id(),
             site=parameters.site, site_api_endpoint=parameters.api_endpoint)
     except ValueError as e:
-        raise util.sync_error(400, str(e)) from e
+        raise util.error_response(400, str(e)) from e
     if not node_id:
         raise HTTPException(409, f"a management node with address {parameters.mgmt_ip} already exists")
     node = db.get_mgmt_node_by_id(node_id)

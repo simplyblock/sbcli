@@ -10,16 +10,33 @@ test_activation_fixes.py – unit tests covering the cluster_activate fixes:
    mgmt_ip with primary OR with the already-picked secondary. A single host
    outage must never take out two of the four HA journal members.
 
-All external dependencies (FDB, RPC, SPDK) are mocked.
+Sections 1 and 2 mock every external dependency (FDB, RPC, SPDK).
+
+3. The activation run against the real FoundationDB (the last section): the
+   activation guards ignore a cluster whose nodes carry no site, a fresh
+   activation creates every lvstore before the non-leaders and opens the
+   paths last, a re-activation keeps ``activation_heartbeat`` fresh while it
+   runs, and the connectivity wait without a checkpoint ignores the cluster
+   status. The storage-node primitives are captured at the
+   ``storage_node_ops`` boundary; the database never is mocked.
 """
 
+import threading
 import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from simplyblock_core import cluster_ops
+from simplyblock_core import storage_node_ops as ops
+from simplyblock_core.models.cluster import Cluster
 from simplyblock_core.models.iface import IFace
 from simplyblock_core.models.nvme_device import JMDevice, NVMeDevice
 from simplyblock_core.models.storage_node import StorageNode
 from tests._mocks import unique_ip
+from tests.integration import stretched_layout as layout
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -497,6 +514,228 @@ class TestBdevNvmeSetOptionsRetries(unittest.TestCase):
         client.bdev_nvme_set_options()
         self.assertEqual(captured["bdev_nvme_set_options"]["bdev_retry_count"], 2)
         self.assertEqual(captured["bdev_nvme_set_options"]["transport_retry_count"], 1)
+
+
+
+# ===========================================================================
+# 3. The activation against the real FoundationDB
+# ===========================================================================
+
+db = layout.db
+rpcs = layout.rpcs
+hub = layout.hub
+adopt = layout.adopt
+
+
+class PastTheGuard(Exception):
+    """Raised by the first call after the activation guards."""
+
+
+def _activate_cluster(cluster, force=False):
+    """Run the activation body up to its connectivity wait, which raises
+    PastTheGuard: every guard before it passed."""
+    with patch.object(cluster_ops, "_wait_for_full_device_connectivity",
+                      side_effect=PastTheGuard()):
+        cluster_ops._cluster_activate(cluster.get_id(), force=force)
+
+
+def _ids(nodes):
+    return [n.get_id() for n in nodes]
+
+
+def _set_cluster(db, cluster_id, **fields):
+    def _mutate(c):
+        for key, value in fields.items():
+            setattr(c, key, value)
+    db.atomic_update(db.get_cluster_by_id(cluster_id), _mutate)
+
+
+def _wait_for(predicate, timeout=10.0):
+    """Poll ``predicate`` until it holds (time.sleep is patched out)."""
+    tick = threading.Event()
+    for _ in range(int(timeout / 0.01)):
+        if predicate():
+            return True
+        tick.wait(0.01)
+    return predicate()
+
+
+def _reactivation_layout(db):
+    """A suspended FTT1 cluster of six nodes without a site, every node
+    activated before: a0 owns LVS_1 (secondary a1), b0 owns LVS_2 (secondary
+    b1); a2 and b2 own nothing."""
+    cluster = layout._seed_cluster(db, ftt=1, status=Cluster.STATUS_SUSPENDED, cluster_vip="10.0.0.1")
+    a, b = layout._sites(db, cluster, sited=False)
+    layout._make_owner(db, a[0], a, lvs_id=1, ftt=1)
+    layout._make_owner(db, b[0], b, lvs_id=2, ftt=1)
+    for node in (*a, *b):
+        layout._update(db, node, lvstore_ports=ops._derive_lvstore_ports(layout._fresh(db, node), None, db))
+    _set_cluster(db, cluster.get_id(), activated_node_ids=sorted(_ids(a) + _ids(b)))
+    return SimpleNamespace(cid=cluster.get_id(), a=[layout._fresh(db, n) for n in a],
+                           b=[layout._fresh(db, n) for n in b])
+
+
+class _ActivationBoundary:
+    """The storage-node primitives of an activation, each captured, with one
+    ordered log of ``(route, node id, owner id)``: ``create`` the fresh
+    lvstore create, ``p1`` the leader rebuild, ``act`` the activation-path
+    non-leader rebuild, ``local`` the restart-path one, ``ana`` Pass 4.
+    ``hook(route, node id, owner id)`` runs at the start of every leader and
+    non-leader rebuild."""
+
+    def __init__(self, db, es):
+        self.db = db
+        self.log: list = []
+        self.hook = None
+        es.enter_context(patch.object(cluster_ops, "_wait_for_full_device_connectivity"))
+        es.enter_context(patch.object(cluster_ops.time, "sleep"))
+        es.enter_context(patch.object(cluster_ops, "tcp_ports_events"))
+        es.enter_context(patch.object(cluster_ops.utils, "set_storage_mcp_max_unavailable"))
+        es.enter_context(patch.object(ops, "verify_jm_mesh_coverage", return_value=[]))
+        es.enter_context(patch.object(ops, "create_lvstore", side_effect=self._create))
+        es.enter_context(patch.object(ops, "recreate_lvstore", side_effect=self._leader))
+        es.enter_context(patch.object(ops, "recreate_lvstore_on_non_leader", side_effect=self._non_leader))
+        es.enter_context(patch.object(cluster_ops, "_activation_open_node_ana", side_effect=self._ana))
+        self.set_status = es.enter_context(
+            patch.object(cluster_ops, "set_cluster_status", wraps=cluster_ops.set_cluster_status))
+        self.labels = es.enter_context(
+            patch.object(ops, "get_next_physical_device_order", return_value=0))
+        self.recorded = es.enter_context(
+            patch.object(cluster_ops, "_record_activated_nodes", wraps=cluster_ops._record_activated_nodes))
+
+    def _primitive(self, route, node_id, owner_id):
+        self.log.append((route, node_id, owner_id))
+        if self.hook is not None:
+            self.hook(route, node_id, owner_id)
+        return True
+
+    def _create(self, snode, *args):
+        self.log.append(("create", snode.get_id(), snode.get_id()))
+        layout._update(self.db, snode, lvstore=f"LVS_{snode.get_id()[:6]}")
+        return True
+
+    def _leader(self, snode, force=False, lvs_primary=None, activation_mode=False):
+        """The leader rebuild, with its own status write: the owner ``ready``."""
+        owner = lvs_primary if lvs_primary is not None else snode
+        self._primitive("p1", snode.get_id(), owner.get_id())
+        self.db.atomic_update(self.db.get_storage_node_by_id(owner.get_id()),
+                              lambda n: setattr(n, "lvstore_status", "ready"))
+        return True
+
+    def _non_leader(self, snode, leader, owner, activation_mode=False, force=False, **kwargs):
+        route = "act" if activation_mode else "local"
+        return self._primitive(route, snode.get_id(), owner.get_id())
+
+    def _ana(self, owner_id):
+        self.log.append(("ana", owner_id, owner_id))
+
+    def calls(self, *routes):
+        return [entry for entry in self.log if entry[0] in routes]
+
+
+def _activate_layout(db, cluster_id, *, configure=None):
+    """Run the activation of ``cluster_id`` through the wrapper. Returns the
+    boundary."""
+    with ExitStack() as es:
+        bnd = _ActivationBoundary(db, es)
+        if configure is not None:
+            configure(bnd)
+        cluster_ops.cluster_activate(cluster_id, force=True)
+    return bnd
+
+
+class _Held:
+    """Run an activation in a thread, held inside its first non-leader
+    rebuild until the context exits."""
+
+    def __init__(self, db, cluster_id):
+        self.entered, self.released = threading.Event(), threading.Event()
+        self.errors: list = []
+
+        def _hook(route, node_id, owner_id):
+            if route in ("act", "local") and not self.entered.is_set():
+                self.entered.set()
+                self.released.wait(30)
+
+        def _configure(bnd):
+            bnd.hook = _hook
+
+        def _run():
+            try:
+                _activate_layout(db, cluster_id, configure=_configure)
+            except BaseException as e:   # the test thread reports it
+                self.errors.append(e)
+        self.thread = threading.Thread(target=_run, name="held-activation")
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.entered.wait(30)
+        return self
+
+    def __exit__(self, *exc):
+        self.released.set()
+        self.thread.join(30)
+        return False
+
+
+def _distinct(db, cluster_id, field, count, timeout=10.0):
+    seen = []
+
+    def _collect():
+        value = getattr(db.get_cluster_by_id(cluster_id), field)
+        if value and value not in seen:
+            seen.append(value)
+        return len(seen) >= count
+    _wait_for(_collect, timeout)
+    return seen
+
+
+class TestActivationOnTheDatabase:
+
+    def test_cluster_without_sites_passes_activation_guards(self, db):
+        cluster = layout._seed_cluster(db, ftt=1, status=Cluster.STATUS_UNREADY, cluster_vip="10.0.0.1")
+        for i in range(3):
+            layout._seed_node(db, cluster, f"n{i}", "")
+        with pytest.raises(PastTheGuard):
+            _activate_cluster(cluster)
+
+    def test_fresh_activation_creates_every_lvstore(self, db, rpcs, hub, adopt):
+        cluster = layout._seed_cluster(db, ftt=1, status=Cluster.STATUS_UNREADY)
+        nodes = [layout._seed_node(db, cluster, f"n{i}", "") for i in range(3)]
+        bnd = _activate_layout(db, cluster.get_id())
+        assert [c.args[1] for c in bnd.set_status.call_args_list] == [
+            Cluster.STATUS_IN_ACTIVATION, Cluster.STATUS_ACTIVE]
+        assert sorted(e[1] for e in bnd.calls("create")) == sorted(_ids(nodes))
+        routes = [e[0] for e in bnd.log]
+        assert "act" in routes and routes.index("act") > max(
+            i for i, r in enumerate(routes) if r == "create")
+        assert routes[-1] == "ana"
+        assert bnd.calls("p1", "local") == []
+        assert bnd.labels.called and bnd.recorded.called
+
+    def test_full_activation_keeps_its_heartbeat_fresh(self, db, rpcs, hub, adopt):
+        s = _reactivation_layout(db)
+        with patch.object(cluster_ops, "ACTIVATION_HEARTBEAT_INTERVAL_SEC", 0.05), \
+                _Held(db, s.cid) as held:
+            assert db.get_cluster_by_id(s.cid).status == Cluster.STATUS_IN_ACTIVATION
+            assert len(_distinct(db, s.cid, "activation_heartbeat", 3)) >= 3
+        assert held.errors == []
+
+    def test_wait_continues_after_cluster_status_changes(self, db):
+        # The repair suspends the cluster on its first call; the wait does
+        # not look at the cluster status and runs on until its stalled-round
+        # limit.
+        cluster = layout._seed_cluster(db, ftt=1)
+        a, b = layout._sites(db, cluster, sited=False)
+        suspend = lambda node, **kwargs: (  # noqa: E731
+            _set_cluster(db, cluster.get_id(), status=Cluster.STATUS_SUSPENDED), [])[1]
+        with patch.object(ops, "_connect_to_remote_devs", side_effect=suspend) as repair, \
+                patch.object(ops, "_connect_to_remote_jm_devs", return_value=[]), \
+                patch.object(cluster_ops.time, "sleep"):
+            with pytest.raises(ValueError, match="cross-node device"):
+                cluster_ops._wait_for_full_device_connectivity(cluster.get_id(), timeout_sec=20, poll_sec=10)
+        assert repair.call_count == 3 * (len(a) + len(b))    # until the stalled limit
+        assert db.get_cluster_by_id(cluster.get_id()).status == Cluster.STATUS_SUSPENDED
 
 
 if __name__ == "__main__":

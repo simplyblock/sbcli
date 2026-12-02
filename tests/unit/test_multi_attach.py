@@ -549,8 +549,7 @@ class TestOwnerLoopback(unittest.TestCase):
 
     def _map(self, node):
         with patch.object(distr_controller, "DBController") as db:
-            cl = MagicMock(enable_node_affinity=False, enable_failure_domain=False,
-                           sync_replication=False)
+            cl = MagicMock(enable_node_affinity=False, enable_failure_domain=False)
             db.return_value.get_cluster_by_id.return_value = cl
             return distr_controller.get_distr_cluster_map([node], node, "distr-1")
 
@@ -585,8 +584,7 @@ class TestOwnerLoopback(unittest.TestCase):
         target.rpc_client.return_value.distr_add_devices.return_value = True
         with patch.object(distr_controller, "DBController") as db:
             db.return_value.get_storage_node_by_id.return_value = target
-            with patch.object(distr_controller, "_sync_replication", return_value=False):
-                distr_controller.send_cluster_map_add_device(dev, target)
+            distr_controller.send_cluster_map_add_device(dev, target)
         cl_map = target.rpc_client.return_value.distr_add_devices.call_args.args[0]
         self.assertEqual(cl_map["devices"][0]["bdev_name"], f"remote_alceml_{DEV_ID}n1")
 
