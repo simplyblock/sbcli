@@ -4,7 +4,7 @@ Core business logic, data models, and background services for the Simplyblock co
 
 ## Package Structure
 
-- `controllers/` — Business logic per resource domain (lvol, snapshot, backup, device, migration, pool, health, tasks, qos). Each `*_events.py` defines event types for its domain.
+- `controllers/` — Business logic per resource domain (lvol, snapshot, backup, device, migration, pool, health, tasks, qos). Each `*_events.py` defines event types for its domain. For the backup domain, `controllers/backup/chain.py` is the canonical home for backup-chain invariants — coherence (`BackupChain`, restore-side) and fork detection (`SuccessorIndex`, delete/retire-side). Check there before hand-rolling a chain walk or a `prev_backup_id` lookup at a new call site.
 - `models/` — Data models inheriting from `BaseModel` (see below), plus the two stdlib-only
   modules that define the keyspaces those records live in: `watches.py` (the version index
   watchers wake on) and `indices.py` (the declared secondary indices). Both are leaves — the
@@ -12,6 +12,7 @@ Core business logic, data models, and background services for the Simplyblock co
   keys without dragging in `fdb`.
 - `services/` — Background services for monitoring and async task execution (health checks, snapshot/lvol/storage-node monitors, task runners for backup, migration, restart, etc.). See **`services/AGENTS.md`** before touching a `tasks_runner_*.py` handler's retry/abort logic.
 - `db_controller.py` — Singleton `DBController` wrapping FoundationDB. All data access goes through this class.
+- `fdb_client.py` — The one place the FoundationDB API version is selected. Call `fdb_client.select_api_version()`, never `fdb.api_version()`: it also sets the process's `multiprocessing` start method to `fork`, because the semaphores the client waits on are a file in `/dev/shm` and a helper process per thread under Python 3.14's default (`forkserver`). `tests/unit/test_fdb_client.py` fails on a direct call anywhere in the tree. Code that starts a process through `multiprocessing` or a `ProcessPoolExecutor` must pass an explicit context (`multiprocessing.get_context("forkserver")`) and not take that default: the process it would fork runs the client's network thread.
 - `rpc_client.py` — JSON-RPC client for communicating with storage node SPDK processes. `Session` construction is pooled by `RPCSessionPool` (keyed on identity + retry; `timeout` stays per-call). `services/spdk_http_proxy_server.py`, the receiving end, supports HTTP/1.1 keep-alive so those pooled connections are actually reused end-to-end. It is a FastAPI app on uvicorn: `create_app()` builds it, importing the module has no side effects, and it exposes an unauthenticated Prometheus endpoint on `/_meta/metrics` (same path as `simplyblock_web`'s, also unauthenticated — a scraper has no JSON-RPC credentials to present) alongside a periodic timing summary in its log. Per-request logging follows `simplyblock_web/app.py`: uvicorn's access log is off and an `AccessLogMiddleware` replaces it, enriched with the JSON-RPC method and the id that ties the access line to the request's own `Request:<id>` line.
 - `kms/` — Key management abstraction: HashiCorp Vault (`_hcp.py`) and FDB-based (`_fdb.py`) backends.
 

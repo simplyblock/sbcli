@@ -93,7 +93,7 @@ commands:
             type: str
             default: ""
           - name: "--lblk"
-            help: "Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: its smallest selected partition is split in two, or its smallest whole disk is partitioned, into a journal partition (--jm-percent of the node's capacity) and a data partition. A disk that carries simplyblock data is never partitioned; a node on such disks keeps a dedicated journal device. Use --lblk-journal-device for a dedicated journal device on whole disks. Minimum 2 partitions or SSDs per node, or a single whole disk."
+            help: "Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: every selected partition is split in two, and every whole disk is partitioned, into a journal partition and a data partition. The journal partitions of a node are all the same size and are mirrored (RAID 0+1), so the journal survives the loss of a device; --jm-percent of the node's capacity is the journal the node can use. A node of a single device carries one journal partition. A device that carries simplyblock data is never partitioned; a node on such disks keeps the journal layout it has. Use --lblk-journal-device for a dedicated journal device. A selection names whole disks or partitions, never both (but for that journal disk), and at most one partition of a drive. Minimum 2 partitions or SSDs per node, or a single whole disk."
             dest: lblk
             type: bool
             action: store_true
@@ -126,12 +126,12 @@ commands:
             type: bool
             action: store_true
           - name: "--lblk-journal-device"
-            help: "With --lblk and whole disks: dedicate each node's smallest disk to the journal instead of partitioning it into a journal partition and a data partition (the default). Needs at least two disks per node. Partition selections always carry their journal in a split partition."
+            help: "With --lblk: dedicate a whole disk of each node to the journal instead of splitting every device into a journal partition and a data partition (the default). On a node of whole disks it is the smallest disk, and the node needs at least two. On a node of partitions it is the one whole disk selected beside them, which must not be larger than the smallest partition; a partition is never the dedicated journal device."
             dest: lblk_journal_device
             type: bool
             action: store_true
           - name: "--jm-percent"
-            help: "Journal size in percent of the node's total selected capacity when the journal is carved from a selected partition or disk (requires --lblk, not with --lblk-journal-device). Default: `3`."
+            help: "Usable journal size in percent of the node's total selected capacity when the journal is carved from the selected partitions or disks (requires --lblk, not with --lblk-journal-device). On a node of several devices the journal is mirrored, so the space taken is larger: each device gives a journal partition of that size divided by half the number of devices, rounded down. Default: `3`."
             dest: jm_percent
             required: false
             type: int
@@ -1985,6 +1985,25 @@ commands:
             dest: repair
             type: bool
             action: store_true
+      - name: check-backups
+        help: "Verifies every backup's FDB record against its S3 manifest."
+        usage: >
+          Checks, in both directions, that every COMPLETED or DELETING backup has a manifest whose state
+          and s3_id/prev_backup_id agree with the record, and that every ACTIVE manifest in the bucket
+          names a record that still exists. Read-only unless `--repair` is given, which rewrites a
+          missing or disagreeing manifest from the record (today's source of truth). An orphaned
+          manifest - one naming no known record - is never auto-repaired: it may be a disaster-recovery
+          backup nothing has imported yet. Deployment-wide unless --cluster-id is given.
+        arguments:
+          - name: "--cluster-id"
+            help: "Limit the check to one cluster. Omit to check every cluster."
+            dest: cluster_id
+            type: str
+          - name: "--repair"
+            help: "Rewrite manifests that are missing or disagree with their record, instead of only reporting them."
+            dest: repair
+            type: bool
+            action: store_true
       - name: graceful-shutdown
         help: "Initiates a graceful shutdown of a cluster's storage nodes."
         arguments:
@@ -3641,6 +3660,13 @@ commands:
           - name: "lvol_id"
             help: "The logical volume id."
             dest: lvol_id
+            type: str
+      - name: delete-backup
+        help: "Delete one backup. A backup nothing chains against is deleted; one something chains against is merged into that successor instead."
+        arguments:
+          - name: "backup_id"
+            help: "The backup id."
+            dest: backup_id
             type: str
       - name: restore
         help: "Restore a backup to a new logical volume."

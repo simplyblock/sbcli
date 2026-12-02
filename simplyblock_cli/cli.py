@@ -108,14 +108,14 @@ class CLIWrapper(CLIWrapperBase):
         subcommand.add_argument('--device-model', help='NVMe SSD model string, example: --model PM1628. Can be used alone to filter by model, or combined with --size-range to further filter by size.', type=str, default='', dest='device_model', required=False)
         subcommand.add_argument('--size-range', help='NVMe SSD device size range separated by -, can be X(m,g,t) or bytes as integer, example: --size-range 50G-1T or --size-range 1232345-67823987. Can be used alone to filter by size, or combined with --device-model to further filter by model.', type=str, default='', dest='size_range', required=False)
         subcommand.add_argument('--nvme-names', help='Comma separated list of nvme namespace names like nvme0n1,nvme1n1.', type=str, default='', dest='nvme_names', required=False)
-        subcommand.add_argument('--lblk', help='Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: its smallest selected partition is split in two, or its smallest whole disk is partitioned, into a journal partition (--jm-percent of the node\'s capacity) and a data partition. A disk that carries simplyblock data is never partitioned; a node on such disks keeps a dedicated journal device. Use --lblk-journal-device for a dedicated journal device on whole disks. Minimum 2 partitions or SSDs per node, or a single whole disk.', dest='lblk', action='store_true')
+        subcommand.add_argument('--lblk', help='Configure the node with Linux block devices (lblk cluster mode) instead of NVMe PCIe devices: eligible whole disks or partitions (unmounted, unheld; disks additionally unpartitioned) are wrapped in SPDK AIO bdevs. Select devices with --blk-names, --blk-names-exclude or --blk-serials; without a selector, every eligible whole disk is used (partitions must be selected explicitly). Each storage node gets its journal from its own devices: every selected partition is split in two, and every whole disk is partitioned, into a journal partition and a data partition. The journal partitions of a node are all the same size and are mirrored (RAID 0+1), so the journal survives the loss of a device; --jm-percent of the node\'s capacity is the journal the node can use. A node of a single device carries one journal partition. A device that carries simplyblock data is never partitioned; a node on such disks keeps the journal layout it has. Use --lblk-journal-device for a dedicated journal device. A selection names whole disks or partitions, never both (but for that journal disk), and at most one partition of a drive. Minimum 2 partitions or SSDs per node, or a single whole disk.', dest='lblk', action='store_true')
         subcommand.add_argument('--blk-names', help='Comma separated list of block devices to use (requires --lblk). Each entry is a persistent /dev/disk name, such as /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0 or /dev/disk/by-partuuid/28427de0-1916-4c05-895f-0829cd8790ba. A kernel name (sdb) or kernel path (/dev/sdb) is refused: it states a position in this boot\'s enumeration order, and it would name another disk after a reboot that probes the controllers in another order. The path is taken as given: the node records it, and add-node and every restart open the device by that path alone, never by serial or kernel name. A path that no longer exists is a missing device. Use --blk-serials for a device udev published no persistent name for. Requested devices must be eligible; a busy device is an error.', type=str, default='', dest='blk_names', required=False)
         subcommand.add_argument('--blk-names-exclude', help='Comma separated list of block devices to exclude (requires --lblk), spelled the way --blk-names takes them. All other eligible disks are used.', type=str, default='', dest='blk_names_exclude', required=False)
         subcommand.add_argument('--blk-serials', help='Comma separated list of block device serial numbers (or WWNs) to use (requires --lblk).', type=str, default='', dest='blk_serials', required=False)
         subcommand.add_argument('--lblk-journal-only', help='With --lblk on a multi-attach cluster whose array plugin creates each node\'s data LUN at add-node and keeps its journal locally: the one selected disk or partition is the node\'s journal and nothing else. It is used whole (a disk is never partitioned), and the node has no local data device; its data device is the array LUN. Needs exactly one disk or partition, named with --blk-names or --blk-serials.', dest='lblk_journal_only', action='store_true')
         subcommand.add_argument('--lblk-array-only', help='With --lblk on a multi-attach cluster whose array plugin creates each node\'s LUNs at add-node and keeps its journal on a LUN: the node uses no local device. Its journal LUN and data LUN are created on the array when the node is added. Not with --blk-names, --blk-names-exclude, --blk-serials, --lblk-journal-only or --lblk-journal-device.', dest='lblk_array_only', action='store_true')
-        subcommand.add_argument('--lblk-journal-device', help='With --lblk and whole disks: dedicate each node\'s smallest disk to the journal instead of partitioning it into a journal partition and a data partition (the default). Needs at least two disks per node. Partition selections always carry their journal in a split partition.', dest='lblk_journal_device', action='store_true')
-        subcommand.add_argument('--jm-percent', help='Journal size in percent of the node\'s total selected capacity when the journal is carved from a selected partition or disk (requires --lblk, not with --lblk-journal-device). Default: `3`.', type=int, default=3, dest='jm_percent', required=False)
+        subcommand.add_argument('--lblk-journal-device', help='With --lblk: dedicate a whole disk of each node to the journal instead of splitting every device into a journal partition and a data partition (the default). On a node of whole disks it is the smallest disk, and the node needs at least two. On a node of partitions it is the one whole disk selected beside them, which must not be larger than the smallest partition; a partition is never the dedicated journal device.', dest='lblk_journal_device', action='store_true')
+        subcommand.add_argument('--jm-percent', help='Usable journal size in percent of the node\'s total selected capacity when the journal is carved from the selected partitions or disks (requires --lblk, not with --lblk-journal-device). On a node of several devices the journal is mirrored, so the space taken is larger: each device gives a journal partition of that size divided by half the number of devices, rounded down. Default: `3`.', type=int, default=3, dest='jm_percent', required=False)
         subcommand.add_argument('--force', help='Force format detected or passed nvme pci address to 4K and clean partitions. With --lblk: mark partitioned disks eligible; the partition wipe happens at add-node with --force-format.', dest='force', action='store_true')
         subcommand.add_argument('--enable-inline-checksum', help='When formatting (with --force), prefer an LBAF that supports >=8 bytes of NVMe metadata per block, so alceml can run inline checksum validation in md-on-device mode. Drives with no md-capable LBAF still format to plain 4K and will use the fallback layout.', dest='inline_checksum', action='store_true')
         subcommand.add_argument('--calculate-hp-only', help='Calculate the minimum required huge pages, it depends on the following params: --sockets-to-use, --nodes-per-socket, --number-of-devices. Subsystem count and the vCPU budget are cluster-level settings.', dest='calculate_hp_only', action='store_true')
@@ -399,6 +399,7 @@ class CLIWrapper(CLIWrapperBase):
         self.init_cluster__build_indices(subparser)
         self.init_cluster__index_state(subparser)
         self.init_cluster__check_indices(subparser)
+        self.init_cluster__check_backups(subparser)
         self.init_cluster__graceful_shutdown(subparser)
         self.init_cluster__restart(subparser)
         self.init_cluster__graceful_startup(subparser)
@@ -686,6 +687,11 @@ class CLIWrapper(CLIWrapperBase):
     def init_cluster__check_indices(self, subparser):
         subcommand = self.add_sub_command(subparser, 'check-indices', 'Verifies the database\'s secondary indices.')
         subcommand.add_argument('--repair', help='Write back the entries that can be derived from the records, and clear orphaned ones, instead of only reporting them.', dest='repair', action='store_true')
+
+    def init_cluster__check_backups(self, subparser):
+        subcommand = self.add_sub_command(subparser, 'check-backups', 'Verifies every backup\'s FDB record against its S3 manifest.')
+        subcommand.add_argument('--cluster-id', help='Limit the check to one cluster. Omit to check every cluster.', type=str, dest='cluster_id')
+        subcommand.add_argument('--repair', help='Rewrite manifests that are missing or disagree with their record, instead of only reporting them.', dest='repair', action='store_true')
 
     def init_cluster__graceful_shutdown(self, subparser):
         subcommand = self.add_sub_command(subparser, 'graceful-shutdown', 'Initiates a graceful shutdown of a cluster\'s storage nodes.')
@@ -1374,6 +1380,7 @@ class CLIWrapper(CLIWrapperBase):
         subparser = self.add_command('backup', 'Backup Commands')
         self.init_backup__list(subparser)
         self.init_backup__delete(subparser)
+        self.init_backup__delete_backup(subparser)
         self.init_backup__restore(subparser)
         self.init_backup__export(subparser)
         self.init_backup__discover(subparser)
@@ -1393,6 +1400,10 @@ class CLIWrapper(CLIWrapperBase):
     def init_backup__delete(self, subparser):
         subcommand = self.add_sub_command(subparser, 'delete', 'Delete all backups for a logical volume.')
         subcommand.add_argument('lvol_id', help='The logical volume id.', type=str)
+
+    def init_backup__delete_backup(self, subparser):
+        subcommand = self.add_sub_command(subparser, 'delete-backup', 'Delete one backup. A backup nothing chains against is deleted; one something chains against is merged into that successor instead.')
+        subcommand.add_argument('backup_id', help='The backup id.', type=str)
 
     def init_backup__restore(self, subparser):
         subcommand = self.add_sub_command(subparser, 'restore', 'Restore a backup to a new logical volume.')
@@ -1828,6 +1839,8 @@ class CLIWrapper(CLIWrapperBase):
                     ret = self.cluster__index_state(sub_command, args)
                 elif sub_command in ['check-indices']:
                     ret = self.cluster__check_indices(sub_command, args)
+                elif sub_command in ['check-backups']:
+                    ret = self.cluster__check_backups(sub_command, args)
                 elif sub_command in ['graceful-shutdown']:
                     ret = self.cluster__graceful_shutdown(sub_command, args)
                 elif sub_command in ['restart']:
@@ -2091,6 +2104,8 @@ class CLIWrapper(CLIWrapperBase):
                     ret = self.backup__list(sub_command, args)
                 elif sub_command in ['delete']:
                     ret = self.backup__delete(sub_command, args)
+                elif sub_command in ['delete-backup']:
+                    ret = self.backup__delete_backup(sub_command, args)
                 elif sub_command in ['restore']:
                     ret = self.backup__restore(sub_command, args)
                 elif sub_command in ['export']:
