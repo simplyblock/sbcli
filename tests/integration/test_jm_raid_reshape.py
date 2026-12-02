@@ -505,7 +505,7 @@ def test_a_journal_being_replicated_is_synchronised_once_that_is_over(env):
         return members
 
     with patch.object(device_controller, "reshape_jm_raid", side_effect=_reshape_then_replicate):
-        task = env.drive(task_id)
+        env.drive(task_id)
 
     assert sorted(env.synced) == [(NODES[0], 1), (NODES[2], 3)]
     task = env.drive(task_id)
@@ -514,7 +514,7 @@ def test_a_journal_being_replicated_is_synchronised_once_that_is_over(env):
     assert "LVS_2" in task.function_result
 
     env.replicating.clear()
-    task = env.run_to_done(task_id)
+    env.run_to_done(task_id)
     assert sorted(env.synced) == ALL_SYNCED
 
 
@@ -1494,7 +1494,7 @@ def test_a_journal_whose_leader_is_not_connected_is_not_in_sync_until_it_is(env)
     task_id = env.queue()
     with _ha_jm(env):
         env.cannot_connect.add(NODES[1])
-        task = env.drive(task_id)
+        env.drive(task_id)
         task = env.drive(task_id)
 
         assert sorted(env.synced) == [(NODES[0], 1), (NODES[2], 3)]
