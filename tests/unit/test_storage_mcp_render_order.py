@@ -174,7 +174,7 @@ if verb == "get":
             fields = [str(pool.get("maxUnavailable", "")),
                       json.dumps(annotations, separators=(",", ":")) if annotations else ""]
             if "resourceVersion" in jsonpath:
-                fields.insert(0, "1")
+                fields[:1] = ["1", fields[0], str(pool.get("machineCount", ""))]
             print("|".join(fields))
         elif "spec.configuration.name" in jsonpath:
             print(s["pool_target"].get(name, ""))
@@ -410,6 +410,7 @@ def test_a_pool_that_already_exists_is_never_overwritten(tmp_path):
 # with no limit recorded, for activation to widen.
 
 LIMIT = storage_mco_names("ac85c3").inherited_limit_annotation
+PERCENT = storage_mco_names("ac85c3").inherited_percent_annotation
 
 
 @needs_dash
@@ -534,6 +535,31 @@ def test_a_configured_node_only_confirms_numa_readiness(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "skipping patch" in proc.stdout
     assert "numa-align/numa-0 is available (100)" in proc.stdout
+
+
+@needs_dash
+def test_a_percentage_is_recorded_as_stated_and_the_new_pool_takes_one_at_a_time(tmp_path):
+    """A percentage is a share of the pool it is stated on. The pool the host
+    leaves shrinks as its hosts move out, so the share is never taken of it;
+    the storage pool has no machines yet, and a share of none is one."""
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": "25%", "machineCount": 12}}))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"] == {LIMIT: "", PERCENT: "25"}
+    assert state["pools"][POOL]["maxUnavailable"] == 1
+    assert not any("machineCount" in c and " worker " in c for c in calls), calls
+
+
+@needs_dash
+def test_a_host_under_a_percentage_joining_a_pool_narrows_it_to_its_share(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": "25%", "machineCount": 4},
+               POOL: {"values": ["worker-1"], "maxUnavailable": 4, "machineCount": 8,
+                      "annotations": {LIMIT: "3", PERCENT: ""}}},
+        mcs=[MC], kcs={KC: {}}, render_after=0), hostname="worker-2")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"] == {LIMIT: "3", PERCENT: "25"}
+    assert state["pools"][POOL]["maxUnavailable"] == 2
 
 
 # ---- Master nodes -----------------------------------------------------------

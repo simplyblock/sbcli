@@ -73,9 +73,20 @@ spec:
               # once, or nothing when that pool states no maxUnavailable. A pool
               # that states none rolls one worker at a time only because that is
               # what OpenShift does by default, which is nobody's decision, so it
-              # hands no limit on. A percentage is of the pool it was stated on.
+              # hands no limit on.
               # The storage pool's own value is the one written here, and a host
               # already in it inherits nothing from it.
+              #
+              # A percentage is printed as it was stated, "25%", and never
+              # turned into a number here. On a pool it is a share of that
+              # pool's machines, so for these workers it becomes a share of the
+              # storage pool's, which activation works out once the pool has
+              # them. The pool the host is leaving loses a machine with every
+              # host that moves out: worked out against it, 25% of twelve
+              # workers was 3 for the first host and 1 for one of the last
+              # four, and the pool kept whichever was lower. An earlier
+              # deployment's pool may record a number and a percentage, and
+              # both are printed, one a line.
               #
               # A read that failed is not an empty answer. Taken for one, a
               # refused read of the pool was a pool that states no limit, and a
@@ -134,26 +145,24 @@ spec:
                 case "$ANNOTATIONS" in
                   *'"{{ STORAGE_MCO.inherited_limit_annotation }}":"'*)
                     recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_limit_annotation }}"
+                    RECORDED_PERCENT=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_percent_annotation }}")
+                    [ -z "$RECORDED_PERCENT" ] || echo "$RECORDED_PERCENT%"
                     return 0 ;;
                 esac
                 case "$SOURCE_POOL" in
                   storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
-                    SOURCE_POOL=worker
                     SOURCE=$(read_or_fail get machineconfigpool worker \
                       -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1 ;;
                 esac
                 STATED=${SOURCE%%"|"*}
                 case "$STATED" in
                   "") return 0 ;;
-                  *%)
-                    MACHINES=$(read_or_fail get machineconfigpool "$SOURCE_POOL" \
-                      -o jsonpath='{.status.machineCount}') || return 1
-                    STATED=$(( ${STATED%?} * ${MACHINES:-0} / 100 )) ;;
                   # Stated, and not a number anybody can count to: one at a
                   # time is the only value no limit is stricter than.
-                  *[!0-9]*) STATED=1 ;;
+                  %|*[!0-9]*%|*[!0-9%]*|*%?*) STATED=1 ;;
+                  *%) ;;
+                  *) [ "$STATED" -ge 1 ] || STATED=1 ;;
                 esac
-                [ "$STATED" -ge 1 ] || STATED=1
                 echo "$STATED"
               }
               # A host that joins a pool another host's Job created was not
@@ -177,53 +186,89 @@ spec:
               # that cannot be joined does. Going on would leave the pool with a
               # looser record than this host was under, and activation takes
               # the record for the customer's limit.
+              #
+              # A number and a percentage are recorded apart, the strictest of
+              # each kind, so the record is the same whatever order the hosts
+              # join in; which of the two is the stricter depends on how many
+              # machines the pool ends up with, and activation takes the lower.
+              # Until then a percentage holds the pool to its share of the
+              # machines the pool has now, one at the least: fewer than it will
+              # have, so never more than was stated.
               keep_to_stricter_limit() {
-                [ -n "$INHERITED" ] || return 0
-                RECORD='"{{ STORAGE_MCO.inherited_limit_annotation }}":"'
+                [ -n "$INHERITED$INHERITED_PERCENT" ] || return 0
                 for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-                  if ! POOL=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.resourceVersion}{"|"}{.spec.maxUnavailable}{"|"}{.metadata.annotations}' 2>/dev/null); then
+                  if ! POOL=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.resourceVersion}{"|"}{.spec.maxUnavailable}{"|"}{.status.machineCount}{"|"}{.metadata.annotations}' 2>/dev/null); then
                     sleep 2
                     continue
                   fi
                   VERSION=${POOL%%"|"*}
                   POOL=${POOL#*"|"}
                   CURRENT=${POOL%%"|"*}
+                  POOL=${POOL#*"|"}
+                  MACHINES=${POOL%%"|"*}
                   ANNOTATIONS=${POOL#*"|"}
-                  RECORDED=""
-                  case "$ANNOTATIONS" in
-                    *"$RECORD"*)
-                      RECORDED=${ANNOTATIONS#*"$RECORD"}
-                      RECORDED=${RECORDED%%'"'*} ;;
-                  esac
-                  case "$RECORDED" in *[!0-9]*) RECORDED="" ;; esac
                   CHANGE=""
-                  if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED" ]; then
-                    CHANGE="\"annotations\":{\"{{ STORAGE_MCO.inherited_limit_annotation }}\":\"$INHERITED\"}"
+                  ALLOWED=$INHERITED
+                  if [ -n "$INHERITED" ]; then
+                    RECORDED=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_limit_annotation }}")
+                    if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED" ]; then
+                      CHANGE="\"{{ STORAGE_MCO.inherited_limit_annotation }}\":\"$INHERITED\""
+                    fi
+                  fi
+                  if [ -n "$INHERITED_PERCENT" ]; then
+                    RECORDED=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_percent_annotation }}")
+                    if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED_PERCENT" ]; then
+                      CHANGE="${CHANGE:+$CHANGE,}\"{{ STORAGE_MCO.inherited_percent_annotation }}\":\"$INHERITED_PERCENT\""
+                    fi
+                    case "$MACHINES" in ""|*[!0-9]*) MACHINES=0 ;; esac
+                    SHARE=$(( INHERITED_PERCENT * MACHINES / 100 ))
+                    [ "$SHARE" -ge 1 ] || SHARE=1
+                    if [ -z "$ALLOWED" ] || [ "$SHARE" -lt "$ALLOWED" ]; then
+                      ALLOWED=$SHARE
+                    fi
                   fi
                   NARROW=""
                   case "$CURRENT" in
                     ""|*[!0-9]*) ;;
-                    *) [ "$CURRENT" -le "$INHERITED" ] || NARROW=",\"spec\":{\"maxUnavailable\":$INHERITED}" ;;
+                    *) [ "$CURRENT" -le "$ALLOWED" ] || NARROW=",\"spec\":{\"maxUnavailable\":$ALLOWED}" ;;
                   esac
                   if [ -z "$CHANGE" ] && [ -z "$NARROW" ]; then
                     return 0
                   fi
-                  echo "[INFO] This host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
-                  [ -z "$CHANGE" ] || CHANGE=",$CHANGE"
+                  echo "[INFO] This host's pool let ${INHERITED:+$INHERITED worker(s)}${INHERITED:+${INHERITED_PERCENT:+ and }}${INHERITED_PERCENT:+$INHERITED_PERCENT% of its machines} go at once; $MCP_NAME keeps to that"
+                  [ -z "$CHANGE" ] || CHANGE=",\"annotations\":{$CHANGE}"
                   kubectl patch machineconfigpool "$MCP_NAME" --type merge -p "{\"metadata\":{\"resourceVersion\":\"$VERSION\"$CHANGE}$NARROW}" > /dev/null 2>&1 || sleep 2
                 done
-                echo "[ERROR] Could not keep $MCP_NAME to the limit of $INHERITED worker(s) this host was under"
+                echo "[ERROR] Could not keep $MCP_NAME to the limit this host was under (${INHERITED:-no} worker(s), ${INHERITED_PERCENT:-no} percent)"
                 exit 1
               }
               if ! LIMITS=$(inherited_limit); then
                 echo "[ERROR] The limit $HOSTNAME was under could not be read; it does not join $MCP_NAME without it"
                 exit 1
               fi
-              INHERITED=$LIMITS
+              INHERITED=""
+              INHERITED_PERCENT=""
+              for LIMIT in $LIMITS; do
+                case "$LIMIT" in
+                  *%)
+                    INHERITED_PERCENT=${LIMIT%?}
+                    # A leading zero would make it an octal number to the shell.
+                    while [ "${INHERITED_PERCENT#0}" != "$INHERITED_PERCENT" ] && [ "$INHERITED_PERCENT" != 0 ]; do
+                      INHERITED_PERCENT=${INHERITED_PERCENT#0}
+                    done ;;
+                  *) INHERITED=$LIMIT ;;
+                esac
+              done
               MAX_UNAVAILABLE={{ MCP_MAX_UNAVAILABLE }}
               if [ -n "$INHERITED" ] && [ "$INHERITED" -lt "$MAX_UNAVAILABLE" ]; then
                 echo "[INFO] The host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
                 MAX_UNAVAILABLE=$INHERITED
+              fi
+              # A pool created here has no machines yet, and a share of none
+              # is one worker.
+              if [ -n "$INHERITED_PERCENT" ]; then
+                echo "[INFO] The host's pool let $INHERITED_PERCENT% of its machines go at once; $MCP_NAME takes one worker at a time until activation counts its own"
+                MAX_UNAVAILABLE=1
               fi
 
               # ---- MachineConfigPool ----------------------------------------
@@ -242,6 +287,7 @@ spec:
                 annotations:
                   # Empty when the pool the hosts came from stated no limit.
                   {{ STORAGE_MCO.inherited_limit_annotation }}: "$INHERITED"
+                  {{ STORAGE_MCO.inherited_percent_annotation }}: "$INHERITED_PERCENT"
               spec:
                 machineConfigSelector:
                   matchExpressions:

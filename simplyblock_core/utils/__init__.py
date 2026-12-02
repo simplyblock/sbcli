@@ -1096,6 +1096,10 @@ class StorageMcoNames(NamedTuple):
     master_kubelet_config_pattern: str
     # On the pool: how many workers the pool they came from let go at once.
     inherited_limit_annotation: str
+    # On the pool: the share of its machines, in percent, that the pool they
+    # came from let go at once. Kept beside the number, never resolved into it:
+    # a percentage is a share of the pool it is stated on.
+    inherited_percent_annotation: str
 
 
 def storage_mco_names(cluster_id: str) -> StorageMcoNames:
@@ -1115,6 +1119,7 @@ def storage_mco_names(cluster_id: str) -> StorageMcoNames:
         master_kubelet_config=f"storage-kubelet-{short_id}-master",
         master_kubelet_config_pattern="^storage-kubelet-.*-master$",
         inherited_limit_annotation="storage.simplyblock.io/inherited-max-unavailable",
+        inherited_percent_annotation="storage.simplyblock.io/inherited-max-unavailable-percent",
     )
 
 
@@ -4411,6 +4416,12 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
     to it, so deploying the storage does not lift a limit the workers were
     already under. A pool that inherited nothing takes the value as asked.
 
+    A limit stated as a percentage is recorded as one, apart from the number.
+    On a MachineConfigPool a percentage is a share of that pool's machines, so
+    here it is a share of the storage pool's, worked out now, when the pool
+    has them: rounded down as OpenShift rounds it, and one at the least.
+    Machines that cannot be counted are none, which is one worker at a time.
+
     The pool is read for that limit before it is written, and a pool that
     cannot be read is not written: without the limit a value could lift it,
     and nothing else keeps to it. The pool then stays as the Job created it,
@@ -4450,6 +4461,16 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
             logger.info(f"MachineConfigPool {mcp_name} inherited maxUnavailable={inherited}; "
                         f"narrowing {value} to it")
             value = int(inherited)
+        percent = str(annotations.get(names.inherited_percent_annotation) or "")
+        if percent.isdigit():
+            machines = ((pool or {}).get("status") or {}).get("machineCount")
+            if not isinstance(machines, int) or isinstance(machines, bool):
+                machines = 0
+            share = max(int(percent) * machines // 100, 1)
+            if share < value:
+                logger.info(f"MachineConfigPool {mcp_name} inherited maxUnavailable={percent}%, "
+                            f"{share} of its {machines} machine(s); narrowing {value} to it")
+                value = share
         api.patch_cluster_custom_object(
             group="machineconfiguration.openshift.io",
             version="v1",

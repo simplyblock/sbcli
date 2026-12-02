@@ -107,13 +107,18 @@ class TestInheritedLimit(_InheritedLimit):
         """One somebody wrote down is a decision, unlike the default of one."""
         self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="1"), "1")
 
-    def test_a_percentage_is_of_the_pool_it_was_stated_on(self):
+    def test_a_percentage_is_handed_on_as_stated(self):
         value = self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="10%", machines="40")
-        self.assertEqual(value, "4")
+        self.assertEqual(value, "10%")
 
-    def test_a_percentage_is_never_below_one(self):
-        value = self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="10%", machines="4")
-        self.assertEqual(value, "1")
+    def test_a_percentage_does_not_depend_on_how_many_machines_are_left(self):
+        """Twelve workers under 25%. Resolved by each host's Job against the
+        machines its pool still had, the first host was under 3 and a host
+        that left when four remained under 1, and the pool kept the lower:
+        what it recorded depended on the order the hosts joined in."""
+        first = self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="25%", machines="12")
+        late = self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="25%", machines="4")
+        self.assertEqual((first, late), ("25%", "25%"))
 
     def test_the_limit_is_read_from_the_pool_the_host_is_in(self):
         """A host of a custom pool is under that pool's limit, whatever the
@@ -138,6 +143,8 @@ class TestInheritedLimit(_InheritedLimit):
     def test_a_value_nobody_can_read_as_a_number_is_one_at_a_time(self):
         self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="many"), "1")
         self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="0"), "1")
+        self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="some%"), "1")
+        self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="%"), "1")
 
 
 @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
@@ -203,9 +210,10 @@ class TestAHostOfAnEarlierDeployment(_InheritedLimit):
     def setUp(self):
         self.expected_pool = self.EARLIER
 
-    def _record(self, value):
+    def _record(self, value, percent=""):
         return ('{"machineconfiguration.openshift.io/x":"y",'
-                f'"{NAMES.inherited_limit_annotation}":"{value}"' '}')
+                f'"{NAMES.inherited_limit_annotation}":"{value}",'
+                f'"{NAMES.inherited_percent_annotation}":"{percent}"' '}')
 
     def _from_earlier(self, **kwargs):
         kwargs.setdefault("stated", "3")
@@ -213,6 +221,16 @@ class TestAHostOfAnEarlierDeployment(_InheritedLimit):
 
     def test_the_limit_the_earlier_pool_recorded_is_handed_on(self):
         self.assertEqual(self._from_earlier(annotations=self._record("5")), "5")
+
+    def test_the_percentage_the_earlier_pool_recorded_is_handed_on(self):
+        self.assertEqual(self._from_earlier(annotations=self._record("", "25")), "25%")
+
+    def test_an_earlier_pool_hands_on_both_kinds_of_limit(self):
+        """Its hosts came from a pool under a number and a pool under a
+        percentage, and neither can be told to be the stricter before the
+        new pool has its machines."""
+        value = self._from_earlier(annotations=self._record("5", "25"))
+        self.assertEqual(value.split(), ["5", "25%"])
 
     def test_an_earlier_pool_that_inherited_nothing_hands_nothing_on(self):
         """Its own maxUnavailable of 3 is not a limit anybody stated."""
@@ -256,7 +274,7 @@ kubectl() {
     get)
       n=$(cat "$STATE/fail_get")
       if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STATE/fail_get"; return 1; fi
-      printf '%s|%s|%s' "$(cat "$STATE/version")" "$(cat "$STATE/max")" "$(cat "$STATE/annotations")" ;;
+      printf '%s|%s|%s|%s' "$(cat "$STATE/version")" "$(cat "$STATE/max")" "$(cat "$STATE/machines")" "$(cat "$STATE/annotations")" ;;
     patch)
       for a in "$@"; do body=$a; done
       echo "$body" >> "$STATE/calls"
@@ -265,7 +283,8 @@ kubectl() {
       if [ -s "$STATE/race" ]; then
         # Another Job wrote between this one's read and its write.
         read -r their_record their_max < "$STATE/race"
-        printf '{"KEY":"%s"}' "$their_record" > "$STATE/annotations"
+        printf '{"KEY":"%s","PERCENT":"%s"}' "$their_record" "$(cat "$STATE/percent")" > "$STATE/annotations"
+        printf %s "$their_record" > "$STATE/record"
         printf %s "$their_max" > "$STATE/max"
         echo $(( $(cat "$STATE/version") + 1 )) > "$STATE/version"
         : > "$STATE/race"
@@ -273,8 +292,12 @@ kubectl() {
       sent=${body#*'"resourceVersion":"'}; sent=${sent%%'"'*}
       [ "$sent" = "$(cat "$STATE/version")" ] || { echo conflict >> "$STATE/calls"; return 1; }
       case "$body" in *'"KEY":"'*)
-        v=${body#*'"KEY":"'}; printf '{"KEY":"%s"}' "${v%%'"'*}" > "$STATE/annotations" ;;
+        v=${body#*'"KEY":"'}; printf %s "${v%%'"'*}" > "$STATE/record" ;;
       esac
+      case "$body" in *'"PERCENT":"'*)
+        v=${body#*'"PERCENT":"'}; printf %s "${v%%'"'*}" > "$STATE/percent" ;;
+      esac
+      printf '{"KEY":"%s","PERCENT":"%s"}' "$(cat "$STATE/record")" "$(cat "$STATE/percent")" > "$STATE/annotations"
       case "$body" in *'"maxUnavailable":'*)
         v=${body##*'"maxUnavailable":'}; printf %s "${v%%[!0-9]*}" > "$STATE/max" ;;
       esac
@@ -284,28 +307,33 @@ kubectl() {
 '''
 
     def _join(self, *, own, recorded, current="8", record_present=True,
-              fail_get=0, fail_patch=0, race="", check=True):
+              fail_get=0, fail_patch=0, race="", check=True,
+              own_percent="", recorded_percent="", machines=""):
         function = re.search(r"^keep_to_stricter_limit\(\) \{\n.*?^\}\n", _script(),
                              re.DOTALL | re.MULTILINE)
         self.assertIsNotNone(function, "the Job defines no keep_to_stricter_limit")
-        key = NAMES.inherited_limit_annotation
+        key, percent_key = NAMES.inherited_limit_annotation, NAMES.inherited_percent_annotation
         with tempfile.TemporaryDirectory() as state:
             files = {
-                "annotations": f'{{"{key}":"{recorded}"}}' if record_present else '{"some/other":"1"}',
+                "annotations": (f'{{"{key}":"{recorded}","{percent_key}":"{recorded_percent}"}}'
+                                if record_present else '{"some/other":"1"}'),
+                "record": recorded, "percent": recorded_percent, "machines": machines,
                 "max": current, "version": "7\n", "calls": "",
                 "fail_get": f"{fail_get}\n", "fail_patch": f"{fail_patch}\n",
                 "race": f"{race}\n" if race else "",
             }
             for name, content in files.items():
                 Path(state, name).write_text(content, newline="\n")
-            script = (f'set -e\nMCP_NAME={NAMES.pool}\nINHERITED={own}\n'
-                      f'{self.STUB.replace("KEY", key)}'
-                      f'{function.group(0)}keep_to_stricter_limit\n')
+            helper = re.search(r"^recorded\(\) \{\n.*?^\}\n", _script(), re.DOTALL | re.MULTILINE)
+            script = (f'set -e\nMCP_NAME={NAMES.pool}\nINHERITED={own}\nINHERITED_PERCENT={own_percent}\n'
+                      f'{self.STUB.replace("PERCENT", percent_key).replace("KEY", key)}'
+                      f'{helper.group(0)}{function.group(0)}keep_to_stricter_limit\n')
             result = subprocess.run(
                 ["sh", "-c", script], capture_output=True, text=True, check=check,
                 env={"PATH": os.environ["PATH"], "STATE": state.replace("\\", "/")})
             annotations = Path(state, "annotations").read_text()
             record = annotations.split(f'"{key}":"')[-1].split('"')[0] if key in annotations else None
+            self.percent = Path(state, "percent").read_text()
             return record, Path(state, "max").read_text(), Path(state, "calls").read_text(), result
 
     def test_a_stricter_limit_lowers_the_record_and_the_pool(self):
@@ -370,6 +398,42 @@ kubectl() {
         self.assertIn("[ERROR]", result.stdout)
         self.assertEqual((record, current), ("5", "5"))
 
+    # ---- A host under a percentage ------------------------------------
+
+    def test_a_stricter_percentage_lowers_the_recorded_percentage(self):
+        record, _, _, _ = self._join(own="", own_percent="25", recorded="", recorded_percent="50",
+                                     current="1")
+        self.assertEqual((record, self.percent), ("", "25"))
+
+    def test_a_looser_percentage_changes_nothing(self):
+        record, current, calls, _ = self._join(own="", own_percent="50", recorded="", recorded_percent="25",
+                                               current="1", machines="12")
+        self.assertEqual((record, self.percent, current, calls), ("", "25", "1", ""))
+
+    def test_a_percentage_is_recorded_beside_a_number_not_instead_of_it(self):
+        """Which of 3 workers and 25% is the stricter depends on how many
+        machines the pool ends up with, so the pool keeps the strictest of
+        each kind and activation takes the lower of the two."""
+        record, _, _, _ = self._join(own="", own_percent="25", recorded="3", current="1")
+        self.assertEqual((record, self.percent), ("3", "25"))
+        record, _, _, _ = self._join(own="3", recorded="", recorded_percent="25", current="1")
+        self.assertEqual((record, self.percent), ("3", "25"))
+
+    def test_a_percentage_narrows_the_pool_to_its_share_of_the_machines_it_has(self):
+        self.assertEqual(self._join(own="", own_percent="25", recorded="", current="8", machines="12")[1], "3")
+        self.assertEqual(self._join(own="", own_percent="25", recorded="", current="2", machines="12")[1], "2")
+
+    def test_a_share_of_a_pool_with_few_machines_is_one(self):
+        """Never zero, and a count that could not be read is no machines."""
+        self.assertEqual(self._join(own="", own_percent="25", recorded="", current="8", machines="2")[1], "1")
+        self.assertEqual(self._join(own="", own_percent="25", recorded="", current="8", machines="")[1], "1")
+
+    def test_the_stricter_of_a_hosts_number_and_percentage_narrows_the_pool(self):
+        current = self._join(own="2", own_percent="50", recorded="", current="8", machines="12")[1]
+        self.assertEqual(current, "2")
+        current = self._join(own="5", own_percent="25", recorded="", current="8", machines="12")[1]
+        self.assertEqual(current, "3")
+
     def test_the_job_keeps_to_the_stricter_limit_when_the_pool_exists(self):
         script = _script()
         exists = script.index("*AlreadyExists*)")
@@ -380,6 +444,19 @@ class TestThePoolIsCreatedUnderTheInheritedLimit(unittest.TestCase):
 
     def test_the_pool_records_what_it_inherited(self):
         self.assertIn(f'{NAMES.inherited_limit_annotation}: "$INHERITED"', _script())
+        self.assertIn(f'{NAMES.inherited_percent_annotation}: "$INHERITED_PERCENT"', _script())
+
+    def test_a_percentage_is_never_resolved_against_the_pool_the_host_leaves(self):
+        """A percentage on a pool is a share of that pool's machines. The
+        pool the host leaves shrinks as its hosts move out, so the Job reads
+        no machine count from it."""
+        function = re.search(r"^inherited_limit\(\) \{\n.*?^\}\n", _script(), re.DOTALL | re.MULTILINE)
+        self.assertNotIn("machineCount", function.group(0))
+
+    def test_a_pool_created_under_a_percentage_takes_one_worker_at_a_time(self):
+        """It has no machines yet, and a share of none is one."""
+        script = _script(max_unavailable=8)
+        self.assertRegex(script, r'if \[ -n "\$INHERITED_PERCENT" \]; then\n(\s*echo .*\n)?\s*MAX_UNAVAILABLE=1\n')
 
     def test_the_bring_up_value_is_narrowed_to_it(self):
         script = _script(max_unavailable=8)
@@ -391,9 +468,11 @@ class TestThePoolIsCreatedUnderTheInheritedLimit(unittest.TestCase):
 class TestEveryLaterValueStaysUnderIt(unittest.TestCase):
     """set_storage_mcp_max_unavailable is the one writer after the pool exists."""
 
-    def _set(self, wanted, annotations):
+    def _set(self, wanted, annotations, machines=None):
         api = MagicMock()
-        api.get_cluster_custom_object.return_value = {"metadata": {"annotations": annotations}}
+        api.get_cluster_custom_object.return_value = {
+            "metadata": {"annotations": annotations},
+            "status": {} if machines is None else {"machineCount": machines}}
         with patch.object(utils, "load_kube_config_with_fallback"), \
                 patch.object(utils.client, "CustomObjectsApi", return_value=api):
             self.assertTrue(utils.set_storage_mcp_max_unavailable("cluster1", wanted))
@@ -445,6 +524,34 @@ class TestEveryLaterValueStaysUnderIt(unittest.TestCase):
 
     def test_a_narrower_value_is_kept(self):
         self.assertEqual(self._set(3, {NAMES.inherited_limit_annotation: "5"}), 3)
+
+    def test_a_percentage_is_a_share_of_the_storage_pools_own_machines(self):
+        """25% on a pool is a quarter of that pool, rounded down as OpenShift
+        rounds it. The storage pool has its machines by activation."""
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "25"}, machines=12), 3)
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "25"}, machines=9), 2)
+
+    def test_a_share_below_one_worker_is_one(self):
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "25"}, machines=3), 1)
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "0"}, machines=12), 1)
+
+    def test_a_share_of_machines_that_cannot_be_counted_is_one(self):
+        """No count is no ground to widen on."""
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "25"}), 1)
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "25"}, machines="many"), 1)
+
+    def test_a_wide_percentage_does_not_widen_the_value(self):
+        self.assertEqual(self._set(3, {NAMES.inherited_percent_annotation: "50"}, machines=12), 3)
+
+    def test_the_stricter_of_the_number_and_the_percentage_wins(self):
+        both = {NAMES.inherited_limit_annotation: "2", NAMES.inherited_percent_annotation: "50"}
+        self.assertEqual(self._set(10, both, machines=12), 2)
+        both = {NAMES.inherited_limit_annotation: "5", NAMES.inherited_percent_annotation: "25"}
+        self.assertEqual(self._set(10, both, machines=12), 3)
+
+    def test_a_percentage_record_that_is_not_a_number_hands_nothing_on(self):
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: "many"}, machines=12), 10)
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: ""}, machines=12), 10)
 
     def test_a_pool_that_inherited_nothing_takes_the_value(self):
         self.assertEqual(self._set(10, {NAMES.inherited_limit_annotation: ""}), 10)
