@@ -13,6 +13,7 @@ its first restart and came back on the second, seven minutes after the reboot.
 The kernel log showed the VFIO driver being loaded during the failed attempt.
 """
 import argparse
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -70,8 +71,9 @@ def test_an_upgrade_start_gets_the_drivers_too():
 
 
 def test_a_module_that_does_not_load_does_not_stop_the_agent():
-    """A host with the drivers built in, or without modprobe's module, still
-    starts: the bind is what reports a host that cannot take a device."""
+    """The agent starts whatever loading the modules answered: the bind is
+    what reports a host that cannot take a device. What "does not load" covers
+    is in the two tests below."""
     with patch.object(node_configure, "parse_arguments", return_value=_configure_args()), \
          patch.object(node_configure, "validate_arguments"), \
          patch.object(node_configure, "_is_pod_present_for_node", return_value=True), \
@@ -79,3 +81,24 @@ def test_a_module_that_does_not_load_does_not_stop_the_agent():
         with pytest.raises(SystemExit) as exit_info:
             node_configure.main()
     assert exit_info.value.code == 0
+
+
+def test_a_module_modprobe_cannot_load_is_answered_and_not_raised():
+    """Drivers built into the kernel, or a module the host does not have."""
+    failed = subprocess.CalledProcessError(1, ["modprobe", "uio_pci_generic"])
+    with patch.object(utils.subprocess, "run", side_effect=failed):
+        assert utils.load_kernel_module("uio_pci_generic") is False
+
+
+@pytest.mark.parametrize("error", [
+    FileNotFoundError(2, "No such file or directory", "modprobe"),
+    PermissionError(13, "Permission denied", "modprobe"),
+])
+def test_a_host_where_modprobe_cannot_be_run_is_answered_and_not_raised(error):
+    """No modprobe on the PATH is not a CalledProcessError: it used to leave
+    load_kernel_module as an exception, which now, with the load on every
+    start, would have ended the agent's start."""
+    with patch.object(utils.subprocess, "run", side_effect=error):
+        assert utils.load_kernel_module("vfio_pci") is False
+    with patch.object(utils.subprocess, "run", side_effect=error):
+        utils.load_spdk_pci_drivers()

@@ -4350,6 +4350,12 @@ def load_kernel_module(module):
     except subprocess.CalledProcessError as e:
         logger.warning(f"Failed to load {module} module: {e}")
         return False
+    except OSError as e:
+        # modprobe itself could not be run (not installed, not executable).
+        # Same answer as a module it could not load: callers go on, and the
+        # node agent calls this on every start.
+        logger.warning(f"Failed to load {module} module, modprobe could not be run: {e}")
+        return False
 
     # Ensure persistence across reboots
     try:

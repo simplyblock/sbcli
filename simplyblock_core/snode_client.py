@@ -23,6 +23,38 @@ class SNodeClientException(Exception):
         self.message = message
 
 
+# The most of an agent's stated error that an exception carries.
+STATED_ERROR_MAX_LEN = 500
+
+
+def _stated_error(response) -> str:
+    """The reason the node agent gave for refusing a request, "" when it gave
+    none.
+
+    The agent answers a request it refuses with its usual envelope and a
+    status of 400 or 500: `{"status": false, "error": "<reason>"}`
+    (simplyblock_web.utils.get_response_error). Without the reason a caller
+    can only report the status code, which says that the agent refused and
+    not why.
+
+    Only that `error` text is taken, and only when it is text. The body of any
+    other failed answer (the page of an unhandled exception, say) is not
+    quoted, and none is logged here: logging answers stays behind
+    Settings().log_response_bodies.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        # Not JSON (requests' JSONDecodeError is a ValueError): no envelope.
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if not isinstance(error, str):
+        return ""
+    return error.strip()[:STATED_ERROR_MAX_LEN]
+
+
 class SNodeClient:
 
     def __init__(self, host, timeout=300, retry=5, connect_retry=None, backoff_factor=1):
@@ -101,6 +133,9 @@ class SNodeClient:
                 return decoded_data, None
 
         if ret_code in [500, 400]:
+            stated = _stated_error(response)
+            if stated:
+                raise SNodeClientException(f"Invalid http status: {ret_code}: {stated}")
             raise SNodeClientException("Invalid http status: %s" % ret_code)
 
         if ret_code == 422:
