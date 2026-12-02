@@ -9,8 +9,16 @@ restart claim nobody refreshes.
 
 Operations started through ``start`` are known here, and ``lifespan`` makes the
 application wait for them before it stops, for as long as the pod is given
-(``SB_OPERATION_WAIT_SECONDS``; the pod's termination grace period has to cover
-it, or the kubelet ends the wait).
+(``SB_OPERATION_WAIT_SECONDS``). The wait starts when the server has finished
+with its open requests, which it is given ``SB_CONNECTION_DRAIN_SECONDS`` for.
+What stops the process for good has to leave room for both, or it ends the
+wait: the pod's termination grace period on Kubernetes (a preStop sleep of
+10 s, the drain of 10 s and the wait of 270 s end 290 s into its 300 s), the
+service's ``stop_grace_period`` on Docker Swarm.
+
+A core function that starts a thread for a route which answers 202 takes the
+way to start it from the route (``start=operations.start``, as
+``node_drain_steps`` does), so that thread is known here as well.
 
 The set is this process's own threads. Nothing about it has to agree with
 another replica: an operation is driven by the process that started it, and

@@ -114,6 +114,17 @@ class Settings(BaseSettings):
             ),
         ),
     ] = 270
+    connection_drain_seconds: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "How long a stopping API waits for its open requests before it cancels them. "
+                "The wait for the operations (operation_wait_seconds) starts when this is over, "
+                "so the pod's termination grace period has to cover both."
+            ),
+        ),
+    ] = 10
 
     @model_validator(mode="after")
     def validate_cluster_secret_auth(self) -> "Settings":

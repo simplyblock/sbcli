@@ -163,12 +163,9 @@ if 1 in _web_settings.api_versions:
         return RedirectResponse(url=redirect_url, status_code=308)
 
 
-def main() -> None:
-    """
-    Main entry point for running the FastAPI application.
-    """
+def server_config() -> Config:
     settings = Settings()
-    config: Config = uvicorn.Config(
+    return uvicorn.Config(
         app=app,
         host='0.0.0.0',
         port=int(os.environ.get('FLASK_PORT', 5000)),
@@ -180,8 +177,19 @@ def main() -> None:
         ssl_keyfile=settings.tls_key if settings.tls_serve else None,
         ssl_ca_certs=settings.tls_certificate_authority if settings.tls_client_auth != ssl.CERT_NONE else None,
         ssl_cert_reqs=settings.tls_client_auth,
+        # The server runs the lifespan shutdown, which is the wait for the
+        # operations, only after its open requests have ended, and without a
+        # timeout it waits for them for ever. When it is over the requests
+        # still open are cancelled and the lifespan shutdown runs.
+        timeout_graceful_shutdown=_web_settings.connection_drain_seconds,
     )
-    server: uvicorn.Server = uvicorn.Server(config)
+
+
+def main() -> None:
+    """
+    Main entry point for running the FastAPI application.
+    """
+    server: uvicorn.Server = uvicorn.Server(server_config())
     server.run()
 
 

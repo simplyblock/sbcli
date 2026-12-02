@@ -15,15 +15,18 @@ the claim of the node being restarted was last refreshed 8 seconds after the
 roll began, on every such worker).
 """
 import ast
+import re
 import threading
 import time
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from simplyblock_web import operations
+from simplyblock_web.settings import Settings as WebSettings
 
 API = Path(operations.__file__).parent / "api"
 
@@ -101,16 +104,243 @@ def test_the_application_is_built_with_that_lifespan():
     assert "lifespan=operations.lifespan(" in source
 
 
-def test_every_operation_the_api_answers_202_for_is_started_through_it():
-    """A thread started beside it is one the exit does not wait for."""
+def _api_sources() -> list[Path]:
+    # internal: the node agent's own threads, which belong to its host
+    return [path for path in sorted(API.rglob("*.py")) if "internal" not in path.parts]
+
+
+def _is_operations_start(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "start"
+            and isinstance(node.value, ast.Name) and node.value.id == "operations")
+
+
+def _answers_202(route: ast.FunctionDef) -> bool:
+    """A v2 route declares or builds ``status_code=202``; a v1 route returns
+    ``(body, 202)``."""
+    for node in ast.walk(route):
+        if isinstance(node, ast.keyword) and node.arg == "status_code" \
+                and isinstance(node.value, ast.Constant) and node.value.value == 202:
+            return True
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple) \
+                and isinstance(node.value.elts[-1], ast.Constant) and node.value.elts[-1].value == 202:
+            return True
+    return False
+
+
+def _starts_through_operations(route: ast.FunctionDef) -> bool:
+    """The route starts its operation with ``operations.start(...)``, or hands
+    ``start=operations.start`` to the core function that starts it."""
+    for node in ast.walk(route):
+        if not isinstance(node, ast.Call):
+            continue
+        if _is_operations_start(node.func):
+            return True
+        if any(kw.arg == "start" and _is_operations_start(kw.value) for kw in node.keywords):
+            return True
+    return False
+
+
+#: The routes that answer 202 and leave nothing running in this process: what
+#: they accepted is in the database when they answer, as a status, a record or
+#: a task a runner picks up. A route that is not here starts its operation
+#: through ``operations``. Read the core function a route calls, down to where
+#: it returns, before adding the route.
+NOTHING_LEFT_RUNNING = {
+    "v1/cluster.py:cluster_add_replication": "a write of the cluster record",
+    "v2/cluster/__init__.py:cluster_add_replication": "a write of the cluster record",
+    "v2/cluster/arbitration.py:override": "a write of the arbitration record",
+    "v2/cluster/arbitration.py:release_host_fence": "a write of the arbitration record",
+    "v2/cluster/backup.py:restore_backup": "the restore is a task",
+    "v2/cluster/consistency_group.py:replication_demote": "re-driven by the caller, one pass a call",
+    "v2/cluster/group_backup.py:delete_group_backup": "the delete is a task",
+    "v2/cluster/group_backup.py:restore_group_backup": "each member's restore is a task",
+    "v2/cluster/site.py:fence": "the fence is a task",
+    "v2/cluster/storage_node/__init__.py:mark_migrating_lvols": "a write of the node status",
+    "v2/cluster/storage_pool/volume/replication.py:commit": "the cutover is a task",
+    "v2/cluster/storage_pool/volume/replication.py:demote": "re-driven by the caller, one pass a call",
+}
+
+
+def test_the_api_starts_no_thread_of_its_own():
+    """A thread started beside ``operations`` is one the exit does not wait for."""
     bare = []
-    for path in sorted(API.rglob("*.py")):
-        if "internal" in path.parts:
-            continue  # the node agent's own threads, which belong to its host
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
+    for path in _api_sources():
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "attr", getattr(node.func, "id", ""))
                 if name == "Thread":
-                    bare.append(f"{path.relative_to(API)}:{node.lineno}")
+                    bare.append(f"{path.relative_to(API).as_posix()}:{node.lineno}")
     assert bare == []
+
+
+def test_every_operation_the_api_answers_202_for_is_started_through_it():
+    """Also when the thread is started in core: ``prepare-removal`` and
+    ``migrate-devices`` answered 202 for a device rebuild that
+    ``node_drain_steps`` ran on a daemon thread of its own, which no scan of
+    the API for ``Thread(`` could see."""
+    unaccounted, accounted = [], set()
+    for path in _api_sources():
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.FunctionDef) or not _answers_202(node):
+                continue
+            route = f"{path.relative_to(API).as_posix()}:{node.name}"
+            if _starts_through_operations(node):
+                continue
+            if route in NOTHING_LEFT_RUNNING:
+                accounted.add(route)
+            else:
+                unaccounted.append(route)
+    assert unaccounted == [], "these routes answer 202 for work nothing waits for at exit"
+    assert accounted == set(NOTHING_LEFT_RUNNING), "a route listed here is gone or starts an operation now"
+
+
+@pytest.mark.parametrize("route", ["prepare_removal", "migrate_devices"])
+def test_a_device_rebuild_the_api_started_is_finished_before_it_exits(route):
+    """The rebuild runs in core, on a thread the route never sees. Every
+    thread the request leaves behind has to be one the exit waits for."""
+    from simplyblock_core import storage_node_ops
+    from simplyblock_core.controllers import activation_gate, node_drain_steps
+    from simplyblock_core.models.storage_node import StorageNode
+    from simplyblock_web.api.v2.cluster import storage_node as routes
+
+    node = MagicMock(spec=StorageNode)
+    node.get_id.return_value = "node-1"
+    node.status = StorageNode.STATUS_ONLINE
+    node.nvme_devices = []
+    db = MagicMock()
+    db.get_storage_node_by_id.return_value = node
+    release, finished = threading.Event(), threading.Event()
+
+    def rebuild(_node):
+        release.wait(5)
+        finished.set()
+        return True
+
+    node_drain_steps._reset_for_test()
+    before = set(threading.enumerate())
+    with patch.object(node_drain_steps, "DBController", MagicMock(return_value=db)), \
+            patch.object(activation_gate, "site_activation_blocks", return_value=None), \
+            patch.multiple(storage_node_ops,
+                           check_removal_admission=MagicMock(return_value=(True, "")),
+                           set_node_status=MagicMock(),
+                           shutdown_storage_node=MagicMock(return_value=True),
+                           _fail_and_migrate_node_devices=rebuild):
+        try:
+            response = getattr(routes, route)(MagicMock(), node)
+            assert response.status_code == 202
+            left_behind = sorted(t.name for t in set(threading.enumerate()) - before if t.is_alive())
+            assert left_behind, "the rebuild is not running; nothing was tested"
+            assert left_behind == operations.in_flight(), \
+                "the request left a thread behind that the exit does not wait for"
+            threading.Timer(0.2, release.set).start()
+            assert operations.wait(5) == []
+            assert finished.is_set(), "the API stopped with a device rebuild still running"
+        finally:
+            release.set()
+            for thread in set(threading.enumerate()) - before:
+                thread.join(5)
+            node_drain_steps._reset_for_test()
+
+
+def test_open_connections_are_drained_for_a_bounded_time():
+    """The server waits for its open connections before it runs the lifespan
+    shutdown, for ever unless told otherwise. A request still open then
+    delays the wait for the operations past the end of the pod."""
+    from simplyblock_web import app as web_app
+
+    settings = WebSettings()
+    assert web_app.server_config().timeout_graceful_shutdown == settings.connection_drain_seconds
+
+
+def test_the_drain_is_set_from_the_environment(monkeypatch):
+    monkeypatch.setenv("SB_CONNECTION_DRAIN_SECONDS", "3")
+    assert WebSettings().connection_drain_seconds == 3
+
+
+#: What Kubernetes gives the pod (the operator sets it): a preStop sleep of
+#: 10 s before SIGTERM, then the drain and the wait, inside 300 s.
+POD_GRACE_SECONDS, PRE_STOP_SECONDS, MARGIN_SECONDS = 300, 10, 10
+
+
+def test_the_drain_and_the_wait_end_before_the_pod_does():
+    settings = WebSettings()
+    ends = PRE_STOP_SECONDS + settings.connection_drain_seconds + settings.operation_wait_seconds
+    assert ends <= POD_GRACE_SECONDS - MARGIN_SECONDS
+
+
+def test_the_wait_for_the_operations_starts_when_the_drain_is_over():
+    """A request still open when the drain ends is cancelled, and the lifespan
+    shutdown runs after it: the operation is waited for, not the request."""
+    import asyncio
+    import socket
+
+    import uvicorn
+
+    app = FastAPI(lifespan=operations.lifespan(wait_seconds=5))
+    request_open = threading.Event()
+
+    @app.get("/slow")
+    async def slow():
+        request_open.set()
+        await asyncio.sleep(30)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", timeout_graceful_shutdown=1))
+    serving = threading.Thread(target=server.run)
+    serving.start()
+    release, finished = threading.Event(), threading.Event()
+
+    def restart():
+        release.wait(10)
+        finished.set()
+
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            client.sendall(b"GET /slow HTTP/1.1\r\nHost: test\r\n\r\n")
+            assert request_open.wait(5)
+            operations.start(restart, name="restart node-1")
+            began = time.monotonic()
+            server.should_exit = True
+            threading.Timer(2, release.set).start()
+            serving.join(15)
+            assert not serving.is_alive(), "the server is still draining a request that does not end"
+            assert finished.is_set(), "the server stopped with a node's restart still running"
+            assert time.monotonic() - began < 10
+    finally:
+        release.set()
+        server.should_exit = True
+        serving.join(15)
+
+
+def _seconds(duration: str) -> float:
+    return float(duration[:-1]) * {"s": 1, "m": 60, "h": 3600}[duration[-1]]
+
+
+def test_docker_swarm_gives_the_api_the_time_it_waits():
+    """Swarm sends SIGKILL 10 s after SIGTERM unless the service says
+    otherwise, which ends the wait long before the operations do."""
+    import yaml
+
+    from simplyblock_core import scripts
+
+    stack = yaml.safe_load((Path(scripts.__file__).parent / "docker-compose-swarm.yml").read_text(encoding="utf-8"))
+    settings = WebSettings()
+    grace = _seconds(stack["services"]["WebAppAPI"].get("stop_grace_period", "10s"))
+    assert grace >= settings.connection_drain_seconds + settings.operation_wait_seconds + MARGIN_SECONDS
+
+
+def test_the_api_services_added_to_a_swarm_later_are_given_it_too():
+    script = (API.parents[1] / "scripts" / "add_missing_wep_services.sh").read_text(encoding="utf-8")
+    grace = re.search(r"--stop-grace-period[ =](\S+)", script)
+    assert grace, "app_WebAppAPI2..5 are created with Swarm's 10 s"
+    settings = WebSettings()
+    assert _seconds(grace.group(1)) >= \
+        settings.connection_drain_seconds + settings.operation_wait_seconds + MARGIN_SECONDS

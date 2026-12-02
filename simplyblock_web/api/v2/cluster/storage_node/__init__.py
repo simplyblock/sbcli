@@ -401,7 +401,10 @@ def prepare_removal(cluster: Cluster, storage_node: StorageNode, force_remove: b
     A refused admission is a 400 and changes nothing. From pending_removal on
     there is no way back; re-POSTing is a no-op while the step runs.
     """
-    node_drain_steps.prepare_node_for_removal(storage_node.get_id(), force_remove=force_remove)
+    # The rebuild runs on a thread of this process: started through
+    # operations, so the API finishes it before it exits.
+    node_drain_steps.prepare_node_for_removal(
+        storage_node.get_id(), force_remove=force_remove, start=operations.start)
     return Response(status_code=202)
 
 
@@ -428,7 +431,7 @@ def migrate_devices(cluster: Cluster, storage_node: StorageNode) -> Response:
     so a caller that restarts and re-POSTs does not restart the work it is
     waiting for.
     """
-    node_drain_steps.start_device_decommission(storage_node.get_id())
+    node_drain_steps.start_device_decommission(storage_node.get_id(), start=operations.start)
     return Response(status_code=202)
 
 
