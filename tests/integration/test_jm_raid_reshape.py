@@ -849,11 +849,12 @@ def test_a_migrated_out_device_queues_the_rebuild_before_the_nodes_are_told(env)
     """Review, 2026-12-02: the rebuild was queued after the other nodes were
     told about the device, from a hook that runs once. A node that did not
     answer left the device migrated out and the raid never rebuilt."""
+    env.set_device(0, 1, NVMeDevice.STATUS_FAILED)
     for rpc in env.rpcs.values():
         rpc.mock.distr_replace_id_in_map_prob.side_effect = RPCException("timed out")
 
     with pytest.raises(RPCException):
-        device_controller.device_set_failed_and_migrated(_device_id(0, 1))
+        device_controller.device_set_failed_and_migrated(_device_id(1, 1))
 
     assert len(env.reshape_tasks(0)) == 1
 
