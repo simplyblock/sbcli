@@ -50,8 +50,57 @@ class TestStoragePoolMaxUnavailable(unittest.TestCase):
 
     def test_a_fault_tolerance_of_two_affords_the_two_largest_domains(self):
         cluster = _cluster(ndcs=2, npcs=2, tolerance=2)
-        value = cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 2, 4, 2))
+        value = cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 2, 4, 2, 1, 1))
         self.assertEqual(value, 7)
+
+    def test_one_plus_one_on_three_racks_affords_a_rack(self):
+        """Two racks stay up, and two failure domains are what 1+1 needs."""
+        value = cluster_ops.storage_pool_max_unavailable(_cluster(), _racks(3, 3, 3))
+        self.assertEqual(value, 3)
+
+    def test_as_many_domains_as_a_stripe_has_chunks_keep_the_fault_tolerance(self):
+        """The control plane refuses a planned shutdown that leaves fewer
+        failure domains online than a stripe has chunks (floors.py, floor 3).
+        With exactly that many domains the last worker of a rack is refused,
+        so a pool the size of a rack only lets OpenShift cordon a worker that
+        then waits, cordoned, for one of its rack to come back."""
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), _racks(3, 3)), 1)
+        cluster = _cluster(ndcs=2, npcs=2, tolerance=2)
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 2, 4, 2)), 2)
+
+    def test_the_domains_it_affords_must_all_be_spare(self):
+        """Five racks under 2+2 with a fault tolerance of two: the two racks
+        the pool would be sized by leave three, one short of a stripe."""
+        cluster = _cluster(ndcs=2, npcs=2, tolerance=2)
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 2, 4, 2, 1)), 2)
+
+    def test_every_rack_the_pool_is_sized_by_can_be_shut_down_whole(self):
+        """The sizing and the shutdown guard must agree: with the other
+        workers of the domains the pool was sized by offline, the last of
+        them passes the failure-domain floor exactly when the pool is sized
+        by domain."""
+        from simplyblock_core import floors
+        layouts = (
+            (_cluster(), _racks(3, 3, 3)),
+            (_cluster(), _racks(3, 3)),
+            (_cluster(ndcs=2, npcs=1), _racks(2, 2, 2)),
+            (_cluster(ndcs=2, npcs=1), _racks(2, 2, 2, 2)),
+            (_cluster(ndcs=2, npcs=2, tolerance=2), _racks(2, 2, 2, 2, 2)),
+            (_cluster(ndcs=2, npcs=2, tolerance=2), _racks(2, 2, 2, 2, 2, 2)),
+        )
+        for cluster, nodes in layouts:
+            for index, node in enumerate(nodes):
+                node.uuid = f"node-{index}"
+            tolerance = cluster.max_fault_tolerance
+            by_domain = cluster_ops.storage_pool_max_unavailable(cluster, nodes) > tolerance
+            taken = sorted({n.failure_domain for n in nodes})[:tolerance]
+            last = next(n for n in nodes if n.failure_domain in taken)
+            online = [n for n in nodes if n.failure_domain not in taken or n is last]
+            refused = [v for v in floors.evaluate(cluster, nodes, exclude_node_id=last.get_id(),
+                                                  online_nodes=online)
+                       if v.startswith("failure domains")]
+            self.assertEqual(by_domain, not refused,
+                             (cluster.distr_ndcs, cluster.distr_npcs, len(nodes), refused))
 
     def test_a_cluster_outside_failure_domain_mode_keeps_its_fault_tolerance(self):
         value = cluster_ops.storage_pool_max_unavailable(
@@ -114,13 +163,13 @@ class TestAClusterSpreadOverSites(unittest.TestCase):
     def test_a_sync_replication_cluster_is_counted_in_workers(self):
         cluster = _cluster()
         cluster.sync_replication = True
-        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3)), 1)
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3, 3)), 1)
 
     def test_a_stretched_control_plane_is_counted_in_workers(self):
         """Whatever its node records say: the flag is the cluster's own word."""
         cluster = _cluster()
         cluster.stretched_control_plane = True
-        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3)), 1)
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3, 3)), 1)
 
     def test_a_site_on_a_removed_node_does_not_count(self):
         nodes = _racks(3, 3, 3)
@@ -129,7 +178,7 @@ class TestAClusterSpreadOverSites(unittest.TestCase):
         self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), [*nodes, gone]), 3)
 
     def test_nodes_that_carry_a_site_are_counted_in_workers(self):
-        nodes = _racks(3, 3)
+        nodes = _racks(3, 3, 3)
         for node in nodes:
             node.site = "site-a" if node.failure_domain == 0 else "site-b"
         self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), nodes), 1)

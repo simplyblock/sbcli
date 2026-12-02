@@ -1635,7 +1635,11 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
         domains as a stripe has chunks, a domain holds one chunk of a stripe at
         most. A whole domain down then costs a stripe what one node down costs
         it, so the pool may take the workers of the ``max_fault_tolerance``
-        largest domains.
+        largest domains, provided the domains left are still as many as the
+        failure-domain floor asks for (``floors``, floor 3). A planned
+        shutdown that leaves fewer online is refused, so without spare
+        domains the last worker of a domain would only sit cordoned until
+        another of its domain came back.
       * Everywhere else a unit is a worker, and the answer is the fault
         tolerance. That includes a cluster spread over sites, sync replication
         or a stretched control plane, where a failure domain is a site.
@@ -1666,7 +1670,10 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
         workers_by_domain: dict[int, set] = {}
         for node in nodes:
             workers_by_domain.setdefault(node.failure_domain, set()).add(node.mgmt_ip)
-        if len(workers_by_domain) >= chunks:
+        # The same number the shutdown guard holds a planned shutdown to
+        # (check_node_shutdown_preconditions -> floors.evaluate).
+        domain_floor = floors.cluster_floors(cluster, True).failure_domains or chunks
+        if len(workers_by_domain) - tolerance >= max(chunks, domain_floor):
             sizes = sorted((len(workers) for workers in workers_by_domain.values()), reverse=True)
             limit = sum(sizes[:tolerance])
 
