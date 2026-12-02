@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -4336,44 +4337,28 @@ def render_and_deploy_alerting_configs(alert_config: dict[str, Any] | None, cont
 HOST_MODULES_LOAD_DIR = "/host/etc/modules-load.d"
 
 
-def load_kernel_module(module):
+def load_kernel_module(module) -> None:
     """
     Loads a kernel module using modprobe and ensures it is persistent across
     reboots by creating a module file in modules-load.d/<module>.conf — on the
     HOST when running inside the k8s agent (via the HOST_MODULES_LOAD_DIR
     hostPath mount), otherwise locally.
+
+    Raises ``subprocess.CalledProcessError`` when modprobe does not load the
+    module (built into the kernel, or not on the host), and ``OSError`` when
+    modprobe cannot be run at all or the module file cannot be written.
     """
-    try:
-        # Attempt to load the module immediately
-        subprocess.run(["modprobe", module], check=True)
-        logger.info(f"{module} module loaded successfully.")
-    except subprocess.CalledProcessError as e:
-        logger.warning(f"Failed to load {module} module: {e}")
-        return False
-    except OSError as e:
-        # modprobe itself could not be run (not installed, not executable).
-        # Same answer as a module it could not load: callers go on, and the
-        # node agent calls this on every start.
-        logger.warning(f"Failed to load {module} module, modprobe could not be run: {e}")
-        return False
+    subprocess.check_call(["modprobe", module])
+    logger.info(f"{module} module loaded successfully.")
 
     # Ensure persistence across reboots
-    try:
-        if os.path.isdir(HOST_MODULES_LOAD_DIR):
-            target_dir = HOST_MODULES_LOAD_DIR
-        else:
-            target_dir = "/etc/modules-load.d"
-            os.makedirs(target_dir, exist_ok=True)
-        path = f"{target_dir}/{module}.conf"
-
-        with open(path, "w") as f:
-            f.write(f"{module}\n")
-
-        logger.info(f"Created persistent module config: {path}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to create module load file for {module}: {e}")
-        return False
+    target_dir = Path(HOST_MODULES_LOAD_DIR)
+    if not target_dir.is_dir():
+        target_dir = Path("/etc/modules-load.d")
+        target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / f"{module}.conf"
+    path.write_text(f"{module}\n")
+    logger.info(f"Created persistent module config: {path}")
 
 
 def load_spdk_pci_drivers() -> None:
@@ -4385,9 +4370,16 @@ def load_spdk_pci_drivers() -> None:
     configuration and loses its modules. Elsewhere it runs with
     `sn configure`. lblk hosts do not need them, their devices stay on the
     kernel driver.
+
+    A module that does not load is logged and the next one is tried: the
+    caller goes on either way, and the bind is what reports a host that cannot
+    take a device.
     """
-    load_kernel_module("vfio_pci")
-    load_kernel_module("uio_pci_generic")
+    for module in ("vfio_pci", "uio_pci_generic"):
+        try:
+            load_kernel_module(module)
+        except (OSError, subprocess.CalledProcessError) as e:
+            logger.warning(f"Failed to load {module} module persistently: {e}")
 
 
 def load_kube_config_with_fallback():

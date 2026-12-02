@@ -71,34 +71,53 @@ def test_an_upgrade_start_gets_the_drivers_too():
 
 
 def test_a_module_that_does_not_load_does_not_stop_the_agent():
-    """The agent starts whatever loading the modules answered: the bind is
-    what reports a host that cannot take a device. What "does not load" covers
-    is in the two tests below."""
+    """The agent starts whether or not the modules load: the bind is what
+    reports a host that cannot take a device. What "does not load" covers is
+    in the tests below."""
+    failed = subprocess.CalledProcessError(1, ["modprobe", "vfio_pci"])
     with patch.object(node_configure, "parse_arguments", return_value=_configure_args()), \
          patch.object(node_configure, "validate_arguments"), \
          patch.object(node_configure, "_is_pod_present_for_node", return_value=True), \
-         patch.object(utils, "load_kernel_module", return_value=False):
+         patch.object(utils, "load_kernel_module", side_effect=failed):
         with pytest.raises(SystemExit) as exit_info:
             node_configure.main()
     assert exit_info.value.code == 0
 
 
-def test_a_module_modprobe_cannot_load_is_answered_and_not_raised():
+def test_a_module_modprobe_cannot_load_is_raised_by_the_loader():
     """Drivers built into the kernel, or a module the host does not have."""
     failed = subprocess.CalledProcessError(1, ["modprobe", "uio_pci_generic"])
-    with patch.object(utils.subprocess, "run", side_effect=failed):
-        assert utils.load_kernel_module("uio_pci_generic") is False
+    with patch.object(utils.subprocess, "check_call", side_effect=failed):
+        with pytest.raises(subprocess.CalledProcessError):
+            utils.load_kernel_module("uio_pci_generic")
 
 
 @pytest.mark.parametrize("error", [
     FileNotFoundError(2, "No such file or directory", "modprobe"),
     PermissionError(13, "Permission denied", "modprobe"),
 ])
-def test_a_host_where_modprobe_cannot_be_run_is_answered_and_not_raised(error):
-    """No modprobe on the PATH is not a CalledProcessError: it used to leave
-    load_kernel_module as an exception, which now, with the load on every
-    start, would have ended the agent's start."""
-    with patch.object(utils.subprocess, "run", side_effect=error):
-        assert utils.load_kernel_module("vfio_pci") is False
-    with patch.object(utils.subprocess, "run", side_effect=error):
+def test_a_host_where_modprobe_cannot_be_run_does_not_end_the_load(error):
+    """No modprobe on the PATH is not a CalledProcessError. The loader raises
+    either, and loading the SPDK drivers, which the agent does on every start,
+    ignores both and says so."""
+    with patch.object(utils.subprocess, "check_call", side_effect=error):
+        with pytest.raises(OSError):
+            utils.load_kernel_module("vfio_pci")
+    with patch.object(utils.subprocess, "check_call", side_effect=error):
         utils.load_spdk_pci_drivers()
+
+
+def test_a_module_that_does_not_load_is_logged_and_the_next_one_is_tried(caplog):
+    failed = subprocess.CalledProcessError(1, ["modprobe", "vfio_pci"])
+    with patch.object(utils, "load_kernel_module", side_effect=[failed, None]) as loaded, \
+         caplog.at_level("WARNING"):
+        utils.load_spdk_pci_drivers()
+    assert [call.args[0] for call in loaded.call_args_list] == ["vfio_pci", "uio_pci_generic"]
+    assert "Failed to load vfio_pci module persistently" in caplog.text
+
+
+def test_a_loaded_module_is_written_where_the_host_loads_modules_from(tmp_path):
+    with patch.object(utils.subprocess, "check_call"), \
+         patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path)):
+        utils.load_kernel_module("vfio_pci")
+    assert (tmp_path / "vfio_pci.conf").read_text() == "vfio_pci\n"
