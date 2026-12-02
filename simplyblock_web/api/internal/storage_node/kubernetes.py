@@ -144,10 +144,39 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
     """Whether the node runs its pool's render with the CPU-topology settings,
     and MCO is done with it.
 
-    The storage pool's status render is its target: the job joins a host only
-    once that render is complete. Its hash, not its full name, is compared, so
-    a node under a previous cluster's pool with byte-identical config passes
-    without a pool migration or reboot.
+    A storage pool's node has converged when MCO has nothing left to do to it
+    and what it runs is a render of its pool. MCO has nothing left when the
+    node is uncordoned, its state is Done, and its desired render is the one it
+    runs: a node MCO has just picked for an update still says Done for a moment
+    with the new render already desired, and SPDK started then is drained
+    seconds later.
+
+    A render of its pool is any render named after the pool, or one with the
+    hash of the pool's spec or status render. The pool object names only two
+    renders, and neither is the test of an individual node. Its status keeps
+    naming the render the rollout started from until the last node has
+    updated, so a node that has already updated matches the spec, a node
+    waiting for its turn matches the status, and a node updated to a render
+    the spec has since moved on from matches neither while still running a
+    render of this pool. A gate on the status alone held the SPDK pod of every
+    updated node until the whole pool had finished, while the rollout itself
+    waited for those nodes' storage to come back (OpenShift 4.20 to 4.22,
+    2026-11-30: the first worker of six never restarted).
+
+    The hash, not the full name, is what is compared with the pool's two
+    renders, so a node under a previous cluster's pool with byte-identical
+    config passes without a pool migration or reboot. A host that has only
+    just been joined runs its previous pool's render, which is neither, and
+    waits.
+
+    What this does not establish is that the render carries the kubelet's CPU
+    settings: the pool lists the sources of its spec and status renders only,
+    and a storage pool's first render can pre-date its KubeletConfig. The job
+    waits for the spec render to carry the settings before it joins a host, but
+    only for five minutes, and then joins it anyway; and a host that was away
+    while its pool moved on is Done on a render of the pool nobody can vouch
+    for. So the gate that calls this also asks the node's kubelet what it runs
+    with (_kubelet_pins_cpus), which is the question itself and not a name.
 
     The master pool is shared with the control plane and rolls one master at a
     time. Its status names the old render until every master has rebooted, and
@@ -164,21 +193,56 @@ def _converged_on_pool(pool_name, mcp, node_annotations, unschedulable, kubelet_
     annotations = node_annotations or {}
     if annotations.get("machineconfiguration.openshift.io/state") != "Done":
         return False
+    spec_render = (mcp.get("spec", {}) or {}).get("configuration", {}) or {}
+    status_render = (mcp.get("status", {}) or {}).get("configuration", {}) or {}
+    current_name = annotations.get("machineconfiguration.openshift.io/currentConfig") or ""
+    current = _cfg_hash(current_name)
+    if not current:
+        return False
+    # In either pool: a node MCO has picked says Done for a moment with the
+    # next render already desired. A node that reports no desired render at all
+    # gives nothing to compare, and is judged on what it runs.
+    desired = _cfg_hash(annotations.get("machineconfiguration.openshift.io/desiredConfig"))
+    if desired and desired != current:
+        return False
     if pool_name == "master":
-        configuration = (mcp.get("spec", {}) or {}).get("configuration", {}) or {}
-        sources = {s.get("name", "") for s in configuration.get("source", []) or []}
+        sources = {s.get("name", "") for s in spec_render.get("source", []) or []}
         if not sources & set(kubelet_configs):
             return False
-    else:
-        configuration = (mcp.get("status", {}) or {}).get("configuration", {}) or {}
-    target = configuration.get("name")
-    current = annotations.get("machineconfiguration.openshift.io/currentConfig")
-    return bool(target and _cfg_hash(current) and _cfg_hash(current) == _cfg_hash(target))
+        return current == _cfg_hash(spec_render.get("name"))
+    if current_name.startswith(f"rendered-{pool_name}-"):
+        return True
+    return current in {_cfg_hash(name) for name in (status_render.get("name"), spec_render.get("name")) if name}
+
+
+# What the KubeletConfig of oc_storage_cpu_topology.yaml.j2 gives a kubelet and
+# SPDK's pinning needs. Not _KUBELET_TOPOLOGY: that is what the Talos patch
+# sets, with topologyManagerScope "pod", and OpenShift's kubelet keeps the
+# default scope. The reserved CPU set is left out on purpose: on the master
+# pool it is whatever the KubeletConfig already there reserves, which the job
+# checks where it can say so.
+_OPENSHIFT_KUBELET_TOPOLOGY = {
+    "cpuManagerPolicy": "static",
+    "topologyManagerPolicy": "single-numa-node",
+}
+
+
+def _kubelet_pins_cpus(cfg):
+    """Whether the kubelet configuration ``cfg`` (see _read_kubelet_config)
+    runs with the CPU-topology settings an OpenShift node gets from its pool."""
+    return all(str(cfg.get(k, "")) == v for k, v in _OPENSHIFT_KUBELET_TOPOLOGY.items())
+
 
 def _wait_converged_on_pool(co, core_v1, node_name, cluster_id, wait=None, attempts=240):
     """Wait for the node to run its pool's render with the CPU-topology
     settings; False when it does not within the attempts, ~40 minutes at the
     default 10 s, since reboots queue under the pool's maxUnavailable.
+
+    Running a render of the pool is read from MCO's annotations
+    (_converged_on_pool), and the settings from the kubelet itself: a render of
+    the pool can pre-date the pool's KubeletConfig. A kubelet that cannot be
+    asked (no ``nodes/proxy get``, or an answer that is not its configuration)
+    does not hold the node: the annotations are then all there is.
 
     A pool that does not exist leaves nothing to gate on, which should not
     happen once the job ensures membership; the wait then degrades to the node
@@ -204,6 +268,13 @@ def _wait_converged_on_pool(co, core_v1, node_name, cluster_id, wait=None, attem
         ann = node_obj.metadata.annotations or {}
         cur = ann.get("machineconfiguration.openshift.io/currentConfig")
         if _converged_on_pool(mcp_name, mcp, ann, node_obj.spec.unschedulable, kubelet_configs):
+            kubelet = _read_kubelet_config(core_v1, node_name)
+            if kubelet is not None and not _kubelet_pins_cpus(kubelet):
+                running = {k: kubelet.get(k) for k in _OPENSHIFT_KUBELET_TOPOLOGY}
+                logger.info(f"Node '{node_name}' runs a render of MCP '{mcp_name}' (cur={cur}) whose kubelet "
+                            f"does not have the CPU-topology settings yet (kubelet={running}, "
+                            f"want={_OPENSHIFT_KUBELET_TOPOLOGY}) — waiting for the render that carries them")
+                return False
             logger.info(f"Node '{node_name}' carries MCP '{mcp_name}' config "
                         f"(hash {_cfg_hash(cur)}), reboot done — starting SPDK")
             return True

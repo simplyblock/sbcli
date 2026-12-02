@@ -54,6 +54,7 @@ from simplyblock_core.controllers import (
     tasks_controller,
     tcp_ports_events,
 )
+from simplyblock_core.controllers.backup import controller as backup_controller
 from simplyblock_core.controllers.backup import device as backup_device
 from simplyblock_core.controllers.cluster_expansion.planner import (
     RemoteTripletPlacementError,
@@ -63,6 +64,7 @@ from simplyblock_core.controllers.cluster_expansion.planner import (
 )
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.exceptions import (
+    BackupAlreadyConfiguredError,
     MonitoringConfigError,
     SyncReplicationSiteError,
     reject_on_sync_replication,
@@ -1222,6 +1224,40 @@ def set_two_node_arbitration(cl_id, enabled: bool) -> None:
     def mutate(fresh):
         check_two_node_arbitration(fresh, enabled)
         fresh.two_node_arbitration = enabled
+
+    db_controller.atomic_update(cluster, mutate)
+
+
+def check_backup_config(cluster) -> None:
+    """Raise BackupAlreadyConfiguredError if ``cluster`` already has a backup
+    configuration.
+
+    The backup location is create-once: set at cluster creation, or through
+    exactly this transition from none, and never changed again afterward.
+
+    Raises:
+        BackupAlreadyConfiguredError: the cluster already has one.
+    """
+    if cluster.backup_config:
+        raise BackupAlreadyConfiguredError(f"Cluster {cluster.get_id()} already has a backup configuration")
+
+
+def set_backup_config(cl_id, config: t.Mapping[str, t.Any]) -> None:
+    """Set a cluster's backup configuration; refused unless the cluster
+    currently has none (check_backup_config), judged on the record the
+    transaction writes. ``config`` is validated the same way cluster creation
+    validates it (Cluster.set_backup_config).
+
+    Raises:
+        BackupAlreadyConfiguredError: the cluster already has one.
+        ValueError: ``config`` is not one this cluster could act on.
+    """
+    cluster = db_controller.get_cluster_by_id(cl_id)
+    check_backup_config(cluster)
+
+    def mutate(fresh):
+        check_backup_config(fresh)
+        fresh.set_backup_config(config)
 
     db_controller.atomic_update(cluster, mutate)
 
@@ -4537,6 +4573,16 @@ def check_indices(repair=False) -> bool:
                      "both carry cannot be repaired by picking one of them.",
                      findings['unresolved'])
     return findings['unresolved'] == 0
+
+
+def check_backups(cluster_id=None, repair=False) -> bool:
+    """Verify every backup's FDB record agrees with its S3 manifest, in both
+    directions, and report the drift. The backup analog of
+    :func:`check_indices`.
+
+    Deployment-wide when ``cluster_id`` is omitted.
+    """
+    return backup_controller.check_backups(cluster_id=cluster_id, repair=repair)
 
 
 def cluster_grace_startup(cl_id, clear_data=False, spdk_image=None) -> None:

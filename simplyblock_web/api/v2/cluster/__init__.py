@@ -16,7 +16,10 @@ from simplyblock_core.controllers import (
     sync_replication_controller,
 )
 from simplyblock_core.db_controller import DBController
-from simplyblock_core.exceptions import ReachabilityAddressError
+from simplyblock_core.exceptions import (
+    BackupAlreadyConfiguredError,
+    ReachabilityAddressError,
+)
 from simplyblock_core.models.cluster import Cluster as ClusterModel
 
 from .. import util as util
@@ -243,11 +246,16 @@ class UpdatableClusterParameters(BaseModel):
     two_node_fencing_authority: Literal["witness", "pacemaker"] | None = None
     #: Host fencing + Kubernetes integration (mode witness).
     two_node_host_fencing: bool | None = None
+    #: The cluster's backup location. Create-once: refused (400) once the
+    #: cluster already has one -- there is no way to change or clear it
+    #: through this endpoint, only to set it from none.
+    backup_config: UnresolvedBackupConfigDTO | None = None
 
 
 @instance_api.put('/', name='clusters:update',
                   responses={400: {"description": "A refused field (detail.message)"},
-                             409: {"description": "leader_site names the lost site (detail.message)"}})
+                             409: {"description": "leader_site names the lost site, or backup_config names a "
+                                                   "cluster that already has one (detail.message)"}})
 def update(cluster: Cluster, parameters: UpdatableClusterParameters):
     flag = parameters.two_node_arbitration
     leader_site = parameters.leader_site
@@ -258,6 +266,11 @@ def update(cluster: Cluster, parameters: UpdatableClusterParameters):
             sync_replication_controller.check_leader_site(cluster, leader_site)
         if flag is not None:
             cluster_ops.check_two_node_arbitration(cluster, flag)
+    if parameters.backup_config is not None:
+        try:
+            cluster_ops.check_backup_config(cluster)
+        except BackupAlreadyConfiguredError as e:
+            raise util.sync_error(409, str(e)) from e
     if parameters.name is not None:
         cluster_ops.set_name(cluster.get_id(), parameters.name)
     with util.sync_http_errors():
@@ -265,6 +278,16 @@ def update(cluster: Cluster, parameters: UpdatableClusterParameters):
             cluster_ops.set_two_node_arbitration(cluster.get_id(), flag)
         if leader_site is not None:
             sync_replication_controller.set_leader_site(cluster.get_id(), leader_site)
+    if parameters.backup_config is not None:
+        try:
+            cluster_ops.set_backup_config(
+                cluster.get_id(),
+                parameters.backup_config.model_dump(exclude_none=True),
+            )
+        except BackupAlreadyConfiguredError as e:
+            raise util.sync_error(409, str(e)) from e
+        except ValueError as e:
+            raise util.sync_error(400, str(e)) from e
     if parameters.two_node_fencing_authority is not None:
         authority = parameters.two_node_fencing_authority
         db.atomic_update(cluster, lambda fresh: setattr(fresh, "two_node_fencing_authority", authority))
