@@ -36,6 +36,17 @@ logger = logging.getLogger(__name__)
 
 _in_flight: set[threading.Thread] = set()
 _lock = threading.Lock()
+# Set while the application is stopping. This process's own state, like the
+# set above: it is how an operation of this process learns that this process
+# is on its way out.
+_stopping = threading.Event()
+
+
+def stopping() -> bool:
+    """Whether the API is stopping. An operation that is a loop of passes (a
+    device rebuild) asks between them and leaves, so the exit waits for the
+    pass it is in and not for the hours the loop may run."""
+    return _stopping.is_set()
 
 
 def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any] | None = None,
@@ -89,7 +100,9 @@ def lifespan(wait_seconds: float) -> Callable[[Any], contextlib.AbstractAsyncCon
     at which the process can still decide to stay."""
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Any) -> AsyncIterator[None]:
+        _stopping.clear()
         yield
+        _stopping.set()
         running = in_flight()
         if not running:
             return

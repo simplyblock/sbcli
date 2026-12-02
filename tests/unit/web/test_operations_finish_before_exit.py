@@ -347,3 +347,32 @@ def test_the_api_services_added_to_a_swarm_later_are_given_it_too():
     settings = WebSettings()
     assert _seconds(grace.group(1)) >= \
         settings.connection_drain_seconds + settings.operation_wait_seconds + MARGIN_SECONDS
+
+
+def test_the_api_says_it_is_stopping_from_the_start_of_its_wait():
+    app = FastAPI(lifespan=operations.lifespan(wait_seconds=5))
+    seen = []
+    release = threading.Event()
+
+    def rebuild():
+        release.wait(5)
+        seen.append(operations.stopping())
+
+    with TestClient(app):
+        assert not operations.stopping()
+        operations.start(rebuild, name="rebuild node-1")
+        threading.Timer(0.2, release.set).start()
+    assert seen == [True], "an operation in flight could not tell the API was stopping"
+
+
+def test_an_api_that_starts_again_is_not_stopping():
+    app = FastAPI(lifespan=operations.lifespan(wait_seconds=5))
+    with TestClient(app):
+        pass
+    with TestClient(app):
+        assert not operations.stopping()
+
+
+def test_the_rebuild_routes_tell_the_step_when_the_api_is_stopping():
+    source = (API / "v2" / "cluster" / "storage_node" / "__init__.py").read_text(encoding="utf-8")
+    assert source.count("stopping=operations.stopping") == 2

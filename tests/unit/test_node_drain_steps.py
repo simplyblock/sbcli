@@ -334,3 +334,27 @@ class DrainLeavesTheJournalAloneTests(unittest.TestCase):
         self.assertTrue(devices.called, "the device step never rebuilt the devices")
         jm.assert_not_called()
         wrapper.assert_not_called()
+
+
+def test_a_step_stops_between_passes_when_its_process_is_stopping():
+    """A rebuild is passes ten seconds apart for up to four hours. The process
+    that drives it waits for the pass it is in, and not for the hours."""
+    import threading
+
+    from simplyblock_core.controllers import node_drain_steps as steps
+
+    passes = []
+    stopping = threading.Event()
+
+    def drive():
+        passes.append(1)
+        stopping.set()
+        return False
+
+    assert steps._spawn("node-stopping", "devices", drive, stopping=stopping.is_set)
+    thread = steps._running.get(("node-stopping", "devices"))
+    if thread is not None:
+        thread.join(5)
+    assert not steps._is_running("node-stopping", "devices"), "the step outlived a process that is stopping"
+    assert passes == [1], "another pass was started in a process that is stopping"
+    assert ("node-stopping", "devices") not in steps._last_error, "stopping was recorded as the step failing"

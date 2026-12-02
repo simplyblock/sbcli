@@ -404,7 +404,8 @@ def prepare_removal(cluster: Cluster, storage_node: StorageNode, force_remove: b
     # The rebuild runs on a thread of this process: started through
     # operations, so the API finishes it before it exits.
     node_drain_steps.prepare_node_for_removal(
-        storage_node.get_id(), force_remove=force_remove, start=operations.start)
+        storage_node.get_id(), force_remove=force_remove,
+        start=operations.start, stopping=operations.stopping)
     return Response(status_code=202)
 
 
@@ -431,7 +432,8 @@ def migrate_devices(cluster: Cluster, storage_node: StorageNode) -> Response:
     so a caller that restarts and re-POSTs does not restart the work it is
     waiting for.
     """
-    node_drain_steps.start_device_decommission(storage_node.get_id(), start=operations.start)
+    node_drain_steps.start_device_decommission(
+        storage_node.get_id(), start=operations.start, stopping=operations.stopping)
     return Response(status_code=202)
 
 
