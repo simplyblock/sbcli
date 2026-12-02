@@ -450,6 +450,14 @@ def _add_task(function_name, cluster_id, node_id, device_id,
             logger.info(f"Task found, skip adding new task: {task_id}")
             return False
 
+    elif function_name == JobSchedule.FN_JM_RAID_RESHAPE:
+        # The task rebuilds over whatever the node's devices call for when it
+        # runs, so one open task covers every change queued behind it.
+        open_tasks = [t for t in get_active_jm_raid_reshape_tasks(cluster_id) if t.node_id == node_id]
+        if open_tasks:
+            logger.info(f"Task found, skip adding new task: {open_tasks[0].uuid}")
+            return False
+
     task_obj = _new_job_schedule(function_name, cluster_id, node_id, device_id,
                                  max_retry, function_params)
     if function_name == JobSchedule.FN_SNAPSHOT_REPLICATION:
@@ -1410,6 +1418,60 @@ def get_port_allow_tasks(cluster_id, node_id, port_number):
                 if "port_number" in task.function_params and task.function_params["port_number"] == port_number:
                     return task.uuid
     return False
+
+
+def add_jm_raid_reshape_task(cluster_id, node_id):
+    """Queue the JM raid rebuild of a node."""
+    return _add_task(JobSchedule.FN_JM_RAID_RESHAPE, cluster_id, node_id, "")
+
+
+def get_active_jm_raid_reshape_tasks(cluster_id):
+    """The open JM raid rebuilds of the cluster.
+
+    A canceled task that took the JM of its node down counts: it is not ended
+    by the cancellation but kept until the rebuild is finished
+    (tasks_runner_restart._finish_task), and until its runner gets to it the
+    row is canceled, not DONE, and the JM is down or empty. A canceled task
+    that took nothing down does not: it ends, and a request folded into it
+    would end with it."""
+    return [task for task in db.get_job_tasks(cluster_id)
+            if task.function_name == JobSchedule.FN_JM_RAID_RESHAPE
+            and task.status != JobSchedule.STATUS_DONE
+            and (task.canceled is False or jm_raid_reshape_task_owes(task))]
+
+
+def jm_raid_reshape_task_owes(task) -> str:
+    """The stage a JM raid rebuild task has begun and not finished, or "".
+
+    "rebuild": the task took the JM stack of its node down
+    (function_params["taken_down"], recorded right before the first delete)
+    and has not recorded the new JM; the node has no JM, or an empty one.
+    "resync": the new JM is up and its journals were not all synchronised.
+    A task in the "rebuild" stage that took nothing down owes nothing."""
+    phase = task.function_params.get("phase")
+    if phase == "resync":
+        return phase
+    if phase == "rebuild" and task.function_params.get("taken_down"):
+        return phase
+    return ""
+
+
+#: Work that moves data or takes a node's journal away. A JM raid rebuild
+#: leaves a node without a journal copy of its own until the resync is done,
+#: so it waits for all of it, cluster-wide.
+_JM_RAID_RESHAPE_WAITS_FOR = (
+    JobSchedule.FN_DEV_MIG, JobSchedule.FN_FAILED_DEV_MIG, JobSchedule.FN_NEW_DEV_MIG,
+    JobSchedule.FN_NODE_RESTART, JobSchedule.FN_DEV_RESTART, JobSchedule.FN_NODE_ADD,
+    JobSchedule.FN_NODE_REMOVAL, JobSchedule.FN_CLUSTER_EXPAND,
+    JobSchedule.FN_LVOL_MIG, JobSchedule.FN_LVOL_BATCH_MIG,
+)
+
+
+def get_jm_raid_reshape_blocking_tasks(cluster_id):
+    """The open tasks of the cluster a JM raid rebuild waits for."""
+    return [task for task in db.get_job_tasks(cluster_id)
+            if task.function_name in _JM_RAID_RESHAPE_WAITS_FOR
+            and task.status != JobSchedule.STATUS_DONE and task.canceled is False]
 
 
 def add_jc_comp_resume_task(cluster_id, node_id, jm_vuid):
