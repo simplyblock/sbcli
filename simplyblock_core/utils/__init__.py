@@ -4435,8 +4435,7 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
         pool = None
         for attempt in Retrying(
                 stop=stop_after_attempt(4), wait=wait_fixed(3), reraise=True,
-                retry=retry_if_exception(
-                    lambda e: not (isinstance(e, ApiException) and e.status in (401, 403, 404))),
+                retry=retry_if_exception(_kube_read_may_pass),
                 before_sleep=before_sleep_log(logger, logging.WARNING)):
             with attempt:
                 pool = api.get_cluster_custom_object(
@@ -4526,37 +4525,67 @@ def get_max_parallel_node_adds_from_cr(cr_name, cr_namespace, cr_plural="storage
         return None
 
 
+class WorkerRestartCapUnreadableError(Exception):
+    """spec.maxConcurrentWorkerRestarts could not be read, or is not a number.
+
+    Not the same as a cap nobody stated: the owner may have stated any number,
+    and the caller must not go on as if there were none.
+    """
+
+
+def _kube_read_may_pass(error: BaseException) -> bool:
+    """Whether a read of the API that failed is worth making again. A refusal
+    for who is asking, and an object that is not there, stay as they are."""
+    return not (isinstance(error, ApiException) and error.status in (401, 403, 404))
+
+
 def get_max_concurrent_worker_restarts_from_cr(cr_name, cr_namespace, cr_plural="storageclusters"):
     """Read spec.maxConcurrentWorkerRestarts from the StorageCluster CR.
 
     It is the cap the cluster's owner puts on how many workers restart at once,
     for the sake of whatever else runs on them, and it is counted in workers.
-    Returns None when the cluster has no CR, the cap is unstated, or the CR
-    cannot be read: each of those is a cluster this knows no cap for, and the
-    caller then applies the storage's own limit alone. Never raises, like the
-    pool patch it feeds: it is read at the end of an activation, and a
-    connection that drops there, which is urllib3's error and not the API's,
-    must not fail the activation.
+
+    Returns None only where there is known to be no cap: the cluster has no
+    CR, the CR does not exist, or it states none. A CR that cannot be read, or
+    a cap that is not a number, raises WorkerRestartCapUnreadableError: read as
+    "no cap" it would let the caller size the pool by the storage's own limit
+    on a cluster whose owner asked for less. The read is tried a few times
+    first, like the pool read it feeds: it happens once, at the end of an
+    activation, and a refusal that passes should not cost the cluster its cap.
     """
     if not cr_name or not cr_namespace:
         return None
     try:
         load_kube_config_with_fallback()
-        cr = client.CustomObjectsApi().get_namespaced_custom_object(
-            group=constants.CR_GROUP,
-            version=constants.CR_VERSION,
-            namespace=cr_namespace,
-            plural=cr_plural or "storageclusters",
-            name=cr_name,
-        )
-        value = (cr.get("spec") or {}).get("maxConcurrentWorkerRestarts")
+        api = client.CustomObjectsApi()
+        cr = None
+        for attempt in Retrying(
+                stop=stop_after_attempt(4), wait=wait_fixed(3), reraise=True,
+                retry=retry_if_exception(_kube_read_may_pass),
+                before_sleep=before_sleep_log(logger, logging.WARNING)):
+            with attempt:
+                cr = api.get_namespaced_custom_object(
+                    group=constants.CR_GROUP,
+                    version=constants.CR_VERSION,
+                    namespace=cr_namespace,
+                    plural=cr_plural or "storageclusters",
+                    name=cr_name,
+                )
+        value = ((cr or {}).get("spec") or {}).get("maxConcurrentWorkerRestarts")
         if value is None:
             return None
         return max(int(value), 1)
-    except (ApiException, config.ConfigException, urllib3.exceptions.HTTPError, OSError,
-            AttributeError, TypeError, ValueError) as e:
-        logger.warning(f"Failed to read maxConcurrentWorkerRestarts from CR {cr_name}: {e}")
-        return None
+    except ApiException as e:
+        if e.status == 404:
+            return None
+        raise WorkerRestartCapUnreadableError(
+            f"maxConcurrentWorkerRestarts of CR {cr_name} could not be read: {e.status} {e.reason}") from e
+    except (config.ConfigException, urllib3.exceptions.HTTPError, OSError) as e:
+        raise WorkerRestartCapUnreadableError(
+            f"maxConcurrentWorkerRestarts of CR {cr_name} could not be read: {e}") from e
+    except (AttributeError, TypeError, ValueError) as e:
+        raise WorkerRestartCapUnreadableError(
+            f"maxConcurrentWorkerRestarts of CR {cr_name} is not a number: {e}") from e
 
 
 def patch_cr_status(

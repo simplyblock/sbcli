@@ -211,22 +211,71 @@ class TestMaxConcurrentWorkerRestartsFromCR(unittest.TestCase):
     def _read_failing_with(self, error):
         api = MagicMock()
         api.get_namespaced_custom_object.side_effect = error
-        with patch.object(utils, "load_kube_config_with_fallback"), \
-                patch.object(utils.client, "CustomObjectsApi", return_value=api):
-            return utils.get_max_concurrent_worker_restarts_from_cr("a-cluster", "simplyblock")
+        with patch.object(utils, "load_kube_config_with_fallback"),                 patch.object(utils.client, "CustomObjectsApi", return_value=api),                 patch.object(utils.time, "sleep"):
+            return utils.get_max_concurrent_worker_restarts_from_cr("a-cluster", "simplyblock"), api
 
-    def test_an_api_server_that_cannot_be_reached_is_no_cap_and_no_crash(self):
-        """The read is the last thing an activation does before it is done. A
-        connection that drops there raises urllib3's error, which is not the
-        API's, and it took the activation with it."""
+    def test_a_custom_resource_that_does_not_exist_states_no_cap(self):
+        from kubernetes.client.rest import ApiException
+        value, api = self._read_failing_with(ApiException(status=404, reason="Not Found"))
+        self.assertIsNone(value)
+        self.assertEqual(api.get_namespaced_custom_object.call_count, 1)
+
+    def test_a_cap_that_cannot_be_read_is_not_taken_for_no_cap(self):
+        """An API server that cannot be reached says nothing about the cap.
+        Read as no cap, it left the pool at the size of a rack on a cluster
+        whose owner allows one restart at a time."""
+        from kubernetes.client.rest import ApiException
         from urllib3.exceptions import MaxRetryError
-        self.assertIsNone(self._read_failing_with(MaxRetryError(None, "/apis", "connection refused")))
-        self.assertIsNone(self._read_failing_with(ConnectionResetError("reset by peer")))
+        for error in (MaxRetryError(None, "/apis", "connection refused"),
+                      ConnectionResetError("reset by peer"),
+                      ApiException(status=503, reason="Service Unavailable"),
+                      ApiException(status=403, reason="Forbidden")):
+            with self.assertRaises(utils.WorkerRestartCapUnreadableError):
+                self._read_failing_with(error)
 
-    def test_a_cap_that_is_not_a_number_is_no_cap_and_no_crash(self):
-        self.assertIsNone(self._read({"spec": {"maxConcurrentWorkerRestarts": "two"}}))
-        self.assertIsNone(self._read({"spec": {"maxConcurrentWorkerRestarts": {"a": 1}}}))
-        self.assertIsNone(self._read({"spec": "not a mapping"}))
+    def test_a_read_that_failed_at_first_is_made_again(self):
+        from kubernetes.client.rest import ApiException
+        value, api = self._read_failing_with([
+            ApiException(status=503, reason="Service Unavailable"),
+            {"spec": {"maxConcurrentWorkerRestarts": 2}},
+        ])
+        self.assertEqual(value, 2)
+
+    def test_a_cap_that_is_not_a_number_is_not_taken_for_no_cap(self):
+        for spec in ({"maxConcurrentWorkerRestarts": "two"}, {"maxConcurrentWorkerRestarts": {"a": 1}},
+                     "not a mapping"):
+            with self.assertRaises(utils.WorkerRestartCapUnreadableError):
+                self._read({"spec": spec})
+
+
+class TestThePoolUnderACapThatCannotBeRead(unittest.TestCase):
+    """Activation sizes the pool once. A cap it could not read may be any
+    number, one included, so the pool takes one worker at a time: the
+    strictest a cap can ask for. The activation itself goes on."""
+
+    def _cap(self, read):
+        cluster = _cluster()
+        cluster.cr_name, cluster.cr_namespace, cluster.cr_plural = "a-cluster", "simplyblock", "storageclusters"
+        with patch.object(utils, "get_max_concurrent_worker_restarts_from_cr", **read) as reader:
+            cap = cluster_ops._storage_pool_worker_cap(cluster)
+        reader.assert_called_once_with("a-cluster", "simplyblock", "storageclusters")
+        return cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 3, 3), cap)
+
+    def test_a_cap_that_cannot_be_read_keeps_the_pool_at_one(self):
+        value = self._cap({"side_effect": utils.WorkerRestartCapUnreadableError("no answer")})
+        self.assertEqual(value, 1)
+
+    def test_a_cap_that_was_read_is_applied(self):
+        self.assertEqual(self._cap({"return_value": 2}), 2)
+
+    def test_no_cap_leaves_the_storages_own_limit(self):
+        self.assertEqual(self._cap({"return_value": None}), 3)
+
+    def test_activation_reads_the_cap_through_it(self):
+        import inspect
+        source = inspect.getsource(cluster_ops._cluster_activate)
+        self.assertIn("_storage_pool_worker_cap(cluster)", source)
+        self.assertNotIn("get_max_concurrent_worker_restarts_from_cr", source)
 
 
 if __name__ == "__main__":

@@ -1682,6 +1682,22 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
     return max(limit, 1)
 
 
+def _storage_pool_worker_cap(cluster):
+    """The owner's cap on workers restarting together, for sizing the pool.
+
+    None where no cap is stated. A cap that cannot be read may be any number,
+    one included, so it is taken as one: the pool is sized once, at
+    activation, and sized without the cap it would stay wider than the owner
+    allows. The activation goes on either way; this is rollout pacing.
+    """
+    try:
+        return utils.get_max_concurrent_worker_restarts_from_cr(
+            cluster.cr_name, cluster.cr_namespace, cluster.cr_plural)
+    except utils.WorkerRestartCapUnreadableError as e:
+        logger.warning(f"{e}; the storage MachineConfigPool takes one worker at a time")
+        return 1
+
+
 def _cluster_activate_impl(cl_id, force=False, force_lvstore_create=False, site_activation=None) -> None:
     if site_activation is not None:
         # A site activation never writes the cluster status: nothing to revert.
@@ -2952,8 +2968,7 @@ def _cluster_activate(cl_id, force=False, force_lvstore_create=False, site_activ
     # risk until it goes ACTIVE.
     utils.set_storage_mcp_max_unavailable(cl_id, storage_pool_max_unavailable(
         cluster, db_controller.get_storage_nodes_by_cluster_id(cl_id),
-        utils.get_max_concurrent_worker_restarts_from_cr(
-            cluster.cr_name, cluster.cr_namespace, cluster.cr_plural)))
+        _storage_pool_worker_cap(cluster)))
 
     # JM mesh gate (2026-08-05 incident: nodes joined via add-node retries
     # activated with peers missing their remote_jm controllers — the cluster
