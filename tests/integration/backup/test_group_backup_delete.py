@@ -205,7 +205,7 @@ class TestMarkFirst:
             self, db, bucket, monkeypatch):
         gb, base, leaf, _ = _two_generations(db, bucket)
 
-        def unreachable(config, manifest):
+        def unreachable(config, manifest, **_):
             raise backup_manifest.ManifestError("bucket unreachable")
         monkeypatch.setattr(backup_manifest, "write_group", unreachable)
 
