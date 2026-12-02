@@ -28,7 +28,7 @@ from collections import defaultdict
 
 import fdb
 
-from simplyblock_core import constants
+from simplyblock_core import constants, fdb_client
 
 CHUNK_SIZE = 5000
 STATS_PREFIX = b'object/LVolStatObject/'
@@ -85,7 +85,7 @@ def main():
     parser.add_argument('--yes', action='store_true', help='with --delete: do not ask for confirmation')
     args = parser.parse_args()
 
-    fdb.api_version(constants.KVD_DB_VERSION)
+    fdb_client.select_api_version()
     db = fdb.open(args.cluster_file)
 
     # lvol_id -> {pool_ids, keys, bytes}

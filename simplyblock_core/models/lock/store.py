@@ -22,16 +22,16 @@ from typing import NamedTuple
 
 import fdb
 
-from simplyblock_core import constants, utils
+from simplyblock_core import fdb_client, utils
 from simplyblock_core.models.lock.errors import DbLockBusyError, DbLockUnavailableError
 from simplyblock_core.models.lock.record import DbLockRecord, key
 
 # ``fdb.transactional`` refuses to be applied before an API version has been
 # selected, and the decorators below run at import. ``DBController.__init__``
 # makes the same call, so whichever runs first wins: selecting a version twice
-# is a no-op, and only a *different* version raises. Both name
-# ``KVD_DB_VERSION``, so they cannot disagree.
-fdb.api_version(constants.KVD_DB_VERSION)
+# is a no-op, and only a *different* version raises. Both go through
+# ``fdb_client.select_api_version``, so they cannot disagree.
+fdb_client.select_api_version()
 
 logger = utils.get_logger(__name__)
 

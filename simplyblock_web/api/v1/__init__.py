@@ -3,7 +3,7 @@ import logging
 import fdb
 from flask import Flask, jsonify
 
-from simplyblock_core import constants
+from simplyblock_core import constants, fdb_client
 from simplyblock_web import utils
 from simplyblock_web.auth_middleware import token_required
 
@@ -47,7 +47,7 @@ def status():
 @api.route('/health/fdb', methods=['GET'])
 def health_fdb():
     try:
-        fdb.api_version(constants.KVD_DB_VERSION)
+        fdb_client.select_api_version()
         
         db = fdb.open(constants.KVD_DB_FILE_PATH)
         tr = db.create_transaction()
