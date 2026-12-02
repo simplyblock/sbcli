@@ -206,3 +206,18 @@ def test_a_whole_node_write_does_not_bring_back_a_released_claim():
 
 def test_every_storage_node_is_written_against_its_stored_claim():
     assert _node().needs_full_write_merge()
+
+
+@pytest.mark.parametrize("stored", [b"", b"not a record", b"[1, 2]", b"\0"])
+def test_a_stored_value_that_is_not_a_record_does_not_stop_the_write(stored):
+    from simplyblock_core.models.base_model import BaseModel
+
+    class _Tr(dict):
+        def set(self, key, value):
+            self[key] = value
+
+    tr = _Tr({b"k": stored})
+    node = _node(claim_owner="webappapi-abcde:1:11111111", claim_age_sec=FRESH)
+    value = json.dumps(node.to_dict(unwrap_secrets=True)).encode()
+    BaseModel._write_tx(tr, b"k", value, StorageNode, node, [], None, None)
+    assert tr[b"k"] == value

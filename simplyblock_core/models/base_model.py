@@ -517,14 +517,29 @@ class BaseModel:
         return bytes(raw)
 
     @staticmethod
+    def _stored_record(tr, key):
+        """The record stored at ``key`` as a dict, or ``None`` when there is
+        none to keep anything from: nothing stored, or something stored that
+        is not a record. The write that is under way replaces it either way,
+        and a stored value that cannot be read must not be what stops it."""
+        stored = BaseModel._stored_bytes(tr, key)
+        if stored is None:
+            return None
+        try:
+            record = json.loads(stored)
+        except ValueError:
+            return None
+        return record if isinstance(record, dict) else None
+
+    @staticmethod
     def _write_tx(tr, key, value, model_cls, obj, index_list, rollup_key, version_key):
         merge = getattr(model_cls, "merge_on_full_write", None)
         if merge is not None and obj.needs_full_write_merge():
             # Fields only atomic_update may change keep their stored value: a
             # full-object write of a stale copy must not revert them.
-            stored = BaseModel._stored_bytes(tr, key)
+            stored = BaseModel._stored_record(tr, key)
             if stored is not None:
-                value = merge(json.loads(stored), value)
+                value = merge(stored, value)
         if index_list:
             BaseModel._apply_index_diff(
                 tr, model_cls, index_list,
