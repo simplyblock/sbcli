@@ -1730,32 +1730,56 @@ def resolve_lblk_entries(configured_entries, host_devices, *, name_fallback=True
     it is absent the node is fenced from it or it is detached, and its old
     kernel name may now be another disk of the host: on the FTT1 bed, after a
     hard reset of a node fenced from its LUN, the LUN's name nvme2n1 was the
-    node's journal volume, which the restart took up as a data device."""
+    node's journal volume, which the restart took up as a data device.
+
+    The name never takes a device that is another entry's. The kernel hands
+    the name of a drive that is gone to the next one that appears: on the
+    Talos lab (2026-12-02) a node had two of its four drives out, one came
+    back and was given the name recorded for the other, and that drive's
+    entries were matched to it by name. Its partitions were in the result
+    twice, the second ``bdev_examine`` answered "File exists", and the node
+    could not be restarted. So a live device that an entry identifies by its
+    path, serial or partuuid is that entry's alone, and so is one a name has
+    already been matched to."""
     by_path = _index_by_selector(host_devices)
     # A path of a multipath map shares the map's serial; the map is the device.
     by_serial = {d["serial"]: d for d in host_devices if not d.get("multipath_map")}
     by_name = {d["name"]: d for d in host_devices}
     by_partuuid = {d["partuuid"].lower(): d for d in host_devices
                    if d.get("partuuid")}
-    resolved, missing = [], []
-    for entry in configured_entries:
+
+    def _by_identity(entry):
+        """The live device the entry identifies, and by what."""
         path = entry.get("path")
         if path:
             # A caller-selected path is the device's whole identity: a path
             # that no longer answers is a missing device, not an invitation
             # to fall back to serial/partuuid/name and guess at a different
             # one that happens to still be there.
-            live = by_path.get(path)
-            matched_by = "path"
-        else:
-            live = by_serial.get(entry.get("serial"))
-            matched_by = "serial"
-            if live is None and entry.get("partuuid"):
-                live = by_partuuid.get(entry["partuuid"].lower())
-                matched_by = "partuuid"
-            if live is None and (name_fallback or not entry.get("serial")):
-                live = by_name.get(entry.get("name"))
-                matched_by = "name"
+            return by_path.get(path), "path"
+        live = by_serial.get(entry.get("serial"))
+        if live is None and entry.get("partuuid"):
+            return by_partuuid.get(entry["partuuid"].lower()), "partuuid"
+        return live, "serial"
+
+    # What the entries identify is settled before any name is tried: the
+    # entry a name would rob may come later in the list.
+    taken = {id(live) for live, _ in map(_by_identity, configured_entries) if live is not None}
+    resolved, missing = [], []
+    for entry in configured_entries:
+        path = entry.get("path")
+        live, matched_by = _by_identity(entry)
+        if live is None and not path and (name_fallback or not entry.get("serial")):
+            named = by_name.get(entry.get("name"))
+            if named is not None and id(named) in taken:
+                logger.warning(
+                    f"Configured block device {entry.get('name')} (serial "
+                    f"{entry.get('serial')}) is not on the host, and its name is now "
+                    f"that of another configured device (serial {named.get('serial')}); "
+                    f"it is not matched by name")
+            elif named is not None:
+                live, matched_by = named, "name"
+                taken.add(id(named))
         if live is None:
             missing.append(entry)
             continue
