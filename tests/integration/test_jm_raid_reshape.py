@@ -262,8 +262,10 @@ def env():
                          side_effect=lambda node: environment.unsafe), \
             patch.object(tasks_runner_restart.storage_events, "jm_raid_not_rebuilt") as not_rebuilt, \
             patch.object(tasks_runner_restart.storage_events, "jm_raid_rebuild_failing") as failing, \
+            patch.object(tasks_runner_restart.storage_events, "jm_raid_rebuild_kept") as kept, \
             patch.object(tasks_runner_restart.time, "sleep"):
         environment.not_rebuilt_event, environment.failing_event = not_rebuilt, failing
+        environment.kept_event = kept
         yield environment
 
 
@@ -843,6 +845,70 @@ def test_a_first_delete_the_node_refuses_leaves_the_jm_up(env, canceled_meanwhil
     _assert_untouched(env, env.drive(task_id), "cluster is degraded")
 
 
+def test_a_migrated_out_device_queues_the_rebuild_before_the_nodes_are_told(env):
+    """Review, 2026-12-02: the rebuild was queued after the other nodes were
+    told about the device, from a hook that runs once. A node that did not
+    answer left the device migrated out and the raid never rebuilt."""
+    for rpc in env.rpcs.values():
+        rpc.mock.distr_replace_id_in_map_prob.side_effect = RPCException("timed out")
+
+    with pytest.raises(RPCException):
+        device_controller.device_set_failed_and_migrated(_device_id(0, 1))
+
+    assert len(env.reshape_tasks(0)) == 1
+
+
+def test_a_node_that_does_not_answer_the_checks_makes_the_task_wait(env):
+    """Review, 2026-12-02: a read that failed in the checks counted as a
+    failed attempt, and at the retry ceiling the task ended with nothing
+    rebuilt and nothing that would queue it again."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+
+    with patch.object(device_controller, "jm_raid_reshape_not_ready",
+                      side_effect=RPCException("timed out")):
+        task = env.drive(task_id)
+
+    _assert_untouched(env, task, "did not answer the checks")
+    assert task.retry == 0
+
+    env.run_to_done(task_id)
+    assert env.node().jm_device.jm_nvme_bdev_list == ["nvme_0n1p1", "nvme_2n1p1", "nvme_3n1p1"]
+
+
+def test_a_rebuilt_jm_forgets_what_was_synchronised_to_the_one_before(env):
+    """Review, 2026-12-02: the record of the resync stage kept the journals an
+    earlier pass had synchronised, so a JM built a second time was not
+    synchronised again."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+    tasks_runner_restart.checkpoint(env.task(task_id), synced=["LVS_1", "LVS_2", "LVS_3"], sync_calls=7)
+
+    env.run_to_done(task_id)
+
+    assert sorted(set(env.synced)) == ALL_SYNCED
+
+
+def test_a_refused_first_delete_does_not_put_back_a_status_another_writer_changed(env):
+    """Review, 2026-12-02: the status from before the attempt was written
+    back whatever the record held by then."""
+    env.set_device(0, 1, MIGRATED)
+    task_id = env.queue()
+
+    def _refuse(*args, **kwargs):
+        def _read_only(node):
+            node.jm_device.status = JMDevice.STATUS_READONLY
+        env.db.atomic_update(env.node(), _read_only)
+        raise RPCRemoteError("busy", -1)
+
+    env.rpcs[NODES[0]].mock.bdev_jm_delete.side_effect = _refuse
+
+    task = env.drive(task_id)
+
+    assert "phase" not in task.function_params and "taken_down" not in task.function_params
+    assert env.node().jm_device.status == JMDevice.STATUS_READONLY
+
+
 def test_the_task_records_that_it_took_the_jm_down(env):
     """What tells a JM that is down from one that is up is what the task
     recorded in the moment before the first delete. The JM's status does
@@ -1007,7 +1073,19 @@ def test_a_task_that_would_end_with_the_jm_down_is_kept_in_the_rebuild_stage(env
     assert env.node().jm_device.status == JMDevice.STATUS_UNAVAILABLE
 
     end(env, task_id)
-    _assert_kept(env, task_id, env.drive(task_id), "rebuild")
+    task = env.drive(task_id)
+    _assert_kept(env, task_id, task, "rebuild")
+    # Review, 2026-12-02: the retry count starts over with every keep, and a
+    # log line was all that said so. The count of keeps is on the row and in
+    # an event.
+    assert task.function_params["kept"] == 1
+    env.kept_event.assert_called_once()
+    assert env.kept_event.call_args.args[1:3] == (task_id, "rebuild")
+    assert env.kept_event.call_args.args[-1] == 1
+
+    end(env, task_id)
+    assert env.drive(task_id).function_params["kept"] == 2
+    assert env.kept_event.call_args.args[-1] == 2
 
     env.failing_raids.clear()
     env.run_to_done(task_id)

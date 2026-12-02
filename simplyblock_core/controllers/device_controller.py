@@ -1857,10 +1857,13 @@ def reshape_jm_raid(node_id: str, from_members=None, taken_down: bool = False,
         _delete_jm_stack(snode, rpc_client, before_first_delete=_taking_down)
     except JMStackUntouched:
         # A plain status write: no node was told the JM is gone, so none has
-        # to be told to connect again.
+        # to be told to connect again. Only the status written above is put
+        # back; one another writer has set since is newer than status_before.
         db_controller.atomic_update(
             db_controller.get_storage_node_by_id(node_id),
-            lambda n, v=status_before: setattr(n.jm_device, "status", v) if n.jm_device else False)
+            lambda n, v=status_before: (
+                setattr(n.jm_device, "status", v)
+                if n.jm_device and n.jm_device.status == JMDevice.STATUS_UNAVAILABLE else False))
         raise
     if not announced:
         # Nothing was there to delete: an earlier call took it all down.
@@ -2415,12 +2418,15 @@ def device_set_failed_and_migrated(device_id):
         cause=CAUSE_FAILURE_MIGRATION,
     )
     dev = db_controller.get_storage_device_by_id(device_id)
+    # The device is gone for good, and its journal partition with it. Queued
+    # before the nodes are told: this runs once, from a hook whose failure is
+    # only logged, and a node that does not answer below must not cost the
+    # rebuild its only request.
+    queue_jm_raid_reshape(dev.node_id)
     for node in db_controller.get_storage_nodes_by_cluster_id(dev.cluster_id):
         if node.status == StorageNode.STATUS_ONLINE:
             rpc_client = node.rpc_client()
             rpc_client.distr_replace_id_in_map_prob(dev.cluster_device_order, -1)
-    # The device is gone for good, and its journal partition with it.
-    queue_jm_raid_reshape(dev.node_id)
     return True
 
 

@@ -357,13 +357,19 @@ def task_runner_jm_reshape(task):
         if not device_controller.jm_raid_reshape_needed(node):
             set_result(task, "JM raid already matches the node's devices")
             return
-        unsafe, permanent = device_controller.jm_raid_reshape_unsafe(node)
+        # A node that does not answer one of the checks is a reason to wait,
+        # not a failed attempt: nothing was begun, and a task that runs out
+        # of retries here ends with the rebuild never made.
+        try:
+            unsafe, permanent = device_controller.jm_raid_reshape_unsafe(node)
+            blocker = "" if unsafe and permanent else _jm_reshape_blocker(task, node)
+        except RPCException as e:
+            raise TaskDefer(f"JM raid rebuild waits: a node did not answer the checks ({e})")
         if unsafe and permanent:
             # No other copy of the journal, and none to wait for.
             storage_events.jm_raid_not_rebuilt(node, unsafe)
             set_result(task, f"JM raid not rebuilt: {unsafe}")
             return
-        blocker = _jm_reshape_blocker(task, node)
         if blocker:
             raise TaskDefer(f"JM raid rebuild waits: {blocker}")
         # What the checks read from the database, and the record of the
@@ -425,7 +431,11 @@ def task_runner_jm_reshape(task):
                 storage_events.jm_raid_rebuild_failing(node, str(e))
                 checkpoint(task, down_reported=True)
             raise TaskProgress(f"JM raid rebuild failed, the node has no JM until it succeeds: {e}")
-        task = checkpoint(task, phase="resync", members=members, ready_polls=0)
+        # The JM was built empty just now: whatever an earlier pass through
+        # this stage synchronised (a second runner that took the task over
+        # while this one was stalled) is gone with the JM it went to.
+        task = checkpoint(task, phase="resync", members=members, ready_polls=0,
+                          synced=[], sync_calls=0)
         if task is None:
             # Canceled meanwhile. The JM is rebuilt and empty, so the task is
             # kept and carries on with the resync (_finish_task).
@@ -551,6 +561,19 @@ def _jm_reshape_owed(task) -> str:
     return owed
 
 
+def _report_kept(task, owed, ending, result):
+    """Says in the cluster's events that a rebuild task was kept. A task that
+    fails the same way every time is kept without end, cannot be canceled and
+    holds up the rebuild of every other node; the log line alone would leave
+    it looking slow. The task is kept whether or not this is written."""
+    try:
+        node = db.get_storage_node_by_id(task.node_id)
+    except KeyError:
+        return
+    storage_events.jm_raid_rebuild_kept(
+        node, task.uuid, owed, ending.value, result, int(task.function_params.get("kept") or 0))
+
+
 def _finish_task(task, ending, result):
     """Driver finish: the terminal commit of every task of this runner.
 
@@ -566,10 +589,14 @@ def _finish_task(task, ending, result):
         if owed:
             logger.warning("JM raid rebuild task %s of node %s would end in the %s stage (%s: %s); "
                            "keeping it", task.uuid, task.node_id, owed, ending.value, result)
-            return rearm(
+            kept = rearm(
                 task, f"{result}; kept, the JM raid rebuild still owes its {owed} stage",
                 context=SPEC_NAME,
-                drop_params=("synced", "ready_polls") if owed == "resync" else ())
+                drop_params=("synced", "ready_polls") if owed == "resync" else (),
+                count_param="kept")
+            if kept is not None:
+                _report_kept(kept, owed, ending, result)
+            return kept
     return finish_done(task, result, context=SPEC_NAME)
 
 

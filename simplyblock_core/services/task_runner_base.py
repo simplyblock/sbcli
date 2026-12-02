@@ -276,7 +276,7 @@ def finish_done(task: JobSchedule, result: str,
 
 
 def rearm(task: JobSchedule, result: str, context: str = "task-runner",
-          drop_params: Sequence[str] = ()) -> JobSchedule | None:
+          drop_params: Sequence[str] = (), count_param: str = "") -> JobSchedule | None:
     """A spec's ``finish`` hook keeps the task instead of ending it.
 
     For a task whose handler has taken something down that only the handler
@@ -285,17 +285,22 @@ def rearm(task: JobSchedule, result: str, context: str = "task-runner",
     cancellation cleared and the retry count back at zero, so the next cycle
     dispatches it again; both would otherwise end it again before the handler
     runs. ``drop_params`` names the ``function_params`` keys the next attempt
-    must not find. Refuses a row already DONE. Returns the committed task, or
-    None if another actor already owns the outcome.
+    must not find. ``count_param`` names a key that counts how often the task
+    was kept: the retry count starts over each time, so it is the only number
+    that tells a task that is stuck from one that is slow. Refuses a row
+    already DONE. Returns the committed task, or None if another actor already
+    owns the outcome.
     """
     def _apply(fresh: JobSchedule) -> None:
         fresh.status = JobSchedule.STATUS_NEW
         fresh.canceled = False
         fresh.retry = 0
         fresh.function_result = result
-        if drop_params:
-            fresh.function_params = {k: v for k, v in fresh.function_params.items()
-                                     if k not in drop_params}
+        if drop_params or count_param:
+            params = {k: v for k, v in fresh.function_params.items() if k not in drop_params}
+            if count_param:
+                params[count_param] = int(params.get(count_param) or 0) + 1
+            fresh.function_params = params
 
     return _commit(task, _apply, terminal=True, context=context)
 

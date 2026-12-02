@@ -441,6 +441,23 @@ def jm_raid_rebuild_failing(node, error, caused_by=ec.CAUSED_BY_MONITOR):
         node_id=node.get_id())
 
 
+def jm_raid_rebuild_kept(node, task_id, stage, ending, result, times, caused_by=ec.CAUSED_BY_MONITOR):
+    """A JM raid rebuild task was canceled, aborted or out of retries with a
+    stage still owed, and was kept instead of ended."""
+    ec.log_event_cluster(
+        cluster_id=node.cluster_id,
+        domain=ec.DOMAIN_CLUSTER,
+        event=ec.EVENT_STATUS_CHANGE,
+        db_object=node,
+        caused_by=caused_by,
+        event_level=EventObj.LEVEL_CRITICAL if ending == "gave_up" else EventObj.LEVEL_WARN,
+        message=(f"JM raid rebuild task {task_id} of node {node.get_id()} was not ended "
+                 f"({ending}: {result}): it still owes its {stage} stage and was kept, for the "
+                 f"{times}. time. It runs until the stage is done or the node is removed, and "
+                 f"no other node's JM raid is rebuilt meanwhile"),
+        node_id=node.get_id())
+
+
 def node_ports_changed(node, caused_by=ec.CAUSED_BY_MONITOR):
     db_controller = DBController()
     cluster = db_controller.get_cluster_by_id(node.cluster_id)
