@@ -113,7 +113,8 @@ def local_site() -> str:
     "" when neither knows, which a stretched cluster treats as "no site":
     such a control plane never leads.
 
-    "No site" is remembered for NO_SITE_CACHE_SEC. It is the answer of every
+    "No site" is remembered for NO_SITE_CACHE_SEC when the lookups answered
+    it (a lookup that failed is not an answer). It is the answer of every
     Kubernetes control plane that is not stretched, where no site is handed in
     and no MgmtNode is named after a pod, and every task runner asks on every
     cycle: looked up each time, it was a database read and a log line each
@@ -126,18 +127,29 @@ def local_site() -> str:
     if time.monotonic() < _local_site_cache.get("none_until", 0.0):
         return ""
     site = ""
+    # "No site" is an answer only when every lookup gave one. A lookup that
+    # failed (FoundationDB did not answer) says nothing about the record, and
+    # on a stretched control plane "no site" means "never leads": that is
+    # asked again on the next call and not remembered.
+    answered = True
     db = DBController()
     for name in _host_candidates():
         try:
             site = db.get_mgmt_node_by_hostname(name).site or ""
-        except Exception as e:  # noqa: BLE001 - identity lookup, not a flow
+        except KeyError as e:
+            # What get_mgmt_node_by_hostname raises for "no such record".
             logger.debug(f"no MgmtNode record for host {name}: {e}")
+            continue
+        except Exception as e:  # noqa: BLE001 - identity lookup, not a flow
+            answered = False
+            logger.warning(f"MgmtNode lookup for host {name} failed, "
+                           f"the site of this control plane is not known: {e}")
             continue
         if site:
             break
     if site:
         _local_site_cache["site"] = site
-    else:
+    elif answered:
         _local_site_cache["none_until"] = time.monotonic() + NO_SITE_CACHE_SEC
     return site
 
