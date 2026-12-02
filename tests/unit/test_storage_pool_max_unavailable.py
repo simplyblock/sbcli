@@ -211,7 +211,9 @@ class TestMaxConcurrentWorkerRestartsFromCR(unittest.TestCase):
     def _read_failing_with(self, error):
         api = MagicMock()
         api.get_namespaced_custom_object.side_effect = error
-        with patch.object(utils, "load_kube_config_with_fallback"),                 patch.object(utils.client, "CustomObjectsApi", return_value=api),                 patch.object(utils.time, "sleep"):
+        with patch.object(utils, "load_kube_config_with_fallback"), \
+                patch.object(utils.client, "CustomObjectsApi", return_value=api), \
+                patch.object(utils.time, "sleep"):
             return utils.get_max_concurrent_worker_restarts_from_cr("a-cluster", "simplyblock"), api
 
     def test_a_custom_resource_that_does_not_exist_states_no_cap(self):

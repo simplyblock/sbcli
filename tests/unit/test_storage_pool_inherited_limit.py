@@ -40,27 +40,54 @@ class _InheritedLimit(unittest.TestCase):
     """The Job's inherited_limit, run against a kubectl that answers from the
     environment."""
 
-    def _inherited(self, *, config, stated, machines="", annotations="", worker_stated=""):
-        function = re.search(r"^inherited_limit\(\) \{\n.*?^\}\n", _script(), re.DOTALL | re.MULTILINE)
-        self.assertIsNotNone(function, "the Job defines no inherited_limit")
-        stub = (
-            'kubectl() { case "$*" in\n'
-            '  *"get node"*) printf %s "$NODE_CONFIG" ;;\n'
-            '  *"{.metadata.annotations}"*) [ "$3" = "$EXPECTED_POOL" ] && printf %s "$POOL_ANNOTATIONS" ;;\n'
-            '  *spec.maxUnavailable*)\n'
-            '    if [ "$3" = "$EXPECTED_POOL" ]; then printf %s "$POOL_STATED"\n'
-            '    elif [ "$3" = worker ]; then printf %s "$WORKER_STATED"; fi ;;\n'
-            '  *status.machineCount*) printf %s "$POOL_MACHINES" ;;\n'
-            'esac; }\n'
-        )
-        script = (f'set -e\nHOSTNAME=node-a\nMCP_NAME={NAMES.pool}\n{stub}'
-                  f'{function.group(0)}inherited_limit\n')
-        result = subprocess.run(
-            ["sh", "-c", script], capture_output=True, text=True, check=True,
-            env={"PATH": os.environ["PATH"], "NODE_CONFIG": config,
-                 "POOL_STATED": stated, "POOL_MACHINES": machines,
-                 "POOL_ANNOTATIONS": annotations, "WORKER_STATED": worker_stated,
-                 "EXPECTED_POOL": self.expected_pool})
+    # The node read and the pool reads can each be refused a number of times,
+    # counted in a file because a read runs in a subshell. A pool that is not
+    # the expected one or the worker pool does not exist.
+    STUB = r'''
+sleep() { :; }
+kubectl() {
+  case "$*" in *"get node"*) what=node ;; *) what=pool ;; esac
+  n=$(cat "$STATE/fail_$what")
+  if [ "$n" -gt 0 ]; then
+    echo $((n - 1)) > "$STATE/fail_$what"
+    echo 'Error from server (InternalError): an error on the server ("") has prevented the request' >&2
+    return 1
+  fi
+  if [ "$what" = node ]; then printf %s "$NODE_CONFIG"; return 0; fi
+  case "$*" in *status.machineCount*) printf %s "$POOL_MACHINES"; return 0 ;; esac
+  if [ "$3" = "$EXPECTED_POOL" ] && [ -z "$POOL_MISSING" ]; then
+    printf '%s|%s' "$POOL_STATED" "$POOL_ANNOTATIONS"
+  elif [ "$3" = worker ] && [ "$EXPECTED_POOL" != worker ]; then
+    printf '%s|' "$WORKER_STATED"
+  else
+    echo "Error from server (NotFound): machineconfigpools.machineconfiguration.openshift.io \"$3\" not found" >&2
+    return 1
+  fi
+}
+'''
+
+    def _run_inherited(self, *, config, stated, machines="", annotations="", worker_stated="",
+                       fail_node=0, fail_pool=0, missing=False):
+        script = _script()
+        functions = [re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.DOTALL | re.MULTILINE)
+                     for name in ("read_or_fail", "recorded", "inherited_limit")]
+        self.assertTrue(all(functions), "the Job defines no inherited_limit")
+        with tempfile.TemporaryDirectory() as state:
+            Path(state, "fail_node").write_text(f"{fail_node}\n", newline="\n")
+            Path(state, "fail_pool").write_text(f"{fail_pool}\n", newline="\n")
+            body = "".join(f.group(0) for f in functions)
+            return subprocess.run(
+                ["sh", "-c", f'set -e\nHOSTNAME=node-a\nMCP_NAME={NAMES.pool}\n{self.STUB}{body}inherited_limit\n'],
+                capture_output=True, text=True,
+                env={"PATH": os.environ["PATH"], "NODE_CONFIG": config, "POOL_STATED": stated,
+                     "POOL_MACHINES": machines,
+                     "POOL_ANNOTATIONS": annotations, "WORKER_STATED": worker_stated,
+                     "POOL_MISSING": "1" if missing else "",
+                     "EXPECTED_POOL": self.expected_pool, "STATE": state.replace("\\", "/")})
+
+    def _inherited(self, **kwargs):
+        result = self._run_inherited(**kwargs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
 
@@ -103,6 +130,64 @@ class TestInheritedLimit(_InheritedLimit):
         self.expected_pool = NAMES.pool
         value = self._inherited(config=f"rendered-{NAMES.pool}-{RENDER_HASH}", stated="8")
         self.assertEqual(value, "")
+
+    def test_a_pool_that_does_not_exist_hands_nothing_on(self):
+        """The API server answered: there is no such pool, so no limit."""
+        self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="5", missing=True), "")
+
+    def test_a_value_nobody_can_read_as_a_number_is_one_at_a_time(self):
+        self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="many"), "1")
+        self.assertEqual(self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="0"), "1")
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+class TestALimitThatCouldNotBeRead(_InheritedLimit):
+    """A read the API server refused says nothing about the limit. Taken for
+    a pool that states none, it created the storage pool with an empty record,
+    and activation then widened it to the size of a rack on a cluster whose
+    workers had been held to one at a time. The read is made again, and a
+    limit that still cannot be read stops the node add."""
+
+    def setUp(self):
+        self.expected_pool = "worker"
+
+    def test_a_refused_read_of_the_pool_is_made_again(self):
+        value = self._inherited(config=f"rendered-worker-{RENDER_HASH}", stated="1", fail_pool=2)
+        self.assertEqual(value, "1")
+
+    def test_a_pool_that_cannot_be_read_is_not_a_pool_without_a_limit(self):
+        result = self._run_inherited(config=f"rendered-worker-{RENDER_HASH}", stated="1", fail_pool=99)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+        self.assertIn("InternalError", result.stderr)
+
+    def test_a_refused_read_of_the_host_does_not_make_it_a_worker(self):
+        """Read as a worker, a host of a custom pool lost that pool's limit."""
+        self.expected_pool = "infra-storage"
+        value = self._inherited(config=f"rendered-infra-storage-{RENDER_HASH}", stated="2", fail_node=1)
+        self.assertEqual(value, "2")
+
+    def test_a_host_that_cannot_be_read_stops_the_node_add(self):
+        self.expected_pool = "infra-storage"
+        result = self._run_inherited(config=f"rendered-infra-storage-{RENDER_HASH}", stated="2",
+                                     fail_node=99)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_refused_read_of_the_worker_pool_behind_an_earlier_pool_is_made_again(self):
+        self.expected_pool = "storage-0a1b2c"
+        value = self._inherited(config=f"rendered-storage-0a1b2c-{RENDER_HASH}", stated="3",
+                                worker_stated="2", fail_pool=1)
+        self.assertEqual(value, "2")
+
+    def test_the_job_stops_when_the_limit_could_not_be_read(self):
+        """The function's failure must reach the Job: it runs in a command
+        substitution, whose exit status is all that says it failed."""
+        script = _script()
+        call = script.index("LIMITS=$(inherited_limit)")
+        create = script.index("kubectl create -f /tmp/mcp.yaml")
+        self.assertLess(call, create)
+        self.assertRegex(script[call - 20:call + 400], r"if ! LIMITS=\$\(inherited_limit\); then\n.*\[ERROR\].*\n\s*exit 1")
 
 
 @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")

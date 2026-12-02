@@ -76,39 +76,82 @@ spec:
               # hands no limit on. A percentage is of the pool it was stated on.
               # The storage pool's own value is the one written here, and a host
               # already in it inherits nothing from it.
+              #
+              # A read that failed is not an empty answer. Taken for one, a
+              # refused read of the pool was a pool that states no limit, and a
+              # refused read of the host made it a worker and lost the limit of
+              # a pool of the customer's own; the storage pool was then created
+              # recording no limit, and activation widened it. So every read is
+              # made again when it fails, and a limit that still cannot be read
+              # stops the node add, as a limit that cannot be recorded does.
+              # Only what the API server says does not exist is absent.
+
+              # Prints what a kubectl read ("$@") returned. Returns 1 when it
+              # kept failing; prints nothing for an object that does not exist.
+              read_or_fail() {
+                READ_TRY=0
+                while :; do
+                  if READ_OUT=$(kubectl "$@" 2>/tmp/kubectl-read.err); then
+                    printf '%s' "$READ_OUT"
+                    return 0
+                  fi
+                  if grep -q 'NotFound' /tmp/kubectl-read.err; then
+                    return 0
+                  fi
+                  READ_TRY=$((READ_TRY + 1))
+                  if [ $READ_TRY -ge 15 ]; then
+                    echo "[ERROR] kubectl $1 $2 $3 failed: $(cat /tmp/kubectl-read.err)" >&2
+                    return 1
+                  fi
+                  sleep 2
+                done
+              }
+              # Prints the number a pool's annotations ($1) record under a key
+              # ($2), or nothing when they record none.
+              recorded() {
+                case "$1" in
+                  *"\"$2\":\""*)
+                    RECORDED_VALUE=${1#*"\"$2\":\""}
+                    RECORDED_VALUE=${RECORDED_VALUE%%'"'*}
+                    case "$RECORDED_VALUE" in ""|*[!0-9]*) ;; *) echo "$RECORDED_VALUE" ;; esac ;;
+                esac
+              }
               inherited_limit() {
-                SOURCE_POOL=$(kubectl get node "$HOSTNAME" \
-                  -o jsonpath='{.metadata.annotations.machineconfiguration\.openshift\.io/currentConfig}' 2>/dev/null \
-                  | sed -n 's/^rendered-\(.*\)-[0-9a-f]\{32\}$/\1/p')
+                SOURCE_CONFIG=$(read_or_fail get node "$HOSTNAME" \
+                  -o jsonpath='{.metadata.annotations.machineconfiguration\.openshift\.io/currentConfig}') || return 1
+                SOURCE_POOL=$(echo "$SOURCE_CONFIG" | sed -n 's/^rendered-\(.*\)-[0-9a-f]\{32\}$/\1/p')
                 [ -n "$SOURCE_POOL" ] || SOURCE_POOL=worker
                 [ "$SOURCE_POOL" != "$MCP_NAME" ] || return 0
+                # The value and the record come from one read of the pool.
+                SOURCE=$(read_or_fail get machineconfigpool "$SOURCE_POOL" \
+                  -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1
                 # The storage pool of an earlier deployment states a
                 # maxUnavailable this code wrote, sized for that cluster. What
                 # the customer stated is what that pool recorded when it was
                 # created, and a pool from before the record existed is read
                 # as the worker pool its hosts came from.
-                RECORD='"{{ STORAGE_MCO.inherited_limit_annotation }}":"'
-                ANNOTATIONS=$(kubectl get machineconfigpool "$SOURCE_POOL" \
-                  -o jsonpath='{.metadata.annotations}' 2>/dev/null || true)
+                ANNOTATIONS=${SOURCE#*"|"}
                 case "$ANNOTATIONS" in
-                  *"$RECORD"*)
-                    RECORDED=${ANNOTATIONS#*"$RECORD"}
-                    RECORDED=${RECORDED%%'"'*}
-                    case "$RECORDED" in ""|*[!0-9]*) return 0 ;; esac
-                    echo "$RECORDED"
+                  *'"{{ STORAGE_MCO.inherited_limit_annotation }}":"'*)
+                    recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_limit_annotation }}"
                     return 0 ;;
                 esac
                 case "$SOURCE_POOL" in
-                  storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) SOURCE_POOL=worker ;;
+                  storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    SOURCE_POOL=worker
+                    SOURCE=$(read_or_fail get machineconfigpool worker \
+                      -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1 ;;
                 esac
-                STATED=$(kubectl get machineconfigpool "$SOURCE_POOL" \
-                  -o jsonpath='{.spec.maxUnavailable}' 2>/dev/null || true)
+                STATED=${SOURCE%%"|"*}
                 case "$STATED" in
                   "") return 0 ;;
                   *%)
-                    MACHINES=$(kubectl get machineconfigpool "$SOURCE_POOL" \
-                      -o jsonpath='{.status.machineCount}' 2>/dev/null || true)
+                    MACHINES=$(read_or_fail get machineconfigpool "$SOURCE_POOL" \
+                      -o jsonpath='{.status.machineCount}') || return 1
                     STATED=$(( ${STATED%?} * ${MACHINES:-0} / 100 )) ;;
+                  # Stated, and not a number anybody can count to: one at a
+                  # time is the only value no limit is stricter than.
+                  *[!0-9]*) STATED=1 ;;
                 esac
                 [ "$STATED" -ge 1 ] || STATED=1
                 echo "$STATED"
@@ -172,7 +215,11 @@ spec:
                 echo "[ERROR] Could not keep $MCP_NAME to the limit of $INHERITED worker(s) this host was under"
                 exit 1
               }
-              INHERITED=$(inherited_limit)
+              if ! LIMITS=$(inherited_limit); then
+                echo "[ERROR] The limit $HOSTNAME was under could not be read; it does not join $MCP_NAME without it"
+                exit 1
+              fi
+              INHERITED=$LIMITS
               MAX_UNAVAILABLE={{ MCP_MAX_UNAVAILABLE }}
               if [ -n "$INHERITED" ] && [ "$INHERITED" -lt "$MAX_UNAVAILABLE" ]; then
                 echo "[INFO] The host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
