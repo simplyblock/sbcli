@@ -193,6 +193,19 @@ class TestWipeOnRestart(_Base):
         self.events.jm_wiped_after_corruption.assert_called_once()
         self.assertEqual(self.events.jm_wiped_after_corruption.call_args[0][1], "JM journal load")
 
+    def test_a_jm_running_without_one_of_its_legs_is_not_wiped(self):
+        # p2 is gone: the JM runs on the p1 leg alone, which is not the device
+        # the journal was written on. A load that fails there fails the
+        # restart; the journal is not formatted.
+        rpc = _Rpc({"p1"})
+        snode, modes = _snode([_efault()], rpc)
+        with self.assertRaises(RPCRemoteError):
+            storage_node_ops._create_jm_stack_on_raid(
+                rpc, ["p1", "p2"], snode, after_restart=True, missing=["p2"],
+                wipe_on_corruption=True)
+        self.assertEqual(modes, [1])
+        self.events.jm_wiped_after_corruption.assert_not_called()
+
     def test_leftover_jm_bdev_is_deleted_before_the_wipe(self):
         rpc = _Rpc({"p1", "p2"}, jm_errors=[_efault()])
         snode, modes = _snode([], rpc)

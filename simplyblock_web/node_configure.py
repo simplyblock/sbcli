@@ -234,17 +234,19 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         '--lblk-journal-device',
-        help='With --lblk and whole disks: dedicate each node\'s smallest disk to the '
-             'journal instead of partitioning it into a journal partition and a data '
-             'partition (the default). Needs at least two disks per node',
+        help='With --lblk: dedicate a whole disk of each node to the journal instead of '
+             'splitting every device into a journal partition and a data partition (the '
+             'default). On a node of whole disks it is the smallest disk; on a node of '
+             'partitions it is the one whole disk selected beside them',
         action='store_true',
         dest='lblk_journal_device',
     )
     parser.add_argument(
         '--jm-percent',
-        help='Journal size in percent of the node\'s total selected capacity when the '
-             'journal is carved from a selected partition or disk (requires --lblk, not with '
-             '--lblk-journal-device)',
+        help='Usable journal size in percent of the node\'s total selected capacity when '
+             'the journal is carved from the selected partitions or disks (requires --lblk, '
+             'not with --lblk-journal-device). On a node of several devices the journal is '
+             'mirrored over a journal partition of the same size on every device',
         type=int,
         default=3,
         dest='jm_percent',
@@ -403,7 +405,13 @@ def main() -> None:
                 # Read before the discard below: the disks of an existing node
                 # with a dedicated journal device are never partitioned.
                 "keep_serials": sorted(utils.previous_lblk_dedicated_journal_serials()),
+                # Read before the discard as well: the devices of an existing
+                # node are not held to the selection rules that came after it.
+                "known_serials": sorted(utils.remembered_lblk_serials()),
             }
+            # Kept beside the configuration, which the discard below removes
+            # and a failed generation does not write again.
+            utils.remember_lblk_serials(lblk_selection["known_serials"])
 
         _discard_previous_config()
 
