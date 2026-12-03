@@ -1403,6 +1403,67 @@ def test_a_new_data_partition_of_a_drive_already_cut_is_added_as_it_is(env):
     assert device_controller.jm_raid_target_members(env.node()) == _members(5)
 
 
+def test_an_added_device_records_the_stack_that_was_built_for_it(env):
+    """Talos lab, 2026-12-02: a device made by new-device-from-failed is a
+    copy of the failed one. add_device built its stack under the new id and
+    wrote back the status alone, so the record named the failed device's
+    alceml and subsystem: the other nodes could not connect to it and every
+    node's health check failed for minutes."""
+    device_id = _device_id(1, 8)
+    old = "7ca2ff8f"
+
+    def _mut(node):
+        dev = NVMeDevice()
+        dev.uuid = device_id
+        dev.cluster_id = CLUSTER
+        dev.node_id = NODES[0]
+        dev.bdev_type = "aio"
+        dev.serial_number = "D8"
+        dev.nvme_bdev = utils.aio_bdev_name_for_serial("D8")
+        dev.status = NVMeDevice.STATUS_NEW
+        dev.cluster_device_order = -1
+        dev.alceml_bdev = dev.alceml_name = f"alceml_{old}"
+        dev.pt_bdev = f"alceml_{old}_PT"
+        dev.nvmf_nqn = f"nqn.2023-02.io.simplyblock:n:dev:{old}"
+        node.nvme_devices.append(dev)
+
+    env.db.atomic_update(env.node(), _mut)
+
+    def _build(device_obj, snode, force=False, clear_data=False):
+        device_obj.alceml_bdev = device_obj.alceml_name = f"alceml_{device_obj.get_id()}"
+        device_obj.pt_bdev = f"alceml_{device_obj.get_id()}_PT"
+        device_obj.nvmf_nqn = f"nqn.2023-02.io.simplyblock:n:dev:{device_obj.get_id()}"
+        device_obj.nvmf_ip, device_obj.nvmf_port = "10.0.0.1", 4421
+        return True
+
+    with _adding(env) as stack:
+        stack.enter_context(patch.object(device_controller, "_def_create_device_stack",
+                                         side_effect=_build))
+        seen = []
+        stack.enter_context(patch.object(
+            storage_node_ops, "_connect_to_remote_devs",
+            side_effect=lambda node, **kw: seen.append(_device(env, device_id).nvmf_nqn) or []))
+        assert device_controller.add_device(device_id) == device_id
+
+    dev = _device(env, device_id)
+    assert dev.status == ONLINE
+    assert (dev.alceml_bdev, dev.alceml_name, dev.pt_bdev) == (
+        f"alceml_{device_id}", f"alceml_{device_id}", f"alceml_{device_id}_PT")
+    assert dev.nvmf_nqn.endswith(f":dev:{device_id}")
+    assert (dev.nvmf_ip, dev.nvmf_port) == ("10.0.0.1", 4421)
+    # What the other nodes read when they are told to connect.
+    assert seen and all(nqn.endswith(f":dev:{device_id}") for nqn in seen)
+
+
+def test_every_field_the_stack_creation_sets_is_one_add_device_writes():
+    """A field _def_create_device_stack sets on the device and
+    DEVICE_STACK_FIELDS does not name is lost by add_device."""
+    import inspect
+    import re
+    source = inspect.getsource(device_controller._def_create_device_stack)
+    assert set(re.findall(r"device_obj\.(\w+) = ", source)) == set(device_controller.DEVICE_STACK_FIELDS)
+
+
 def test_an_lblk_device_added_back_has_its_journal_partition_opened_again(env):
     """Its bdev was dropped when the device went away; the rebuild waits for
     every member to be present."""
