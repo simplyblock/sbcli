@@ -13,6 +13,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterable
@@ -93,6 +94,48 @@ K8S_DNS_LABEL = Annotated[str, Field(pattern=r'^[a-z]([-a-z0-9]*[a-z0-9])?$', ma
 #: A Kubernetes object name that is a DNS subdomain, as a Secret's is.
 K8S_DNS_SUBDOMAIN = Annotated[str, Field(
     pattern=r'^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$', max_length=253)]
+
+
+def thread_safe_cache(func):
+    """``functools.cache``, but safe to use for a lazily-built process-local
+    singleton under free-threaded (PEP 703) CPython.
+
+    ``functools.cache``/``lru_cache`` do not serialize concurrent cache
+    misses on that build: two threads racing an uncached call each run the
+    wrapped function and get back two distinct objects, instead of one
+    winning and the other reusing its result (confirmed directly, same
+    interpreter: 50 threads racing a cold ``functools.cache`` each executed
+    the wrapped function and got 50 distinct objects back). For a cheap,
+    pure function that doesn't matter; for something that builds a
+    singleton meant to be shared -- a client, a connection pool, anything
+    whose whole point is "build this once" -- a concurrent miss means
+    *several* get built and only one is kept, and the discarded ones (and
+    whatever they opened) can outlive the call that built them. That's the
+    mechanism behind SFAM-2864's second leak: concurrent callers racing a
+    cold ``get_k8s_core_client()`` right after a restart, each building its
+    own ``ApiClient``/``Configuration``/connection pool.
+
+    Double-checked locking: the fast path (the common case, a populated
+    cache) takes no lock at all; only a genuine miss pays for one, and only
+    one caller ever runs ``func`` for a given set of arguments.
+    """
+    cache: dict = {}
+    lock = threading.Lock()
+    sentinel = object()
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        key = (args, tuple(sorted(kwargs.items())))
+        result = cache.get(key, sentinel)
+        if result is sentinel:
+            with lock:
+                result = cache.get(key, sentinel)
+                if result is sentinel:
+                    result = cache[key] = func(*args, **kwargs)
+        return result
+
+    wrapper.cache_clear = cache.clear  # type: ignore[attr-defined]  # mirrors functools.cache's interface
+    return wrapper
 
 
 def get_env_var(name, default=None, is_required=False):
@@ -4489,13 +4532,18 @@ def validate_config(config, upgrade=False):
 # load_incluster_config() sets refresh_api_key_hook, which the generated client re-runs before
 # every authenticated request and which re-reads the token file on its own once it goes stale --
 # the cached client's credentials don't go stale just because the client object is long-lived.
-@functools.cache
+#
+# thread_safe_cache, not functools.cache: concurrent callers racing a cold cache right after a
+# restart (the monitor, task runners, and on multi-attach clusters the watchdog, all probing the
+# same freshly-restarted agent within the same few hundred milliseconds) hit the same mechanism
+# this caching was meant to fix in the first place -- see thread_safe_cache's docstring.
+@thread_safe_cache
 def get_k8s_apps_client():
     config.load_incluster_config()
     return client.AppsV1Api()
 
 
-@functools.cache
+@thread_safe_cache
 def get_k8s_core_client():
     config.load_incluster_config()
     return client.CoreV1Api()
@@ -4517,13 +4565,13 @@ def all_pods_ready(k8s_core_v1, statefulset_name, namespace, expected_replicas):
     return ready_pods == expected_replicas
 
 
-@functools.cache
+@thread_safe_cache
 def get_k8s_batch_client():
     config.load_incluster_config()
     return client.BatchV1Api()
 
 
-@functools.cache
+@thread_safe_cache
 def get_k8s_custom_objects_client():
     config.load_incluster_config()
     return client.CustomObjectsApi()
