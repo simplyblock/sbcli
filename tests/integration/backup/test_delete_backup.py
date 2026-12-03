@@ -80,17 +80,26 @@ class _Bucket:
 
     def __init__(self):
         self.objects: dict = {}
+        self.etags: dict = {}
+        self._next_etag = 1
 
-    def put_object(self, Bucket, Key, Body, **_):
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
+        if IfMatch is not None and self.etags.get(Key) != IfMatch:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[Key] = Body
+        self.etags[Key] = str(self._next_etag)
+        self._next_etag += 1
 
     def get_object(self, Bucket, Key):
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
+        return {"Body": io.BytesIO(self.objects[Key]), "ETag": self.etags[Key]}
 
     def delete_object(self, Bucket, Key):
         self.objects.pop(Key, None)
+        self.etags.pop(Key, None)
 
     def get_paginator(self, _name):
         objects = self.objects

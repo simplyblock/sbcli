@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import glob
 import hashlib
 import json
@@ -4482,11 +4483,19 @@ def validate_config(config, upgrade=False):
     return all_isolated_cores
 
 
+# Cached as a process-local singleton: an uncached accessor built a fresh ApiClient (new
+# urllib3.PoolManager, new TLS connection to the apiserver) on every call, which OOMKilled the
+# storage-node agent under concurrent polling (SFAM-2864). Caching is safe because
+# load_incluster_config() sets refresh_api_key_hook, which the generated client re-runs before
+# every authenticated request and which re-reads the token file on its own once it goes stale --
+# the cached client's credentials don't go stale just because the client object is long-lived.
+@functools.cache
 def get_k8s_apps_client():
     config.load_incluster_config()
     return client.AppsV1Api()
 
 
+@functools.cache
 def get_k8s_core_client():
     config.load_incluster_config()
     return client.CoreV1Api()
@@ -4508,11 +4517,13 @@ def all_pods_ready(k8s_core_v1, statefulset_name, namespace, expected_replicas):
     return ready_pods == expected_replicas
 
 
+@functools.cache
 def get_k8s_batch_client():
     config.load_incluster_config()
     return client.BatchV1Api()
 
 
+@functools.cache
 def get_k8s_custom_objects_client():
     config.load_incluster_config()
     return client.CustomObjectsApi()

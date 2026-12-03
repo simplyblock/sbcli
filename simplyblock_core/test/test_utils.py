@@ -1,6 +1,6 @@
 import uuid
 from contextlib import AbstractContextManager
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -207,4 +207,37 @@ def test_get_node_jm_names(db_controller_get_jm_device_by_id):
 
     jm_names = storage_node_ops.get_node_jm_names(node_1, remote_node=remote_node).names
     print(f"jm_names: {len(jm_names)}", jm_names)
+
+
+class TestK8sClientCaching:
+    """SFAM-2864: an uncached accessor built a fresh ApiClient (PoolManager + TLS
+    connection) on every call, which OOMKilled the storage-node agent under
+    concurrent polling. The four accessors are now ``lru_cache``d singletons."""
+
+    _ACCESSORS = (
+        utils.get_k8s_apps_client,
+        utils.get_k8s_core_client,
+        utils.get_k8s_batch_client,
+        utils.get_k8s_custom_objects_client,
+    )
+
+    def setup_method(self):
+        for accessor in self._ACCESSORS:
+            accessor.cache_clear()
+
+    def teardown_method(self):
+        for accessor in self._ACCESSORS:
+            accessor.cache_clear()
+
+    def test_get_k8s_core_client_builds_the_api_client_once(self):
+        with patch.object(utils, "config") as mock_config, \
+                patch.object(utils.client, "CoreV1Api") as mock_core_v1_api:
+            mock_core_v1_api.return_value = MagicMock()
+
+            first = utils.get_k8s_core_client()
+            second = utils.get_k8s_core_client()
+
+        assert first is second
+        mock_core_v1_api.assert_called_once()
+        mock_config.load_incluster_config.assert_called_once()
 

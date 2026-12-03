@@ -54,17 +54,26 @@ class _GroupManifests:
 
     def __init__(self):
         self.objects: dict = {}
+        self.etags: dict = {}
+        self._next_etag = 1
 
-    def put_object(self, Bucket, Key, Body, **_):
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **_):
+        if IfMatch is not None and self.etags.get(Key) != IfMatch:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[Key] = Body
+        self.etags[Key] = str(self._next_etag)
+        self._next_etag += 1
 
     def get_object(self, Bucket, Key):
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
+        return {"Body": io.BytesIO(self.objects[Key]), "ETag": self.etags[Key]}
 
     def delete_object(self, Bucket, Key):
         self.objects.pop(Key, None)
+        self.etags.pop(Key, None)
 
     @staticmethod
     def _key(uuid):
@@ -74,7 +83,10 @@ class _GroupManifests:
         return backup_manifest._parse_group(self.objects[self._key(uuid)], self._key(uuid))
 
     def __setitem__(self, uuid, manifest):
-        self.objects[self._key(uuid)] = manifest.model_dump_json().encode()
+        key = self._key(uuid)
+        self.objects[key] = manifest.model_dump_json().encode()
+        self.etags[key] = str(self._next_etag)
+        self._next_etag += 1
 
     def __contains__(self, uuid):
         return self._key(uuid) in self.objects
@@ -193,7 +205,7 @@ class TestMarkFirst:
             self, db, bucket, monkeypatch):
         gb, base, leaf, _ = _two_generations(db, bucket)
 
-        def unreachable(config, manifest):
+        def unreachable(config, manifest, **_):
             raise backup_manifest.ManifestError("bucket unreachable")
         monkeypatch.setattr(backup_manifest, "write_group", unreachable)
 

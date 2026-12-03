@@ -12,6 +12,13 @@ name: Security Scan
 # has already been fixed on the branch, just not released yet, so it's
 # reported (a release should happen soon) without failing the run. main has
 # no release to compare against, so it only gets the gating scan.
+#
+# The gating (branch) image and the informational (released) image now come
+# from two different registries. docker-image.yml stopped publishing push-
+# triggered builds to Docker Hub/ECR on 2026-12-01 (27b4609fa) -- they only
+# reach the internal registry now -- while release.yml still stamps every
+# numbered release to Docker Hub. Scanning Docker Hub for the branch image
+# after that change silently scanned a frozen, unmaintained tag.
 
 on:
   schedule:
@@ -19,7 +26,8 @@ on:
   workflow_dispatch:
 
 env:
-  IMAGE_NAME: simplyblock/simplyblock
+  BRANCH_IMAGE_NAME: registry.simplyblock.ai/simplyblock/simplyblock
+  RELEASE_IMAGE_NAME: simplyblock/simplyblock
 
 jobs:
   scan:
@@ -79,18 +87,27 @@ jobs:
           fi
           echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
 
+      - name: Login to Internal Registry
+        uses: docker/login-action@v4
+        with:
+          registry: registry.simplyblock.ai
+          username: ${{ secrets.INTERNAL_USERNAME }}
+          password: ${{ secrets.INTERNAL_PASSWORD }}
+
+      # Only the released image still lives on Docker Hub (release.yml).
       - name: Login to Docker Hub
+        if: matrix.branch != 'main'
         uses: docker/login-action@v4
         with:
           username: hamdysimplyblock
           password: ${{ secrets.DOCKER_PASS }}
 
       - name: Pull branch image
-        run: docker pull --platform linux/amd64 ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
+        run: docker pull --platform linux/amd64 ${{ env.BRANCH_IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
 
       - name: Pull released image
         if: matrix.branch != 'main'
-        run: docker pull --platform linux/amd64 ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
+        run: docker pull --platform linux/amd64 ${{ env.RELEASE_IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
 
       # Grype uses Red Hat's Security Data API — much more current than Trivy's OVAL source.
       - name: Run Grype on branch image (gating)
@@ -98,7 +115,7 @@ jobs:
         continue-on-error: true
         uses: anchore/scan-action@v6
         with:
-          image: ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
+          image: ${{ env.BRANCH_IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
           severity-cutoff: medium
           fail-build: true
           only-fixed: true
@@ -109,7 +126,7 @@ jobs:
         if: matrix.branch != 'main'
         uses: anchore/scan-action@v6
         with:
-          image: ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
+          image: ${{ env.RELEASE_IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
           severity-cutoff: medium
           fail-build: false
           only-fixed: true
@@ -120,7 +137,7 @@ jobs:
         continue-on-error: true
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
+          image-ref: ${{ env.BRANCH_IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
           format: json
           output: trivy-branch.json
           severity: CRITICAL,HIGH,MEDIUM
@@ -183,7 +200,7 @@ jobs:
         if: matrix.branch != 'main'
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
+          image-ref: ${{ env.RELEASE_IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}
           format: json
           output: trivy-release.json
           severity: CRITICAL,HIGH,MEDIUM
@@ -221,7 +238,7 @@ jobs:
       - name: Generate SBOM (CycloneDX)
         uses: aquasecurity/trivy-action@v0.35.0
         with:
-          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
+          image-ref: ${{ env.BRANCH_IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}
           format: cyclonedx
           output: sbom.cdx.json
 
@@ -267,7 +284,7 @@ jobs:
                   "color": "danger",
                   "fields": [
                     { "title": "Branch",   "value": "${{ matrix.branch }}", "short": true },
-                    { "title": "Image",    "value": "${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}", "short": true },
+                    { "title": "Image",    "value": "${{ env.BRANCH_IMAGE_NAME }}:${{ steps.tags.outputs.branch_tag }}", "short": true },
                     { "title": "Findings (${{ steps.gating-summary.outputs.count }})", "value": ${{ toJSON(steps.gating-summary.outputs.list) }}, "short": false },
                     { "title": "Workflow", "value": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>", "short": false }
                   ]
@@ -315,7 +332,7 @@ jobs:
                   "color": "warning",
                   "fields": [
                     { "title": "Branch",          "value": "${{ matrix.branch }}", "short": true },
-                    { "title": "Released image",  "value": "${{ env.IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}", "short": true },
+                    { "title": "Released image",  "value": "${{ env.RELEASE_IMAGE_NAME }}:${{ steps.tags.outputs.release_tag }}", "short": true },
                     { "title": "Fixed on branch but not yet released", "value": "${{ steps.diff.outputs.pending }}", "short": false },
                     { "title": "Workflow",        "value": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>", "short": false }
                   ]

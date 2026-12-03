@@ -367,6 +367,12 @@ class ManifestError(Exception):
     """A manifest could not be read, written, or understood."""
 
 
+class ManifestConflictError(ManifestError):
+    """A conditional manifest write lost a race: the object changed after it
+    was read. The caller's copy is stale -- re-read and retry rather than
+    overwrite blind."""
+
+
 def s3_client(config: BackupConfig):
     """A boto3 client for a backup location.
 
@@ -389,22 +395,40 @@ def s3_client(config: BackupConfig):
     )
 
 
-def write(config: BackupConfig, manifest: BackupManifest) -> None:
+def write(config: BackupConfig, manifest: BackupManifest, *, if_match: str | None = None) -> None:
     """Store a manifest next to the data it describes.
 
+    *if_match*, an ETag from a prior read, makes the write conditional on the
+    object not having changed since. Pass it whenever *manifest* is a
+    modified copy of one just read -- the mark_* functions below -- so a
+    second writer racing the same read loses loudly instead of one of the
+    two updates silently vanishing. Omit it for a first write, where there is
+    nothing to have changed since.
+
     Raises:
+        ManifestConflictError: *if_match* was given and the object has since
+            changed. The caller's copy is stale; re-read and retry.
         ManifestError: The manifest could not be stored. Callers must treat this
             as a failed backup: data in the bucket with no manifest is data
             nobody can identify later.
     """
+    kwargs = {"IfMatch": if_match} if if_match is not None else {}
     try:
         s3_client(config).put_object(
             Bucket=config.bucket_name,
             Key=manifest_key(manifest.backup_id),
             Body=manifest.model_dump_json().encode(),
             ContentType="application/json",
+            **kwargs,
         )
-    except (BotoCoreError, ClientError) as e:
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "PreconditionFailed":
+            raise ManifestConflictError(
+                f"Manifest for backup {manifest.backup_id} changed since it "
+                "was read") from e
+        raise ManifestError(
+            f"Failed to write manifest for backup {manifest.backup_id}") from e
+    except BotoCoreError as e:
         raise ManifestError(
             f"Failed to write manifest for backup {manifest.backup_id}") from e
 
@@ -520,9 +544,20 @@ def delete_data_objects(config: BackupConfig, s3_id: int) -> None:
 
 def read_if_present(config: BackupConfig, backup_id: UUID) -> BackupManifest | None:
     """:func:`read`, but ``None`` for a manifest the bucket does not hold."""
+    found = read_if_present_with_etag(config, backup_id)
+    return found[0] if found is not None else None
+
+
+def read_if_present_with_etag(
+        config: BackupConfig, backup_id: UUID) -> tuple[BackupManifest, str] | None:
+    """:func:`read_if_present`, but also the object's current ETag, for a
+    caller that means to write a modified copy back with :func:`write`'s
+    *if_match* -- see the mark_* functions below."""
     try:
-        body = s3_client(config).get_object(
-            Bucket=config.bucket_name, Key=manifest_key(backup_id))["Body"].read()
+        response = s3_client(config).get_object(
+            Bucket=config.bucket_name, Key=manifest_key(backup_id))
+        body = response["Body"].read()
+        etag = response["ETag"]
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
             return None
@@ -533,7 +568,7 @@ def read_if_present(config: BackupConfig, backup_id: UUID) -> BackupManifest | N
         raise ManifestError(
             f"Failed to read manifest for backup {backup_id} "
             f"from {config.bucket_name}") from e
-    return _parse(body, manifest_key(backup_id))
+    return _parse(body, manifest_key(backup_id)), etag
 
 
 def mark_deleting(config: BackupConfig, backup_id: UUID) -> None:
@@ -548,11 +583,17 @@ def mark_deleting(config: BackupConfig, backup_id: UUID) -> None:
     is the next step on retry, not this one again).
 
     Raises:
+        ManifestConflictError: something else wrote this manifest between the
+            read and the write here; retryable, same as the other errors below.
         ManifestError: the manifest could not be read or rewritten.
     """
-    manifest = read_if_present(config, backup_id)
-    if manifest is not None and manifest.state != BackupManifestState.DELETING:
-        write(config, manifest.model_copy(update={"state": BackupManifestState.DELETING}))
+    found = read_if_present_with_etag(config, backup_id)
+    if found is None:
+        return
+    manifest, etag = found
+    if manifest.state != BackupManifestState.DELETING:
+        write(config, manifest.model_copy(update={"state": BackupManifestState.DELETING}),
+              if_match=etag)
 
 
 def mark_active(config: BackupConfig, backup_id: UUID) -> None:
@@ -567,11 +608,17 @@ def mark_active(config: BackupConfig, backup_id: UUID) -> None:
     docs/reviews/backup-deletion-review-round3.md).
 
     Raises:
+        ManifestConflictError: something else wrote this manifest between the
+            read and the write here; retryable, same as the other errors below.
         ManifestError: the manifest could not be read or rewritten.
     """
-    manifest = read_if_present(config, backup_id)
-    if manifest is not None and manifest.state == BackupManifestState.DELETING:
-        write(config, manifest.model_copy(update={"state": BackupManifestState.ACTIVE}))
+    found = read_if_present_with_etag(config, backup_id)
+    if found is None:
+        return
+    manifest, etag = found
+    if manifest.state == BackupManifestState.DELETING:
+        write(config, manifest.model_copy(update={"state": BackupManifestState.ACTIVE}),
+              if_match=etag)
 
 
 def mark_broken(config: BackupConfig, backup_id: UUID) -> None:
@@ -584,11 +631,17 @@ def mark_broken(config: BackupConfig, backup_id: UUID) -> None:
     removing the manifest before being abandoned).
 
     Raises:
+        ManifestConflictError: something else wrote this manifest between the
+            read and the write here; retryable, same as the other errors below.
         ManifestError: the manifest could not be read or rewritten.
     """
-    manifest = read_if_present(config, backup_id)
-    if manifest is not None and manifest.state != BackupManifestState.BROKEN:
-        write(config, manifest.model_copy(update={"state": BackupManifestState.BROKEN}))
+    found = read_if_present_with_etag(config, backup_id)
+    if found is None:
+        return
+    manifest, etag = found
+    if manifest.state != BackupManifestState.BROKEN:
+        write(config, manifest.model_copy(update={"state": BackupManifestState.BROKEN}),
+              if_match=etag)
 
 
 def _parse(body: bytes, key: str) -> BackupManifest:
@@ -731,24 +784,41 @@ class GroupBackupManifest(BaseModel):
         return all(backup_id in present for backup_id in self.member_backup_ids)
 
 
-def write_group(config: BackupConfig, manifest: GroupBackupManifest) -> None:
+def write_group(
+        config: BackupConfig, manifest: GroupBackupManifest, *, if_match: str | None = None,
+) -> None:
     """Store a group manifest, next to the member backups it names.
 
     Written LAST, after every member manifest exists: its presence is the group
     backup's commit barrier.
 
+    *if_match*, an ETag from a prior read, makes the write conditional on the
+    object not having changed since -- see :func:`write`'s *if_match* for why.
+
     Raises:
+        ManifestConflictError: *if_match* was given and the object has since
+            changed. The caller's copy is stale; re-read and retry.
         ManifestError: it could not be stored. A group backup with member
             manifests but no group manifest is not a committed group backup.
     """
+    kwargs = {"IfMatch": if_match} if if_match is not None else {}
     try:
         s3_client(config).put_object(
             Bucket=config.bucket_name,
             Key=group_manifest_key(manifest.group_backup_id),
             Body=manifest.model_dump_json().encode(),
             ContentType="application/json",
+            **kwargs,
         )
-    except (BotoCoreError, ClientError) as e:
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "PreconditionFailed":
+            raise ManifestConflictError(
+                "Group manifest for group backup "
+                f"{manifest.group_backup_id} changed since it was read") from e
+        raise ManifestError(
+            "Failed to write group manifest for group backup "
+            f"{manifest.group_backup_id}") from e
+    except BotoCoreError as e:
         raise ManifestError(
             "Failed to write group manifest for group backup "
             f"{manifest.group_backup_id}") from e
@@ -764,16 +834,30 @@ def read_group(config: BackupConfig, group_backup_id: UUID) -> GroupBackupManife
         ManifestError: it is absent, unreadable, or a schema version this build
             does not understand.
     """
+    return read_group_with_etag(config, group_backup_id)[0]
+
+
+def read_group_with_etag(
+        config: BackupConfig, group_backup_id: UUID) -> tuple[GroupBackupManifest, str]:
+    """:func:`read_group`, but also the object's current ETag, for a caller
+    that means to write a modified copy back with :func:`write_group`'s
+    *if_match* -- see ``group_backup._mark_manifest``.
+
+    Raises:
+        ManifestError: it is absent, unreadable, or a schema version this build
+            does not understand.
+    """
     try:
-        body = s3_client(config).get_object(
-            Bucket=config.bucket_name,
-            Key=group_manifest_key(group_backup_id))["Body"].read()
+        response = s3_client(config).get_object(
+            Bucket=config.bucket_name, Key=group_manifest_key(group_backup_id))
+        body = response["Body"].read()
+        etag = response["ETag"]
     except (BotoCoreError, ClientError) as e:
         raise ManifestError(
             f"Failed to read group manifest for group backup {group_backup_id} "
             f"from {config.bucket_name}") from e
 
-    return _parse_group(body, group_manifest_key(group_backup_id))
+    return _parse_group(body, group_manifest_key(group_backup_id)), etag
 
 
 def list_all_groups(config: BackupConfig) -> list[GroupBackupManifest]:
