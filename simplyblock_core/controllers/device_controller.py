@@ -873,10 +873,16 @@ def _def_create_device_stack(device_obj, snode, force=False, clear_data=False):
         for iface in snode.data_nics:
             if iface.ip4_address:
                 ret = rpc_client.listeners_create(subsystem_nqn, iface.trtype, iface.listen_address, snode.nvmf_port)
-                device_obj.nvmf_ip = iface.ip4_address
                 break
     else:
         logger.info(f"subsystem already exists {subsys_found}")
+    # Recorded whether the subsystem was made now or found: an add that built
+    # it and died before its write is run again, finds it, and would
+    # otherwise record a device with no address for the other nodes.
+    for iface in snode.data_nics:
+        if iface.ip4_address:
+            device_obj.nvmf_ip = iface.ip4_address
+            break
 
     if not namespace_found:
         logger.info(f"Adding {pt_name} to the subsystem")
