@@ -1,3 +1,5 @@
+import threading
+import time
 import uuid
 from contextlib import AbstractContextManager
 from unittest.mock import MagicMock, patch
@@ -8,7 +10,11 @@ from simplyblock_core import storage_node_ops, utils
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.models.nvme_device import JMDevice, RemoteJMDevice
 from simplyblock_core.models.storage_node import StorageNode
-from simplyblock_core.utils import helpers, parse_thread_siblings_list
+from simplyblock_core.utils import (
+    helpers,
+    parse_thread_siblings_list,
+    thread_safe_cache,
+)
 
 
 @pytest.mark.parametrize('args,expected', [
@@ -209,10 +215,142 @@ def test_get_node_jm_names(db_controller_get_jm_device_by_id):
     print(f"jm_names: {len(jm_names)}", jm_names)
 
 
+class TestThreadSafeCache:
+    """SFAM-2864 follow-up: functools.cache does not serialize concurrent cache
+    misses under free-threaded CPython -- several threads racing a cold cache
+    each ran the wrapped function and got back distinct objects (confirmed
+    directly against the production interpreter). thread_safe_cache fixes this
+    with an explicit lock around the miss path; these tests pin that down."""
+
+    def test_runs_the_wrapped_function_once_under_concurrent_misses(self):
+        build_count = 0
+        lock = threading.Lock()
+
+        @thread_safe_cache
+        def build():
+            nonlocal build_count
+            with lock:
+                build_count += 1
+            # Widens the window a concurrent miss would race in -- without
+            # this, every thread could plausibly finish before another one
+            # starts, and the test would pass for the wrong reason.
+            time.sleep(0.05)
+            return object()
+
+        results: list[object] = []
+        results_lock = threading.Lock()
+
+        def worker():
+            result = build()
+            with results_lock:
+                results.append(result)
+
+        threads = [threading.Thread(target=worker) for _ in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert build_count == 1
+        assert len(results) == 20
+        assert len({id(r) for r in results}) == 1
+
+    def test_keys_by_arguments_like_functools_cache(self):
+        calls = []
+
+        @thread_safe_cache
+        def build(x, *, y=0):
+            calls.append((x, y))
+            return (x, y)
+
+        assert build(1) is build(1)
+        assert build(1, y=2) is build(1, y=2)
+        assert build(1) != build(1, y=2)
+        assert calls == [(1, 0), (1, 2)]
+
+    def test_cache_clear(self):
+        calls = []
+
+        @thread_safe_cache
+        def build():
+            calls.append(1)
+            return object()
+
+        first = build()
+        build.cache_clear()
+        second = build()
+
+        assert first is not second
+        assert len(calls) == 2
+
+
+class TestSerializeCalls:
+    """SFAM-2864 follow-up: the kubernetes python client has no documented
+    thread-safety guarantee, and deserializing a response is a known
+    concurrency hazard in it regardless of our own caching -- every generated
+    model constructs a fresh Configuration() when none is passed through
+    (kubernetes-client/python#2284), and under concurrent callers the
+    resulting contention on the global logging lock drove the storage-node
+    agent to OOM. utils._serialize_calls serializes every call into a client
+    instead of chasing that occurrence (and whatever the library's next
+    unaudited concurrency bug turns out to be) one at a time."""
+
+    def test_calls_are_mutually_exclusive(self):
+        in_flight = 0
+        max_in_flight = 0
+        lock = threading.Lock()
+
+        class FakeClient:
+            def method(self):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.05)
+                with lock:
+                    in_flight -= 1
+                return "ok"
+
+        serialized = utils._serialize_calls(FakeClient())
+        results = []
+        results_lock = threading.Lock()
+
+        def worker():
+            result = serialized.method()
+            with results_lock:
+                results.append(result)
+
+        threads = [threading.Thread(target=worker) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert max_in_flight == 1
+        assert results == ["ok"] * 10
+
+    def test_passes_arguments_through(self):
+        class FakeClient:
+            def method(self, x, *, y):
+                return x + y
+
+        serialized = utils._serialize_calls(FakeClient())
+        assert serialized.method(1, y=2) == 3
+
+    def test_non_callable_attributes_pass_through_unwrapped(self):
+        class FakeClient:
+            configuration = "some-config-object"
+
+        serialized = utils._serialize_calls(FakeClient())
+        assert serialized.configuration == "some-config-object"
+
+
 class TestK8sClientCaching:
     """SFAM-2864: an uncached accessor built a fresh ApiClient (PoolManager + TLS
     connection) on every call, which OOMKilled the storage-node agent under
-    concurrent polling. The four accessors are now ``lru_cache``d singletons."""
+    concurrent polling. The four accessors are now ``thread_safe_cache``d
+    singletons -- plain ``functools.cache`` does not serialize concurrent
+    misses under free-threaded CPython (see TestThreadSafeCache)."""
 
     _ACCESSORS = (
         utils.get_k8s_apps_client,
@@ -240,4 +378,28 @@ class TestK8sClientCaching:
         assert first is second
         mock_core_v1_api.assert_called_once()
         mock_config.load_incluster_config.assert_called_once()
+
+    def test_get_k8s_core_client_is_thread_safe_under_concurrent_misses(self):
+        def slow_core_v1_api(*args, **kwargs):
+            time.sleep(0.05)
+            return MagicMock()
+
+        with patch.object(utils, "config"), \
+                patch.object(utils.client, "CoreV1Api", side_effect=slow_core_v1_api) as mock_core_v1_api:
+            results: list[object] = []
+            results_lock = threading.Lock()
+
+            def worker():
+                result = utils.get_k8s_core_client()
+                with results_lock:
+                    results.append(result)
+
+            threads = [threading.Thread(target=worker) for _ in range(20)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        mock_core_v1_api.assert_called_once()
+        assert len({id(r) for r in results}) == 1
 
