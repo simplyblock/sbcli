@@ -753,6 +753,17 @@ def get_alceml_name(alceml_id):
     return f"alceml_{alceml_id}"
 
 
+#: What _def_create_device_stack records on the device it is given: the bdevs
+#: of the stack it built and where the device is served. A caller that builds
+#: the stack of a device whose record does not hold these yet (add_device)
+#: writes them with the device's other changes; a field set there and not
+#: named here is lost.
+DEVICE_STACK_FIELDS = (
+    "testing_bdev", "hang_bdev", "alceml_bdev", "alceml_name", "pt_bdev",
+    "nvmf_nqn", "nvmf_ip", "nvmf_port",
+)
+
+
 def _def_create_device_stack(device_obj, snode, force=False, clear_data=False):
     db_controller = DBController()
 
@@ -862,10 +873,16 @@ def _def_create_device_stack(device_obj, snode, force=False, clear_data=False):
         for iface in snode.data_nics:
             if iface.ip4_address:
                 ret = rpc_client.listeners_create(subsystem_nqn, iface.trtype, iface.listen_address, snode.nvmf_port)
-                device_obj.nvmf_ip = iface.ip4_address
                 break
     else:
         logger.info(f"subsystem already exists {subsys_found}")
+    # Recorded whether the subsystem was made now or found: an add that built
+    # it and died before its write is run again, finds it, and would
+    # otherwise record a device with no address for the other nodes.
+    for iface in snode.data_nics:
+        if iface.ip4_address:
+            device_obj.nvmf_ip = iface.ip4_address
+            break
 
     if not namespace_found:
         logger.info(f"Adding {pt_name} to the subsystem")
@@ -2369,7 +2386,16 @@ def add_device(device_id, add_migration_task=True):
     device_obj.placement_size = placement
     logger.info("Setting device online")
     device_obj.status = NVMeDevice.STATUS_ONLINE
-    def _apply_online(d, o=dev_order, p=placement):
+    # The stack was built under this device's own id. The record has other
+    # names, or none: a device made by new_device_from_failed is a copy of the
+    # failed one and still names that one's alceml and subsystem. Written
+    # with the status, or the other nodes are sent to a subsystem that does
+    # not exist and the health check looks for bdevs that are not there.
+    stack = {field: getattr(device_obj, field) for field in DEVICE_STACK_FIELDS}
+
+    def _apply_online(d, o=dev_order, p=placement, built=stack):
+        for field, value in built.items():
+            setattr(d, field, value)
         d.cluster_device_order = o
         d.placement_size = p
         d.status = NVMeDevice.STATUS_ONLINE
