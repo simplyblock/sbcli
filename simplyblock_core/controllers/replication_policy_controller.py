@@ -864,8 +864,72 @@ def failover_group(group):
     #    the peer (2026-10-04, WordPress relocate: promote on site B refused with
     #    "not attached to a replication policy" against the emptied source group).
     results = _failover_group_from_target_copies(group)
+    if not results:
+        # 4. Fail-back across control planes. The peer group is in the peer's
+        #    records, not here, so neither case 1 nor 2 saw it; its members'
+        #    last data came home as copies on this cluster, tagged with the
+        #    peer's group (bed run 20261203-0241-ebs-splitdr, F3: the relocate
+        #    back refused with "promoted no members").
+        return _failback_group_from_local_copies(group, policy, former_policy)
     _attach_promoted_peer(group, results, former_policy)
     return results
+
+
+def _failback_group_from_local_copies(group, policy, former_policy):
+    """Fail-back of *group* when the group it came back from is on a peer
+    control plane: clone home the newest complete generation of the peer's
+    group of the same name from its copies on this cluster, as the fail-over
+    with the source cut off does (failover_replicated_group). The clones rejoin
+    *group* by name, and replicate back toward the peer.
+
+    Empty when there are no such copies, or when the peer's cluster cannot be
+    told: the copies name the peer's group but not its cluster, which comes
+    from *group*'s policy target, or from the only peer target here."""
+    peer_cluster_id = _peer_cluster_of_group(group, policy)
+    if not peer_cluster_id:
+        return []
+    own = (group.get_id() or "").split("/")[-1]
+    candidates: dict[str, int] = {}
+    for snap in db.get_snapshots(group.cluster_id):
+        gid = (getattr(snap, "group_id", "") or "").split("/")[-1]
+        name = (getattr(snap, "source_group", None) or {}).get("group_name", "")
+        if gid and gid != own and name == group.group_name:
+            candidates[gid] = max(candidates.get(gid, 0), getattr(snap, "created_at", 0) or 0)
+    # The newest group of that name first: an older one is from an earlier hand-off.
+    for gid in sorted(candidates, key=lambda g: candidates[g], reverse=True):
+        peer = ConsistencyGroup()
+        peer.uuid, peer.cluster_id, peer.group_name = gid, peer_cluster_id, group.group_name
+        results = _failover_group_from_target_copies(peer, on_cluster=group.cluster_id,
+                                                     source_cut_off=True)
+        if not results:
+            continue
+        logger.info("Fail-back of consistency group %s from the copies of peer group %s "
+                    "(cluster %s) on this cluster", group.group_name, gid, peer_cluster_id)
+        if _any_promoted(results):
+            _attach_reverse_replication(group, peer_cluster_id, former_policy)
+        return results
+    return []
+
+
+def _peer_cluster_of_group(group, policy):
+    """The cluster on a peer control plane that *group* replicates with: its
+    policy's target when that is a peer, else the only peer target of its
+    cluster; empty when there is none, or several and no policy to choose."""
+    if policy is not None:
+        try:
+            target = db.get_replication_target_by_id(policy.target_id)
+        except KeyError:
+            target = None
+        if target is not None and target.has_peer():
+            return target.target_cluster_id
+    peers = {t.target_cluster_id for t in db.get_replication_targets(group.cluster_id)
+             if t.has_peer()}
+    if len(peers) == 1:
+        return peers.pop()
+    if peers:
+        logger.error("Fail-back of consistency group %s: several peer clusters %s and no "
+                     "policy to choose one", group.group_name, sorted(peers))
+    return ""
 
 
 def _attach_reverse_replication(group, toward_cluster_id, former_policy):
