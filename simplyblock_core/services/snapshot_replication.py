@@ -46,6 +46,7 @@ from simplyblock_core.peer.protocol import (
     LandingRequest,
     SourceGroup,
     SourceHostAccess,
+    SourceOrigin,
     SourceSnapshot,
     SourceVolume,
 )
@@ -2500,6 +2501,30 @@ def _source_volume(snapshot):
     return SourceVolume(record=record, allowed_hosts=[SourceHostAccess(**h) for h in hosts])
 
 
+def _source_origin(snapshot):
+    """The volume the snapshot's source volume's lineage started from, when the
+    source is a clone that came over by a fail-over or a relocate; None when it
+    is its own origin. The relationship naming the origin is in this control
+    plane only: without it, the copy's cluster cannot resolve the handle a
+    PersistentVolume keeps after a fail-back home (realbed
+    20261203-0603-ebs-splitdr, F3: site-a's volume, relocated to site-b and
+    back, was "not found" by its own handle, and the VM never started)."""
+    lvol = getattr(snapshot, "lvol", None)
+    if lvol is None:
+        return None
+    from simplyblock_core.controllers import replication_policy_controller
+    origin, cluster_id = replication_policy_controller.lineage_origin(
+        lvol.get_id(), list(db.get_lvol_replication_objects()))
+    if origin is None or not cluster_id or origin.get_id() == lvol.get_id():
+        return None
+    return SourceOrigin(
+        lvol_id=origin.get_id(), cluster_id=cluster_id,
+        pool_id=getattr(origin, "pool_uuid", "") or "",
+        node_id=getattr(origin, "node_id", "") or "",
+        lvol_name=getattr(origin, "lvol_name", "") or "",
+        group_id=getattr(origin, "group_id", "") or "")
+
+
 def _source_group(snapshot):
     """The group of a group snapshot, with the source volumes of its generation;
     None for a snapshot outside a group, or when the group record is gone: the
@@ -2616,7 +2641,8 @@ def process_snap_replicate_finish(task, snapshot):
             used_size=snapshot.used_size or 0, data_uuid=snapshot.data_uuid or "",
             group_id=getattr(snapshot, "group_id", "") or "",
             group_seq=getattr(snapshot, "group_seq", 0) or 0,
-            volume=_source_volume(snapshot), group=_source_group(snapshot)),
+            volume=_source_volume(snapshot), group=_source_group(snapshot),
+            origin=_source_origin(snapshot)),
         sent_to=sent_to, predecessor_id=predecessor_id,
         partial_base=int(task.function_params.get("partial_base") or 0),
         chained_on=chained,

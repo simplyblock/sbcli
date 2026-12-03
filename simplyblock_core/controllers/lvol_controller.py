@@ -5,7 +5,7 @@ import random
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from simplyblock_core import constants, floors, index_ops, utils
@@ -6826,6 +6826,59 @@ def _connection_strings_after_failover(new_lvol) -> list:
     return [c.model_dump(by_alias=True) for c in conn]
 
 
+def _record_origin_hand_off(db_controller, copy, template, clone, cluster_id):
+    """On a fail-back home across control planes, record that the volume the
+    lineage started from handed off to *clone*.
+
+    A PersistentVolume keeps the handle of its first volume. After a relocate
+    to a peer control plane and back, the relationship naming that volume is
+    in the peer's records only; this control plane knows the clone came from
+    the peer's volume (*template*), not from the volume of the handle, which it
+    deleted when the data moved away. The CSI driver's chain walk then asked
+    this cluster about the handle's volume and got "not found", so the volume
+    was never mapped (realbed 20261203-0603-ebs-splitdr, F3). The copy carries
+    the origin (``source_origin``); the relationship origin -> clone makes the
+    handle resolve here, in one hop, as one database does after a round trip.
+
+    Written before the clone's own relationship (template -> clone), so that
+    one stays the clone's newest: a later fail-back of the clone goes to the
+    peer it came from, not to this cluster. Only when the origin was on this
+    cluster, the one asked about its handle; idempotent."""
+    origin = getattr(copy, "source_origin", None) or {}
+    origin_id = origin.get("lvol_id", "")
+    if (not origin_id or origin_id == template.get_id()
+            or origin.get("cluster_id") != cluster_id):
+        return
+    for rep in db_controller.get_lvol_replication_objects():
+        if (rep.source_lvol is not None and rep.target_lvol is not None
+                and rep.source_lvol.get_id() == origin_id
+                and rep.target_lvol.get_id() == clone.get_id()):
+            return
+    record = LVol()
+    record.uuid = origin_id
+    record.lvol_name = origin.get("lvol_name", "")
+    record.pool_uuid = origin.get("pool_id", "")
+    record.node_id = origin.get("node_id", "")
+    record.group_id = origin.get("group_id", "")
+    rep = LVolReplication()
+    rep.uuid = str(uuid.uuid4())
+    # Older than the clone's own relationship, which is written right after:
+    # records are ordered by create_dt, and two reads of the clock can agree.
+    rep.create_dt = str(datetime.now() - timedelta(microseconds=1))
+    rep.source_lvol = record
+    rep.target_lvol = clone
+    rep.source_cluster_id = cluster_id
+    rep.target_cluster_id = cluster_id
+    rep.mode = "failover"
+    rep.state = LVolReplication.STATE_FAILED_OVER
+    rep.direction = LVolReplication.DIRECTION_TO_TARGET
+    rep.target_nqn = clone.nqn
+    rep.target_ns_id = clone.ns_id
+    rep.write_to_db(db_controller.kv_store)
+    logger.info("Fail-back of %s: its origin %s on this cluster now resolves to %s",
+                template.get_id(), origin_id, clone.get_id())
+
+
 def failover_from_replicated_copy(template, copy, source_cluster_id):
     """Fail one consistency-group member over from a replicated copy on the peer,
     when the member's source record is gone.
@@ -6874,6 +6927,7 @@ def failover_from_replicated_copy(template, copy, source_cluster_id):
     new_lvol.status = LVol.STATUS_ONLINE
     _persist_clone_reclaiming_ghost_unique(db_controller, new_lvol)
 
+    _record_origin_hand_off(db_controller, copy, template, new_lvol, target_node.cluster_id)
     lvol_replication = LVolReplication()
     lvol_replication.uuid = str(uuid.uuid4())
     lvol_replication.create_dt = str(datetime.now())

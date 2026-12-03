@@ -1007,6 +1007,15 @@ def _lvol_handle(lvol, cluster_id=""):
     return f"{cluster_id}:{pool}:{lvol.get_id()}"
 
 
+def lineage_origin(lvol_id, reps=None):
+    """``(lvol_record, cluster_id)`` of the volume *lvol_id*'s lineage started
+    from, by this control plane's relationships (*reps*, oldest first; read
+    here when not given); ``(None, "")`` when *lvol_id* is its own origin."""
+    if reps is None:
+        reps = db.get_lvol_replication_objects()
+    return _lineage_origin(lvol_id, list(reps))
+
+
 def _lineage_origin(lvol_id, reps):
     """The volume a lineage started from: follow relationships TARGET -> SOURCE
     back to the oldest source. Returns ``(lvol_record, cluster_id)`` of that

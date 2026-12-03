@@ -1379,6 +1379,8 @@ def _record_copy(db, request, landing, leader, predecessor, copy_id):
                                   allowed_hosts=[h.to_entry() for h in source.volume.allowed_hosts])
     if source.group is not None:
         copy.source_group = source.group.model_dump()
+    if source.origin is not None:
+        copy.source_origin = source.origin.model_dump()
     if request.link == "source":
         copy.source_replicated_snap_uuid = source.snapshot_id
     elif request.link == "target":

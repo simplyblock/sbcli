@@ -15,6 +15,7 @@ from simplyblock_core.peer.protocol import (
     FinishRequest,
     SourceGroup,
     SourceHostAccess,
+    SourceOrigin,
     SourceSnapshot,
     SourceVolume,
 )
@@ -152,3 +153,47 @@ def test_a_copy_from_an_older_source_records_no_metadata():
 
 def test_the_peer_advertises_copy_metadata():
     assert "copy_metadata" in CAPABILITIES
+
+
+# ---------------------------------------------------------------- the origin
+
+def _lineage(origin, cluster):
+    def lineage_origin(lvol_id, reps=None):
+        return origin, cluster
+    return lineage_origin
+
+
+def test_a_clone_sends_the_volume_its_lineage_started_from(monkeypatch):
+    """Site-b's volume came over from site-a's by a relocate: the copy it ships
+    home names site-a's volume, the one the PersistentVolume's handle keeps."""
+    from simplyblock_core.controllers import replication_policy_controller as rpc
+    origin = LVol()
+    origin.uuid, origin.lvol_name, origin.pool_uuid = "ORIG", "pvc-data", "POOL_A"
+    origin.node_id, origin.group_id = "NODE_A", "CL_A/G_A"
+    monkeypatch.setattr(sr, "db", MagicMock())
+    monkeypatch.setattr(rpc, "lineage_origin", _lineage(origin, "CL_A"))
+    assert sr._source_origin(_snapshot()) == SourceOrigin(
+        lvol_id="ORIG", cluster_id="CL_A", pool_id="POOL_A", node_id="NODE_A",
+        lvol_name="pvc-data", group_id="CL_A/G_A")
+
+
+def test_a_volume_that_is_its_own_origin_sends_none(monkeypatch):
+    from simplyblock_core.controllers import replication_policy_controller as rpc
+    monkeypatch.setattr(sr, "db", MagicMock())
+    monkeypatch.setattr(rpc, "lineage_origin", _lineage(None, ""))
+    assert sr._source_origin(_snapshot()) is None
+
+
+def test_the_copy_records_the_origin_and_it_survives_the_wire():
+    origin = SourceOrigin(lvol_id="ORIG", cluster_id="CL_A", pool_id="POOL_A",
+                          node_id="NODE_A", lvol_name="pvc-data", group_id="CL_A/G_A")
+    wire = FinishRequest(source_cluster_id="SRC", landing_lvol_id="L", link="source",
+                         snapshot=SourceSnapshot(snapshot_id="S1", snap_name="s", size=1,
+                                                 origin=origin)).model_dump(mode="json")
+    copy = _record(FinishRequest.model_validate(wire).snapshot)
+    assert copy.source_origin == origin.model_dump()
+
+
+def test_a_copy_from_a_source_that_sends_no_origin_records_none():
+    copy = _record(SourceSnapshot(snapshot_id="S1", snap_name="s", size=1))
+    assert copy.source_origin == {}

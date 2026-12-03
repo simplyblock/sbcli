@@ -104,6 +104,7 @@ def test_a_leaderless_target_keeps_the_finish_pending(monkeypatch):
 
     monkeypatch.setattr(sr, "_deferred_chain_gate", lambda task, snap, to_source: "ok")
     monkeypatch.setattr(sr, "_previous_replicated_snapshot", lambda snap, to_source: None)
+    monkeypatch.setattr(sr, "_source_origin", lambda snap: None)
     monkeypatch.setattr(sr, "_task_peer", lambda task, snap: _Peer())
     snap = SimpleNamespace(get_id=lambda: "S", cluster_id="CL", snap_name="s", size=1,
                            used_size=0, data_uuid="", lvol=SimpleNamespace(get_id=lambda: "LV", to_dict=dict))
