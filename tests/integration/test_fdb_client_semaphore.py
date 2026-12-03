@@ -138,12 +138,14 @@ def test_a_semaphore_file_is_counted_for_the_process_that_holds_it():
     import sys
 
     before = _semaphore_files()
+    hold_a_lock = (
+        "import multiprocessing, sys\n"
+        "lock = multiprocessing.get_context('forkserver').Lock()\n"
+        "print(lock._semlock.name, flush=True)\n"
+        "sys.stdin.read()\n"
+    )
     holder = subprocess.Popen(
-        [sys.executable, "-c",
-         "import multiprocessing, sys\n"
-         "lock = multiprocessing.get_context('forkserver').Lock()\n"
-         "print(lock._semlock.name, flush=True)\n"
-         "sys.stdin.read()\n"],
+        [sys.executable, "-c", hold_a_lock],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         theirs = "sem." + holder.stdout.readline().strip().lstrip("/")
