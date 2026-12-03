@@ -48,6 +48,14 @@ on:
         description: 'Max logical volume count per storage node'
         required: false
         default: '30'
+      sn_api_memory_limit:
+        description: 'Memory limit for the storage-node management API container (not SPDK). Operator default is 512Mi, which failover runs OOM through.'
+        required: false
+        default: '1Gi'
+      sn_api_memory_request:
+        description: 'Memory request for the storage-node management API container. Moves with the limit: stating either replaces both.'
+        required: false
+        default: '512Mi'
       ssh_user:
         description: 'SSH user for client nodes'
         required: false
@@ -1857,6 +1865,16 @@ jobs:
           export JM_COUNT
           export JM_PERCENT="3"
           export ENABLE_JOURNAL_DEVICE
+          # The storage node's management API, not SPDK -- SPDK runs in its own
+          # pod with its cores pinned outside this cgroup, so this costs the
+          # data path nothing. The operator's default limit is 512Mi, which a
+          # failover run outgrows: run 46853908049 OOMKilled the container 14
+          # times on one worker, each kill taking the storage node offline,
+          # until the cluster sat below its n+2k floor and refused every
+          # further shutdown. Kept finite so a leaking agent is still evicted
+          # rather than taking the worker with it.
+          export SN_API_MEMORY_LIMIT="${{ github.event.inputs.sn_api_memory_limit || '1Gi' }}"
+          export SN_API_MEMORY_REQUEST="${{ github.event.inputs.sn_api_memory_request || '512Mi' }}"
           export ENVIRONMENT
           export DRIVE_SIZE_RANGE PCIE_MODEL
           # No default in the CRD and immutable on the cluster once set,

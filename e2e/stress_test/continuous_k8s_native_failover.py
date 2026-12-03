@@ -6201,9 +6201,13 @@ class K8sNativeRapidFailoverNoGapTest(RapidFioLifecycle,
     COLLECT_DUMP_LVSTORE_K8S = False
     COLLECT_DISTRIB_PLACEMENT_DUMPS_K8S = False
     # ...but they are collected after EVERY outage on a background thread,
-    # serially across nodes, placement for all nodes before any lvstore walk,
-    # dispatched into the pacing sleep so the gap is unaffected. Without this the
-    # run cannot be diagnosed: in k8s_native_rapid_failover_no_gap-20260911-032536
+    # serially across nodes, placement for all nodes before any lvstore walk.
+    # Dispatch is what keeps the gap clear; nothing in the loop may join the
+    # thread, because a dump here takes 14-22 minutes against a 90s gap ceiling
+    # (see the checkpoint, where a join used to cost the run 47 minutes).
+    # A dump still in flight when the next one is due is skipped, so the slowest
+    # case is lost dumps rather than a stalled loop. Without this the run cannot
+    # be diagnosed: in k8s_native_rapid_failover_no_gap-20260911-032536
     # two uninvolved nodes aborted in `lvs_update_on_failover_cpl` and the only
     # placement maps in the whole run were from the post-failure sweep, an hour
     # after the event.
@@ -6422,10 +6426,24 @@ class K8sNativeRapidFailoverNoGapTest(RapidFioLifecycle,
                     self.logger.info(
                         f"[checkpoint] {self._iter} outages -- validating"
                     )
-                    # Per-outage dumps are dispatched above; the checkpoint is
-                    # not gap-sensitive, so let an in-flight one finish here
-                    # rather than run it through FIO validation and churn.
-                    self.wait_for_node_dumps()
+                    # Deliberately NOT joining the in-flight dump here.
+                    #
+                    # The checkpoint was assumed not to be gap-sensitive, and it
+                    # is: checkpoint() runs before _pace_next_outage() in this
+                    # loop, so every second spent here lands inside the next
+                    # gap. wait_for_node_dumps() joins with a 900s timeout, and
+                    # a dump on this cluster takes 14-22 minutes, so the join
+                    # ran to its full timeout and the gap went with it -- run
+                    # 46853908049 fired its next outage 2857.3s after the nodes
+                    # came online against a 90s ceiling, twice, by which time
+                    # migration had long since drained and the outage tested
+                    # sequential failover instead of rapid failover.
+                    #
+                    # The dump is a daemon thread and is joined at failure and
+                    # in the finally block, which is what wait_for_node_dumps()
+                    # is documented for; letting it keep running across the
+                    # checkpoint costs nothing, because collect_node_dumps_async
+                    # already skips a dispatch while one is in flight.
                     self.collect_outage_diagnostics(f"checkpoint_{self._iter}")
 
                     # The balancing-aware health check runs here rather than in the

@@ -827,6 +827,39 @@ def shape_draft(cfg: dict) -> dict:
     if jd is not None:
         cluster["enableJournalDevice"] = jd
 
+    # How much memory the storage node's management API may use. The default is
+    # 512Mi, and a rapid-failover run outgrows it: run 46853908049 OOMKilled
+    # s-node-api-container on one worker 14 times, each kill taking the storage
+    # node offline, until the cluster sat at 2 nodes online against a floor of 3
+    # and the control plane correctly refused every further shutdown. The run
+    # then failed on the refusal rather than on anything it set out to test.
+    #
+    # The container sized here is node_webapp.py, not SPDK -- SPDK runs in a pod
+    # of its own with its cores pinned outside this cgroup -- so raising it costs
+    # the data path nothing. The limit is kept finite on purpose: it is what has
+    # the kubelet evict a leaking agent instead of losing the worker.
+    #
+    # Stated on the document rather than patched onto the cluster afterward,
+    # because the deployment is where the fleet's sizing is decided and the
+    # operator reads this block when it writes spec.storageNodes.
+    #
+    # Requests and limits move together: effectiveResources() takes the stated
+    # block wholesale, so stating limits alone would leave the container with no
+    # requests at all rather than with the default ones.
+    sn_mem_lim = (os.environ.get("SN_API_MEMORY_LIMIT", "") or "").strip()
+    sn_mem_req = (os.environ.get("SN_API_MEMORY_REQUEST", "") or "").strip()
+    if sn_mem_lim or sn_mem_req:
+        cluster["containerResources"] = {
+            "requests": {
+                "cpu": os.environ.get("SN_API_CPU_REQUEST", "") or "200m",
+                "memory": sn_mem_req or "256Mi",
+            },
+            "limits": {
+                "cpu": os.environ.get("SN_API_CPU_LIMIT", "") or "500m",
+                "memory": sn_mem_lim or "512Mi",
+            },
+        }
+
     # No default in the CRD and immutable on the cluster, so an unset fabric is
     # not a value the cluster can be corrected to later -- it is a cluster that
     # serves volumes over nothing, permanently. Discovery does not fill it in.
