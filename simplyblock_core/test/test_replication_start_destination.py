@@ -77,6 +77,9 @@ class _FakeDB:
     def get_replication_policy_for_lvol(self, _):
         return None
 
+    def get_replication_targets(self):
+        return []
+
 
 @pytest.fixture
 def db(monkeypatch):
