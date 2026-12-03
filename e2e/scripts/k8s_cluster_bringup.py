@@ -827,17 +827,18 @@ def shape_draft(cfg: dict) -> dict:
     if jd is not None:
         cluster["enableJournalDevice"] = jd
 
-    # How much memory the storage node's management API may use. The default is
-    # 512Mi, and a rapid-failover run outgrows it: run 46853908049 OOMKilled
-    # s-node-api-container on one worker 14 times, each kill taking the storage
-    # node offline, until the cluster sat at 2 nodes online against a floor of 3
-    # and the control plane correctly refused every further shutdown. The run
-    # then failed on the refusal rather than on anything it set out to test.
+    # How much memory the storage node's management API may use. The container
+    # sized here is node_webapp.py, not SPDK -- SPDK runs in a pod of its own
+    # with its cores pinned outside this cgroup -- so what is set here never
+    # reaches the data path.
     #
-    # The container sized here is node_webapp.py, not SPDK -- SPDK runs in a pod
-    # of its own with its cores pinned outside this cgroup -- so raising it costs
-    # the data path nothing. The limit is kept finite on purpose: it is what has
-    # the kubelet evict a leaking agent instead of losing the worker.
+    # Ordinarily nothing states it and the operator's defaults apply. The field
+    # exists because sizing was briefly suspected in SFAM-2864 and had to be
+    # ruled out: at 512Mi run 46853908049 OOMKilled the agent 14 times on one
+    # worker until the cluster fell below its n+2k floor, and at 1Gi run
+    # 47037967718 still took a worker from start to OOMKill in 3m11s while its
+    # peers sat at ~340Mi. A leak outruns any ceiling, so the answer was the
+    # product fix and not a bigger number here.
     #
     # Stated on the document rather than patched onto the cluster afterward,
     # because the deployment is where the fleet's sizing is decided and the

@@ -1859,14 +1859,20 @@ jobs:
           export ENABLE_JOURNAL_DEVICE
           # The storage node's management API, not SPDK -- SPDK runs in its own
           # pod with its cores pinned outside this cgroup, so this costs the
-          # data path nothing. The operator's default limit is 512Mi, which a
-          # failover run outgrows: run 46853908049 OOMKilled the container 14
-          # times on one worker, each kill taking the storage node offline,
-          # until the cluster sat below its n+2k floor and refused every
-          # further shutdown. Kept finite so a leaking agent is still evicted
-          # rather than taking the worker with it.
-          export SN_API_MEMORY_REQUEST="${SN_API_MEMORY_REQUEST:-512Mi}"
-          export SN_API_MEMORY_LIMIT="${SN_API_MEMORY_LIMIT:-1Gi}"
+          # data path nothing.
+          #
+          # These are the operator's own defaults, stated rather than inherited
+          # so a run says what it sized the agent at. Raising them was tried and
+          # is the wrong answer: SFAM-2864 is a leak, not a high-water mark --
+          # the accessors in simplyblock_core/utils built a fresh ApiClient, and
+          # so a fresh urllib3 PoolManager and TLS connection, on every call and
+          # never closed it. Run 46853908049 OOMKilled the container 14 times at
+          # 512Mi; run 47037967718 raised the limit to 1Gi and one worker still
+          # went from start to OOMKill in 3m11s while its peers sat at ~340Mi.
+          # No ceiling survives that, so the size is left at the product's and
+          # the leak is fixed in the product (b600bc1cc).
+          export SN_API_MEMORY_REQUEST="${SN_API_MEMORY_REQUEST:-256Mi}"
+          export SN_API_MEMORY_LIMIT="${SN_API_MEMORY_LIMIT:-512Mi}"
           export ENVIRONMENT
           export DRIVE_SIZE_RANGE PCIE_MODEL
           # No default in the CRD and immutable on the cluster once set,
