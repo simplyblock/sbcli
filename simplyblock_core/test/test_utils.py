@@ -284,6 +284,67 @@ class TestThreadSafeCache:
         assert len(calls) == 2
 
 
+class TestSerializeCalls:
+    """SFAM-2864 follow-up: the kubernetes python client has no documented
+    thread-safety guarantee, and deserializing a response is a known
+    concurrency hazard in it regardless of our own caching -- every generated
+    model constructs a fresh Configuration() when none is passed through
+    (kubernetes-client/python#2284), and under concurrent callers the
+    resulting contention on the global logging lock drove the storage-node
+    agent to OOM. utils._serialize_calls serializes every call into a client
+    instead of chasing that occurrence (and whatever the library's next
+    unaudited concurrency bug turns out to be) one at a time."""
+
+    def test_calls_are_mutually_exclusive(self):
+        in_flight = 0
+        max_in_flight = 0
+        lock = threading.Lock()
+
+        class FakeClient:
+            def method(self):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.05)
+                with lock:
+                    in_flight -= 1
+                return "ok"
+
+        serialized = utils._serialize_calls(FakeClient())
+        results = []
+        results_lock = threading.Lock()
+
+        def worker():
+            result = serialized.method()
+            with results_lock:
+                results.append(result)
+
+        threads = [threading.Thread(target=worker) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        assert max_in_flight == 1
+        assert results == ["ok"] * 10
+
+    def test_passes_arguments_through(self):
+        class FakeClient:
+            def method(self, x, *, y):
+                return x + y
+
+        serialized = utils._serialize_calls(FakeClient())
+        assert serialized.method(1, y=2) == 3
+
+    def test_non_callable_attributes_pass_through_unwrapped(self):
+        class FakeClient:
+            configuration = "some-config-object"
+
+        serialized = utils._serialize_calls(FakeClient())
+        assert serialized.configuration == "some-config-object"
+
+
 class TestK8sClientCaching:
     """SFAM-2864: an uncached accessor built a fresh ApiClient (PoolManager + TLS
     connection) on every call, which OOMKilled the storage-node agent under

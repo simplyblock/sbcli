@@ -4526,6 +4526,44 @@ def validate_config(config, upgrade=False):
     return all_isolated_cores
 
 
+# The kubernetes python client carries no documented thread-safety guarantee for concurrent calls
+# on one client instance -- asked directly upstream (kubernetes-client/python#1000), maintainers
+# neither confirmed nor denied it. It also has at least one known concurrency bug of its own:
+# every generated model's __init__ defaults to building a *fresh* Configuration() when none is
+# passed, and response deserialization (ApiClient.__deserialize_model) never passes one -- so a
+# single list call against a namespace with real pod counts can construct thousands of them
+# (kubernetes-client/python#2284, no fix released as of this client's pinned version). Each one
+# touches the process-global logging lock (Configuration.debug's setter calls
+# logger.setLevel()), and under concurrent callers that contention alone drove the storage-node
+# agent to OOM (SFAM-2864 follow-up) -- confirmed live: a thread dump taken mid-OOM had every
+# stuck thread parked in Configuration.__init__. Patching that one occurrence and leaving the
+# next concurrency bug in an unaudited library to be found the same way is a losing game, so
+# every call into a client built here is serialized instead, through _serialize_calls.
+_K8S_CLIENT_LOCK = threading.Lock()
+
+
+def _serialize_calls(k8s_client):
+    """Wrap every method call on ``k8s_client`` so at most one is ever in flight at a time.
+
+    Non-callable attribute access passes straight through. See the comment above
+    get_k8s_apps_client for why calls into this library are serialized at all rather than
+    patching individual concurrency bugs as they surface.
+    """
+    class _Serialized:
+        def __getattr__(self, name):
+            attr = getattr(k8s_client, name)
+            if not callable(attr):
+                return attr
+
+            @functools.wraps(attr)
+            def locked(*args, **kwargs):
+                with _K8S_CLIENT_LOCK:
+                    return attr(*args, **kwargs)
+            return locked
+
+    return _Serialized()
+
+
 # Cached as a process-local singleton: an uncached accessor built a fresh ApiClient (new
 # urllib3.PoolManager, new TLS connection to the apiserver) on every call, which OOMKilled the
 # storage-node agent under concurrent polling (SFAM-2864). Caching is safe because
@@ -4540,13 +4578,13 @@ def validate_config(config, upgrade=False):
 @thread_safe_cache
 def get_k8s_apps_client():
     config.load_incluster_config()
-    return client.AppsV1Api()
+    return _serialize_calls(client.AppsV1Api())
 
 
 @thread_safe_cache
 def get_k8s_core_client():
     config.load_incluster_config()
-    return client.CoreV1Api()
+    return _serialize_calls(client.CoreV1Api())
 
 
 def all_pods_ready(k8s_core_v1, statefulset_name, namespace, expected_replicas):
@@ -4568,13 +4606,13 @@ def all_pods_ready(k8s_core_v1, statefulset_name, namespace, expected_replicas):
 @thread_safe_cache
 def get_k8s_batch_client():
     config.load_incluster_config()
-    return client.BatchV1Api()
+    return _serialize_calls(client.BatchV1Api())
 
 
 @thread_safe_cache
 def get_k8s_custom_objects_client():
     config.load_incluster_config()
-    return client.CustomObjectsApi()
+    return _serialize_calls(client.CustomObjectsApi())
 
 
 def get_storage_node_api_log_type(mgmt_ip, name):
