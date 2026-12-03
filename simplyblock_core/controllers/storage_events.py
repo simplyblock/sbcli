@@ -16,7 +16,8 @@ def snode_add(node):
         db_object=node,
         caused_by=ec.CAUSED_BY_CLI,
         message=f"Storage node created {node.get_id()}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_add")
 
 
 def snode_delete(node):
@@ -29,7 +30,8 @@ def snode_delete(node):
         db_object=node,
         caused_by=ec.CAUSED_BY_CLI,
         message=f"Storage node deleted {node.get_id()}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_delete")
     if cluster.mode == "kubernetes":
         utils.patch_cr_node_status(
             group=constants.CR_GROUP,
@@ -52,7 +54,8 @@ def snode_status_change(node, new_state, old_status, caused_by=ec.CAUSED_BY_CLI)
         db_object=node,
         caused_by=caused_by,
         message=f"Storage node status changed from: {old_status} to: {new_state}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_status_change")
     if cluster.mode == "kubernetes":
         utils.patch_cr_node_status(
             group=constants.CR_GROUP,
@@ -76,7 +79,8 @@ def snode_health_check_change(node, new_state, old_status, caused_by=ec.CAUSED_B
         db_object=node,
         caused_by=caused_by,
         message=f"Storage node health check changed from: {old_status} to: {new_state}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_health_check_change")
     if cluster.mode == "kubernetes":
         utils.patch_cr_node_status(
             group=constants.CR_GROUP,
@@ -98,7 +102,8 @@ def snode_restart_failed(node):
         db_object=node,
         caused_by=ec.CAUSED_BY_CLI,
         message="Storage node LVStore recovery failed",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_restart_failed")
 
 
 def sync_site_returned(cluster, site, caused_by=ec.CAUSED_BY_MONITOR):
@@ -111,7 +116,8 @@ def sync_site_returned(cluster, site, caused_by=ec.CAUSED_BY_MONITOR):
         db_object=cluster,
         caused_by=caused_by,
         event_level=EventObj.LEVEL_WARN,
-        message=f"Site {site} returned")
+        message=f"Site {site} returned",
+        code="sync_site_returned")
 
 
 def snode_removal_aborted_fenced_secondary(node, secondary, port, caused_by=ec.CAUSED_BY_CLI):
@@ -129,7 +135,8 @@ def snode_removal_aborted_fenced_secondary(node, secondary, port, caused_by=ec.C
         event_level=EventObj.LEVEL_ERROR,
         message=(f"Removal aborted: secondary {secondary.get_id()} has port {port} for "
                  f"{node.lvstore} fenced by SPDK; restart this node to release it"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_removal_aborted_fenced_secondary")
 
 
 def snode_rpc_timeout(node, timeout_seconds, caused_by=ec.CAUSED_BY_MONITOR):
@@ -141,7 +148,8 @@ def snode_rpc_timeout(node, timeout_seconds, caused_by=ec.CAUSED_BY_MONITOR):
         caused_by=caused_by,
         event_level=EventObj.LEVEL_WARN,
         message=f"Storage node RPC timeout detected after {timeout_seconds} seconds",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_rpc_timeout")
 
 
 def snode_port_check_correlated(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
@@ -155,7 +163,8 @@ def snode_port_check_correlated(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
         caused_by=caused_by,
         event_level=EventObj.LEVEL_ERROR,
         message=f"Port checks failing cluster-wide, nodes not set down: {reason}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_port_check_correlated")
 
 
 def snode_orphaned_objects(node, orphans, caused_by=ec.CAUSED_BY_MONITOR):
@@ -174,7 +183,8 @@ def snode_orphaned_objects(node, orphans, caused_by=ec.CAUSED_BY_MONITOR):
         event_level=EventObj.LEVEL_ERROR,
         message=(f"{len(orphans)} orphaned lvstore object(s) on {node.lvstore} "
                  f"have no database record: {names}"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_orphaned_objects")
 
 
 def snode_distrib_io_error(node, vuid, error, count, reported_by,
@@ -202,7 +212,8 @@ def snode_distrib_io_error(node, vuid, error, count, reported_by,
                  f"this lvstore fail that IO whenever one of the stripe's nodes "
                  f"is down. Run 'sbctl cluster check' and involve support before "
                  f"the next node restart."),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_distrib_io_error")
 
 
 def snode_lvs_member_register_failing(node, lvs_name, lvol_count, window_sec, last_error,
@@ -232,7 +243,8 @@ def snode_lvs_member_register_failing(node, lvs_name, lvol_count, window_sec, la
                  f"instead of sending deltas. Restarting the node rebuilds its copy of "
                  f"the lvstore; check the SPDK log of this node for blobstore metadata "
                  f"errors first."),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_lvs_member_register_failing")
 
 
 def snode_lvs_member_repair(node, lvs_name, stage, detail, previous_repair_at=None,
@@ -272,7 +284,8 @@ def snode_lvs_member_repair(node, lvs_name, stage, detail, previous_repair_at=No
         caused_by=caused_by,
         event_level=level,
         message=msg,
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_lvs_member_repair")
 
 
 def snode_lvs_member_auto_restart(node, lvs_name, stage, detail,
@@ -320,7 +333,8 @@ def snode_lvs_member_auto_restart(node, lvs_name, stage, detail,
         caused_by=caused_by,
         event_level=level,
         message=msg,
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_lvs_member_auto_restart")
 
 
 def snode_lvs_member_blocks_delta(node, lvs_name, transfers, since_sec, last_error,
@@ -340,7 +354,8 @@ def snode_lvs_member_blocks_delta(node, lvs_name, transfers, since_sec, last_err
                  f"volume ({last_error}). A delta is only correct with the landing volume "
                  f"chained on every member of the lvstore, so full copies continue until "
                  f"this member's copy of {lvs_name} is repaired."),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_lvs_member_blocks_delta")
 
 
 def snode_fence_loop_detected(node, port, lvstore, releases, window_sec,
@@ -365,7 +380,8 @@ def snode_fence_loop_detected(node, port, lvstore, releases, window_sec,
                  f"Leaving the port blocked for up to {window_sec}s instead of "
                  f"feeding the loop. Check the 'distr error' events for the "
                  f"affected distrib."),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="snode_fence_loop_detected")
 
 
 def jm_repl_tasks_found(node, jm_vuid, caused_by=ec.CAUSED_BY_MONITOR):
@@ -377,7 +393,8 @@ def jm_repl_tasks_found(node, jm_vuid, caused_by=ec.CAUSED_BY_MONITOR):
         caused_by=caused_by,
         event_level=EventObj.LEVEL_WARN,
         message=f"JM replication task found for jm {jm_vuid}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_repl_tasks_found")
 
 
 def jm_wiped_after_corruption(node, failed_at, error, caused_by=ec.CAUSED_BY_MONITOR):
@@ -392,7 +409,8 @@ def jm_wiped_after_corruption(node, failed_at, error, caused_by=ec.CAUSED_BY_MON
         event_level=EventObj.LEVEL_WARN,
         message=(f"JM of node {node.get_id()} was corrupt ({failed_at} failed: {error}); "
                  f"it was wiped and re-created, and is resynced from the peer JMs"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_wiped_after_corruption")
 
 
 def jm_corrupt_not_wiped(node, failed_at, error, reason, caused_by=ec.CAUSED_BY_MONITOR):
@@ -408,7 +426,8 @@ def jm_corrupt_not_wiped(node, failed_at, error, reason, caused_by=ec.CAUSED_BY_
         message=(f"JM of node {node.get_id()} is corrupt ({failed_at} failed: {error}) and was "
                  f"NOT wiped: {reason}. The node cannot restart until the journal is repaired "
                  f"or its peer JMs are online again"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_corrupt_not_wiped")
 
 
 def jm_raid_not_rebuilt(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
@@ -423,7 +442,8 @@ def jm_raid_not_rebuilt(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
         event_level=EventObj.LEVEL_WARN,
         message=(f"JM raid of node {node.get_id()} was not rebuilt over the node's current "
                  f"devices: {reason}. It keeps the layout it has until the node is restarted"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_raid_not_rebuilt")
 
 
 def jm_raid_rebuild_failing(node, error, caused_by=ec.CAUSED_BY_MONITOR):
@@ -438,7 +458,8 @@ def jm_raid_rebuild_failing(node, error, caused_by=ec.CAUSED_BY_MONITOR):
         event_level=EventObj.LEVEL_CRITICAL,
         message=(f"JM raid rebuild of node {node.get_id()} is failing ({error}). The node has "
                  f"no JM of its own until it succeeds; the rebuild is repeated until it does"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_raid_rebuild_failing")
 
 
 def jm_raid_rebuild_kept(node, task_id, stage, ending, result, times, caused_by=ec.CAUSED_BY_MONITOR):
@@ -455,7 +476,8 @@ def jm_raid_rebuild_kept(node, task_id, stage, ending, result, times, caused_by=
                  f"({ending}: {result}): it still owes its {stage} stage and was kept, for the "
                  f"{times}. time. It runs until the stage is done or the node is removed, and "
                  f"no other node's JM raid is rebuilt meanwhile"),
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="jm_raid_rebuild_kept")
 
 
 def node_ports_changed(node, caused_by=ec.CAUSED_BY_MONITOR):
@@ -469,7 +491,8 @@ def node_ports_changed(node, caused_by=ec.CAUSED_BY_MONITOR):
         caused_by=caused_by,
         event_level=EventObj.LEVEL_WARN,
         message=f"Storage node ports set, LVol:{node.lvol_subsys_port} RPC:{node.rpc_port} Internal:{node.nvmf_port}",
-        node_id=node.get_id())
+        node_id=node.get_id(),
+        code="node_ports_changed")
     if cluster.mode == "kubernetes":
         utils.patch_cr_node_status(
             group=constants.CR_GROUP,

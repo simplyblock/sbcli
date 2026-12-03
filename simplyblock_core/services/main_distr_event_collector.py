@@ -773,7 +773,8 @@ def check_jm_compression_backlog(client, snode, alerted):
                          f"up; journal replay on the next restart or failover "
                          f"grows with every record."),
                 node_id=snode.get_id(),
-                event_level="Error")
+                event_level="Error",
+                code="jm_compression_backlog")
         except Exception as event_error:
             logger.warning(
                 f"Could not log JM compression backlog event: {event_error}")

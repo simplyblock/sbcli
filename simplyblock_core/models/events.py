@@ -15,6 +15,11 @@ class EventObj(BaseModel):
 
     caused_by: str = ""
     cluster_uuid: str = ""
+    #: The situation the entry reports, stable and precise where ``event``
+    #: is coarse (STATUS_CHANGE covers a status change, an RPC timeout and a
+    #: device shrink alike): the name of the helper that wrote it, e.g.
+    #: ``snode_rpc_timeout``. Empty on entries written before it existed.
+    code: str = ""
     count: int = 1
     date: int = 0
     domain: str = ""
