@@ -1403,12 +1403,14 @@ def test_a_new_data_partition_of_a_drive_already_cut_is_added_as_it_is(env):
     assert device_controller.jm_raid_target_members(env.node()) == _members(5)
 
 
-def test_an_added_device_records_the_stack_that_was_built_for_it(env):
+@pytest.mark.parametrize("kind", ["aio", "nvme"])
+def test_an_added_device_records_the_stack_that_was_built_for_it(env, kind):
     """Talos lab, 2026-12-02: a device made by new-device-from-failed is a
     copy of the failed one. add_device built its stack under the new id and
     wrote back the status alone, so the record named the failed device's
     alceml and subsystem: the other nodes could not connect to it and every
-    node's health check failed for minutes."""
+    node's health check failed for minutes. Seen with block devices; the
+    path is the same one for an NVMe device."""
     device_id = _device_id(1, 8)
     old = "7ca2ff8f"
 
@@ -1417,9 +1419,13 @@ def test_an_added_device_records_the_stack_that_was_built_for_it(env):
         dev.uuid = device_id
         dev.cluster_id = CLUSTER
         dev.node_id = NODES[0]
-        dev.bdev_type = "aio"
         dev.serial_number = "D8"
-        dev.nvme_bdev = utils.aio_bdev_name_for_serial("D8")
+        if kind == "aio":
+            dev.bdev_type = "aio"
+            dev.nvme_bdev = utils.aio_bdev_name_for_serial("D8")
+        else:
+            # The data partition of an NVMe drive that is already cut.
+            dev.nvme_controller, dev.nvme_bdev, dev.is_partition = "nvme_8", "nvme_8n1p2", True
         dev.status = NVMeDevice.STATUS_NEW
         dev.cluster_device_order = -1
         dev.alceml_bdev = dev.alceml_name = f"alceml_{old}"
