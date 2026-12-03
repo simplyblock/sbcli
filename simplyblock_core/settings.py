@@ -43,11 +43,6 @@ class Settings(BaseSettings):
         Literal["disabled", "anonymous", "authenticated"],
         Field(description="Connect to internal services via TLS."),
     ] = "disabled"
-    tls_provider: Annotated[
-        Literal["openshift", "cert-manager"] | None,
-        Field(description="Provider for TLS certificates in the cluster."),
-        BeforeValidator(lambda x: None if x == "None" else x),
-    ] = None
     tls_certificate: Path = Path("/etc/simplyblock/tls/tls.crt")
     tls_key: Path = Path("/etc/simplyblock/tls/tls.key")
     tls_certificate_authority: Path = Path("/etc/simplyblock/tls/ca.crt")
@@ -99,14 +94,6 @@ class Settings(BaseSettings):
                 "SB_TLS_CONNECT != 'disabled' requires certificate authority to exist"
             )
 
-        return self
-
-    @model_validator(mode="after")
-    def validate_tls_provider(self):
-        if self.tls_connect != "disabled" and self.tls_provider is None:
-            raise ValueError(
-                "TLS provider needs to be configured for TLS connections to be used"
-            )
         return self
 
     def make_server_ssl_context(self):

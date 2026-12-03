@@ -122,17 +122,14 @@ def _tls_secret_names(doc: dict) -> set[str]:
     spec = doc["spec"]
     volumes = spec.get("volumes") or spec["template"]["spec"]["volumes"]
     (tls,) = [v for v in volumes if v["name"] == "tls"]
-    if "secret" in tls:
-        return {tls["secret"]["secretName"]}
-    return {s["secret"]["name"] for s in tls["projected"]["sources"] if "secret" in s}
+    return {tls["secret"]["secretName"]}
 
 
 def test_the_spdk_pod_mounts_the_recorded_secret():
-    for provider in ("cert-manager", "openshift"):
-        (pod,) = [d for d in _render("storage_deploy_spdk.yaml.j2", TLS_PROVIDER=provider,
-                                     SPDK_PROXY_TLS_SECRET="sb-prod-spdk-proxy-tls")
-                  if d["kind"] == "Pod"]
-        assert _tls_secret_names(pod) == {"sb-prod-spdk-proxy-tls"}, provider
+    (pod,) = [d for d in _render("storage_deploy_spdk.yaml.j2",
+                                 SPDK_PROXY_TLS_SECRET="sb-prod-spdk-proxy-tls")
+              if d["kind"] == "Pod"]
+    assert _tls_secret_names(pod) == {"sb-prod-spdk-proxy-tls"}
 
 
 def test_the_init_job_mounts_the_recorded_secret():
@@ -160,11 +157,9 @@ def test_a_secret_name_yaml_would_read_as_another_type_stays_a_string():
     unquoted in the template YAML reads it as a bool, a null, or an int,
     which Kubernetes refuses as a Secret reference."""
     for name in ("true", "null", "123"):
-        for provider in ("cert-manager", "openshift"):
-            (pod,) = [d for d in _render("storage_deploy_spdk.yaml.j2", TLS_PROVIDER=provider,
-                                         SPDK_PROXY_TLS_SECRET=name)
-                      if d["kind"] == "Pod"]
-            assert _tls_secret_names(pod) == {name}, (name, provider)
+        (pod,) = [d for d in _render("storage_deploy_spdk.yaml.j2", SPDK_PROXY_TLS_SECRET=name)
+                  if d["kind"] == "Pod"]
+        assert _tls_secret_names(pod) == {name}, name
         (job,) = _render("storage_init_job.yaml.j2", SPDK_PROXY_TLS_SECRET=name)
         assert _tls_secret_names(job) == {name}, name
 
