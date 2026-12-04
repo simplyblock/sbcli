@@ -1332,9 +1332,11 @@ def _new_whole_drive(env, index=4):
     return dev.uuid
 
 
-def _adding(env, cut_works=True):
+def _adding(env, cut_works=True, check_stack=False):
     """add_device with the data plane replaced: the drive is cut into a
-    journal partition and one data partition when the node is asked to."""
+    journal partition and one data partition when the node is asked to.
+    The check that the built stack is on the node is skipped unless
+    check_stack: the fake data plane holds no subsystems."""
     def _cut(rpc_client, nvme, snode, num_partitions, jm_percent, partition_size, nbd_index):
         if cut_works:
             env.bdevs.extend({"name": f"{nvme.nvme_bdev}p{i}", "block_size": 4096,
@@ -1347,6 +1349,8 @@ def _adding(env, cut_works=True):
     stack.enter_context(patch.object(storage_node_ops, "_connect_to_remote_devs", return_value=[]))
     stack.enter_context(patch("simplyblock_core.distr_controller.send_cluster_map_add_device"))
     stack.enter_context(patch.object(tasks_controller, "add_new_device_mig_task"))
+    if not check_stack:
+        stack.enter_context(patch.object(device_controller, "_missing_stack_layers", return_value=[]))
     return stack
 
 
@@ -1401,6 +1405,107 @@ def test_a_new_data_partition_of_a_drive_already_cut_is_added_as_it_is(env):
 
     cut.assert_not_called()
     assert device_controller.jm_raid_target_members(env.node()) == _members(5)
+
+
+def _returned_drive(env, index=4):
+    """A device made by new_device_from_failed on a node that cuts its drives:
+    a copy of the failed record, so it names the failed drive's data partition.
+    The drive is attached again (its namespace answers) and carries no
+    partition: nvme_<index>n1p2 is not on the node."""
+    device_id = _new_whole_drive(env, index)
+
+    def _as_copied_partition(node):
+        for dev in node.nvme_devices:
+            if dev.get_id() == device_id:
+                dev.nvme_bdev = dev.device_name = f"nvme_{index}n1p2"
+                dev.is_partition = True
+
+    env.db.atomic_update(env.node(), _as_copied_partition)
+    env.absent.add(f"nvme_{index}n1p2")
+    return device_id
+
+
+def _built_stack(device_obj, snode, force=False, clear_data=False):
+    """_def_create_device_stack as it reports itself: the names are set, and
+    True is returned whatever was built (force forgives a failed layer)."""
+    device_obj.alceml_bdev = device_obj.alceml_name = f"alceml_{device_obj.get_id()}"
+    device_obj.pt_bdev = f"alceml_{device_obj.get_id()}_PT"
+    device_obj.nvmf_nqn = f"nqn.2023-02.io.simplyblock:n:dev:{device_obj.get_id()}"
+    return True
+
+
+def test_a_returned_drive_with_no_partitions_is_cut_like_a_new_one(env):
+    """Talos lab, 2026-12-04, NVMe: a drive brought back with
+    new-device-from-failed came back bare, and its record (a copy of the
+    failed one) named the data partition nvme_5n1p2. add_device took the
+    record for a partition, did not cut the drive, and built the stack on a
+    bdev that was not there."""
+    device_id = _returned_drive(env)
+
+    with _adding(env) as stack:
+        cut = stack.enter_context(patch.object(
+            storage_node_ops, "_create_device_partitions",
+            wraps=storage_node_ops._create_device_partitions))
+        assert device_controller.add_device(device_id) == device_id
+
+    assert cut.call_count == 1
+    assert cut.call_args.args[1].nvme_bdev == "nvme_4n1"
+    dev = _device(env, device_id)
+    assert (dev.nvme_bdev, dev.is_partition, dev.status) == ("nvme_4n1p2", True, ONLINE)
+    assert device_controller.jm_raid_target_members(env.node()) == _members(5)
+    assert len(env.reshape_tasks()) == 1
+
+
+def test_a_partition_record_whose_drive_carries_another_table_is_not_cut(env):
+    """The partition the record names is missing but the drive has others: a
+    table that is not this node's is not cut over, and nothing is built."""
+    device_id = _returned_drive(env)
+    env.bdevs.append({"name": "nvme_4n1p1", "block_size": 4096, "num_blocks": 10})
+
+    with _adding(env, check_stack=True) as stack:
+        cut = stack.enter_context(patch.object(device_controller, "_cut_new_drive"))
+        assert device_controller.add_device(device_id) is False
+
+    cut.assert_not_called()
+    dev = _device(env, device_id)
+    assert (dev.nvme_bdev, dev.status) == ("nvme_4n1p2", NVMeDevice.STATUS_NEW)
+    assert env.reshape_tasks() == []
+
+
+def test_a_device_whose_stack_was_not_built_is_not_set_online(env):
+    """Talos lab, 2026-12-04: the alceml could not be created ("Bad address"),
+    _def_create_device_stack reported success anyway (force=True), and the
+    device was set online with nothing under it: every other node failed to
+    connect to it and the node's health stayed false."""
+    device_id = _new_whole_drive(env)
+    env.absent.add(f"alceml_{device_id}")
+
+    with _adding(env, check_stack=True) as stack:
+        stack.enter_context(patch.object(device_controller, "_def_create_device_stack",
+                                         side_effect=_built_stack))
+        connect = stack.enter_context(patch.object(storage_node_ops, "_connect_to_remote_devs",
+                                                   return_value=[]))
+        assert device_controller.add_device(device_id) is False
+
+    assert _device(env, device_id).status == NVMeDevice.STATUS_NEW
+    connect.assert_not_called()
+    assert env.reshape_tasks() == []
+
+
+def test_a_device_whose_stack_is_on_the_node_is_set_online(env):
+    """The check passes a stack that is there: the alceml, its passthrough,
+    and the subsystem that holds the passthrough."""
+    device_id = _new_whole_drive(env)
+    for rpc in env.rpcs.values():
+        rpc.mock.subsystem_get.side_effect = lambda nqn: {
+            "nqn": nqn, "namespaces": [{"name": f"alceml_{nqn.rsplit(':', 1)[1]}_PT"}]}
+
+    with _adding(env, check_stack=True) as stack:
+        stack.enter_context(patch.object(device_controller, "_def_create_device_stack",
+                                         side_effect=_built_stack))
+        assert device_controller.add_device(device_id) == device_id
+
+    assert _device(env, device_id).status == ONLINE
 
 
 @pytest.mark.parametrize("kind", ["aio", "nvme"])

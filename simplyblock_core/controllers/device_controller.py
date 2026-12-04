@@ -2342,6 +2342,49 @@ def _cut_new_drive(snode: StorageNode, device_obj: NVMeDevice) -> list[str] | No
     return [part.get_id() for part in others]
 
 
+def _bare_drive_of_missing_partition(snode: StorageNode,
+                                     device_obj: NVMeDevice) -> tuple[str, str, int] | None:
+    """The drive of a partition record that is not there, when the drive came
+    back with no partitions at all: (namespace bdev, device name, size).
+
+    None when the partition is there (its stack is built on it as before),
+    when the record names no partition of a namespace, when the namespace is
+    not attached, or when the namespace carries other partitions: a table that
+    is not this node's is not cut over."""
+    namespace, sep, number = device_obj.nvme_bdev.rpartition("p")
+    if not sep or not number.isdigit() or not namespace:
+        return None
+    rpc_client = snode.rpc_client()
+    if rpc_client.bdev_get(device_obj.nvme_bdev):
+        return None
+    bdev = rpc_client.bdev_get(namespace)
+    if not bdev:
+        logger.error("Neither %s nor its drive %s is attached on node %s",
+                     device_obj.nvme_bdev, namespace, snode.get_id())
+        return None
+    probe = NVMeDevice(device_obj.to_dict())
+    probe.nvme_bdev = namespace
+    found = storage_node_ops._search_for_partitions(rpc_client, probe)
+    if found:
+        logger.error("Drive %s carries partitions %s but not %s; it is not cut over",
+                     namespace, sorted(p.nvme_bdev for p in found), device_obj.nvme_bdev)
+        return None
+    return namespace, namespace, bdev["block_size"] * bdev["num_blocks"]
+
+
+def _missing_stack_layers(snode: StorageNode, device_obj: NVMeDevice) -> list[str]:
+    """The layers of a device's stack that are not on the node: its alceml,
+    its passthrough, and its subsystem holding the passthrough."""
+    rpc_client = snode.rpc_client()
+    missing = [name for name in (device_obj.alceml_bdev, device_obj.pt_bdev)
+               if not name or not rpc_client.bdev_get(name)]
+    subsystem = rpc_client.subsystem_get(device_obj.nvmf_nqn) if device_obj.nvmf_nqn else None
+    if not subsystem or not any(ns.get("name") == device_obj.pt_bdev
+                                for ns in subsystem.get("namespaces") or []):
+        missing.append(device_obj.nvmf_nqn or "subsystem")
+    return missing
+
+
 def add_device(device_id, add_migration_task=True):
     db_controller = DBController()
     try:
@@ -2367,8 +2410,19 @@ def add_device(device_id, add_migration_task=True):
 
     logger.info(f"Adding device {device_id}")
     more_partitions: list[str] = []
-    if (_node_cuts_its_drives(snode) and device_obj.bdev_type != "aio"
-            and not device_obj.is_partition):
+    cuts = _node_cuts_its_drives(snode) and device_obj.bdev_type != "aio"
+    if cuts and device_obj.is_partition:
+        # A device made by new_device_from_failed is a copy of the failed one,
+        # which on a node that cuts its drives names a partition. The drive
+        # that comes back in its place carries none: a replacement is blank,
+        # and the failed drive's table was not kept. It is cut like a new one.
+        whole = _bare_drive_of_missing_partition(snode, device_obj)
+        if whole is not None:
+            logger.info("Drive of device %s came back with no partitions (%s is not there); "
+                        "it is cut like a new drive", device_id, device_obj.nvme_bdev)
+            device_obj.nvme_bdev, device_obj.device_name, device_obj.size = whole
+            device_obj.is_partition = False
+    if cuts and not device_obj.is_partition:
         # A whole drive on a node whose drives are cut: without its journal
         # partition the node's JM raid could never grow onto it.
         cut = _cut_new_drive(snode, device_obj)
@@ -2379,6 +2433,14 @@ def add_device(device_id, add_migration_task=True):
     ret = _def_create_device_stack(device_obj, snode, force=True, clear_data=True)
     if not ret:
         logger.error("Failed to create device stack")
+        return False
+    # force=True above forgives a layer that fails to build, which a device
+    # that is about to serve data cannot have: it would be set online with
+    # nothing under it, the other nodes would fail to connect to it, and the
+    # node's health would stay false.
+    missing = _missing_stack_layers(snode, device_obj)
+    if missing:
+        logger.error("Device %s is not added: its stack is missing %s", device_id, missing)
         return False
     dev_order = storage_node_ops.get_next_cluster_device_order(db_controller, snode.cluster_id)
     device_obj.cluster_device_order = dev_order
