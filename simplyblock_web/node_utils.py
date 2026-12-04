@@ -184,14 +184,17 @@ DEV_ROOT = "/dev"
 # The /dev/disk directories a persistent name is taken from, in the order a
 # device's preferred link is looked for.
 #
-# The ones left out are left out for the same reason. by-uuid and by-label name
-# the filesystem on the device, which mkfs writes and which moves to whatever
-# disk an image is restored onto; by-path names the slot the device is plugged
-# into, which is the enclosure's enumeration order rather than the device's own
-# name and hands its link to the replacement when a disk is swapped. All of them
-# survive a reboot and none of them identifies the device, so recording one
-# would answer the wrong question stably.
-PERSISTENT_LINK_DIRS = ("by-partuuid", "by-id")
+# by-uuid and by-label are left out. They name the filesystem on the device,
+# which mkfs writes and which moves to whatever disk an image is restored onto,
+# so they name the content rather than the device.
+#
+# by-path names the slot the device is plugged into, and hands its link to the
+# replacement when a disk is swapped, so it ranks after every link that names
+# the device (_persistent_link_rank). It is still the better of the two names a
+# device without such a link has left. A virtio-blk disk without a serial
+# publishes no by-id link, and its kernel name moves whenever a disk ahead of it
+# is added or removed, while its PCI address moves only with its own slot.
+PERSISTENT_LINK_DIRS = ("by-partuuid", "by-id", "by-path")
 
 # by-id links built from an identifier the device reports about itself, rather
 # than from strings assembled around it.
@@ -213,13 +216,33 @@ def _persistent_link_rank(link: str) -> int:
     written in the partition table on the device itself: it survives the disk
     being re-exported under another serial, which a hypervisor or an enclosure
     swap does and which renames every by-id link the partition has.
+
+    The by-path links come last. Among them the pci- link comes first: udev's
+    current rules name a virtio device that way, and the virtio-pci- link
+    beside it is kept only for compatibility with older rules.
     """
     directory = os.path.basename(os.path.dirname(link))
     if directory == "by-partuuid":
         return 0
     if directory == "by-id" and os.path.basename(link).startswith(_SELF_REPORTED_PREFIXES):
         return 1
+    if directory == "by-path":
+        return 3 if os.path.basename(link).startswith("pci-") else 4
     return 2
+
+
+def _identity_link(links: list[str]) -> str:
+    """The best of a device's links that names the device rather than its slot.
+
+    It seeds the synthetic serial of a disk that reports none. The seed was
+    taken before by-path links were read, so a disk whose only links are
+    by-path ones was seeded from its kernel name: seeding it from its slot now
+    would give a deployed node's own disk another serial.
+    """
+    for link in links:
+        if os.path.basename(os.path.dirname(link)) != "by-path":
+            return link
+    return ""
 
 
 def read_persistent_links(dev_root: str = DEV_ROOT) -> dict[str, list[str]]:
@@ -353,7 +376,7 @@ def get_block_devices_info() -> list[dict]:
             serial = wwn
         synthetic = False
         if not serial:
-            seed = f"{hostname}|{by_id_path or name}|{dev.get('size') or 0}"
+            seed = f"{hostname}|{_identity_link(by_id_paths) or name}|{dev.get('size') or 0}"
             serial = "SYN-" + hashlib.sha1(seed.encode()).hexdigest()[:16]
             synthetic = True
         numa_node = int(_read_sysfs(f"/sys/block/{name}/device/numa_node") or -1)

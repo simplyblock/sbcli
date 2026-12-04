@@ -23,9 +23,11 @@ Covered:
   - detect_lblk_devices: the persistent name is what the node config records.
 """
 
+import json
 import os
 import tempfile
 import unittest
+from typing import ClassVar
 from unittest.mock import patch
 
 from simplyblock_core import utils
@@ -228,12 +230,31 @@ class TestReadingThePersistentLinks(unittest.TestCase):
             links["nvme8n1"][0],
             os.path.join(dev, "disk/by-id/nvme-uuid.8a695f15-8227-4b90-a0d5-66b9e72b496f"))
 
-    def test_the_slot_is_never_a_persistent_name(self):
-        # by-path survives a reboot and moves to the replacement when a disk is
-        # swapped, which is the one failure a persistent name exists to
-        # prevent, arriving under a name that looks like it prevents it.
-        dev = self._dev({"disk/by-path/pci-0000:09:03.0-scsi-0:0:0:2": "sda"})
-        self.assertEqual(node_utils.read_persistent_links(dev), {})
+    def test_a_slot_names_a_device_with_no_other_link(self):
+        # A virtio-blk disk without a serial publishes no by-id link, only its
+        # slot. The slot is the better of the two names it has left: /dev/vdb
+        # moves when a disk ahead of it is added or removed, the PCI address
+        # only with the disk's own slot. The pci- link comes before virtio-pci-,
+        # which udev keeps only for compatibility with older rules.
+        dev = self._dev({
+            "disk/by-path/virtio-pci-0000:00:08.0": "vdb",
+            "disk/by-path/pci-0000:00:08.0": "vdb",
+        })
+        self.assertEqual(node_utils.read_persistent_links(dev)["vdb"], [
+            os.path.join(dev, "disk/by-path/pci-0000:00:08.0"),
+            os.path.join(dev, "disk/by-path/virtio-pci-0000:00:08.0"),
+        ])
+
+    def test_a_slot_ranks_after_every_name_of_the_device(self):
+        # by-path moves to the replacement when a disk is swapped, so a device
+        # that answers to anything else is recorded by that.
+        dev = self._dev({
+            "disk/by-path/pci-0000:00:09.0": "vdc",
+            "disk/by-id/virtio-data01": "vdc",
+        })
+        self.assertEqual(
+            node_utils.read_persistent_links(dev)["vdc"][0],
+            os.path.join(dev, "disk/by-id/virtio-data01"))
 
     def test_the_filesystems_own_names_are_never_persistent_names(self):
         # Both are written by mkfs and both move to whatever disk an image is
@@ -253,6 +274,47 @@ class TestReadingThePersistentLinks(unittest.TestCase):
 
     def test_a_host_with_no_link_directory_is_not_a_failure(self):
         self.assertEqual(node_utils.read_persistent_links(tempfile.mkdtemp()), {})
+
+
+class TestASerialLessVirtioDisk(unittest.TestCase):
+    """A virtio-blk disk without a serial, as a QEMU guest without serial= on
+    the drive presents it: no SERIAL, no WWN, and only by-path links."""
+
+    LSBLK: ClassVar[dict] = {"blockdevices": [
+        {"name": "vdb", "kname": "vdb", "type": "disk", "size": 1 << 30,
+         "serial": "", "wwn": "", "mountpoint": None, "model": "",
+         "rota": False, "ro": False, "vendor": "0x1af4", "children": []},
+    ]}
+    VDB_BY_PATH = "/dev/disk/by-path/pci-0000:00:08.0"
+
+    def _inventory(self, links):
+        with patch.object(node_utils.shell_utils, "run_command",
+                          return_value=(json.dumps(self.LSBLK), "", 0)), \
+                patch.object(node_utils, "_root_disk_names", return_value=[]), \
+                patch.object(node_utils, "_disk_holders", return_value=[]), \
+                patch.object(node_utils, "read_persistent_links", return_value=links), \
+                patch.object(node_utils.host_network, "node_hostname", return_value="worker-1"), \
+                patch.object(node_utils, "_read_sysfs", return_value="0"):
+            return {d["name"]: d for d in node_utils.get_block_devices_info()}
+
+    def test_the_disk_is_recorded_by_its_slot(self):
+        vdb = self._inventory({"vdb": [self.VDB_BY_PATH]})["vdb"]
+        self.assertEqual(vdb["by_id_path"], self.VDB_BY_PATH)
+
+    def test_the_slot_selects_the_disk(self):
+        vdb = self._inventory({"vdb": [self.VDB_BY_PATH]})["vdb"]
+        selected, _ = utils.filter_eligible_block_devices(
+            [vdb], include_names=[self.VDB_BY_PATH])
+        self.assertEqual([d["name"] for d in selected], ["vdb"])
+
+    def test_the_synthetic_serial_does_not_change_with_the_slot(self):
+        # A node deployed before the slot was read recorded the disk under a
+        # serial seeded from its kernel name. Seeding it from the slot now
+        # would make that node's own disk a stranger to it.
+        before = self._inventory({})["vdb"]["serial"]
+        after = self._inventory({"vdb": [self.VDB_BY_PATH]})["vdb"]["serial"]
+        self.assertTrue(before.startswith("SYN-"))
+        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":
