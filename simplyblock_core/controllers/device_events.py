@@ -9,7 +9,7 @@ from simplyblock_core.models.nvme_device import NVMeDevice
 logger = logging.getLogger()
 
 
-def _device_event(device, message, caused_by, event):
+def _device_event(device, message, caused_by, event, code=None):
     db_controller = DBController()
     snode = db_controller.get_storage_node_by_id(device.node_id)
     ec.log_event_cluster(
@@ -20,7 +20,8 @@ def _device_event(device, message, caused_by, event):
         caused_by=caused_by,
         message=message,
         node_id=device.get_id(),
-        storage_id=device.cluster_device_order)
+        storage_id=device.cluster_device_order,
+        code=code)
 
     cluster = db_controller.get_cluster_by_id(snode.cluster_id)
     if cluster.mode == "kubernetes":
@@ -42,27 +43,27 @@ def _device_event(device, message, caused_by, event):
 
 
 def device_create(device, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, f"Device created: {device.get_id()}", caused_by, ec.EVENT_OBJ_CREATED)
+    _device_event(device, f"Device created: {device.get_id()}", caused_by, ec.EVENT_OBJ_CREATED, code="device_create")
 
 
 def device_delete(device, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, f"Device deleted: {device.get_id()}", caused_by, ec.EVENT_OBJ_DELETED)
+    _device_event(device, f"Device deleted: {device.get_id()}", caused_by, ec.EVENT_OBJ_DELETED, code="device_delete")
 
 
 def device_health_check_change(device, new_state, old_status, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, f"Device health changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _device_event(device, f"Device health changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE, code="device_health_check_change")
 
 
 def device_status_change(device, new_state, old_status, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, f"Device status changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _device_event(device, f"Device status changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE, code="device_status_change")
 
 
 def device_restarted(device, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, f"Device restarted, status: {device.status}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _device_event(device, f"Device restarted, status: {device.status}", caused_by, ec.EVENT_STATUS_CHANGE, code="device_restarted")
 
 
 def device_reset(device, caused_by=ec.CAUSED_BY_CLI):
-    _device_event(device, "Device reset", caused_by, ec.EVENT_STATUS_CHANGE)
+    _device_event(device, "Device reset", caused_by, ec.EVENT_STATUS_CHANGE, code="device_reset")
 
 
 def device_restart_teardown_warning(device, message, caused_by=ec.CAUSED_BY_MONITOR):
@@ -79,7 +80,8 @@ def device_restart_teardown_warning(device, message, caused_by=ec.CAUSED_BY_MONI
         message=message,
         node_id=device.get_id(),
         event_level=EventObj.LEVEL_WARN,
-        storage_id=device.cluster_device_order)
+        storage_id=device.cluster_device_order,
+        code="device_restart_teardown_warning")
 
 
 def device_latency_outlier(device, message, caused_by=ec.CAUSED_BY_MONITOR):
@@ -96,14 +98,16 @@ def device_latency_outlier(device, message, caused_by=ec.CAUSED_BY_MONITOR):
         message=message,
         node_id=device.get_id(),
         event_level=EventObj.LEVEL_WARN,
-        storage_id=device.cluster_device_order)
+        storage_id=device.cluster_device_order,
+        code="device_latency_outlier")
 
 
 def device_resized(device, old_size, new_size, caused_by=ec.CAUSED_BY_CLI):
     _device_event(
         device,
         f"Device grown from {utils.humanbytes(old_size)} to {utils.humanbytes(new_size)}",
-        caused_by, ec.EVENT_STATUS_CHANGE)
+        caused_by, ec.EVENT_STATUS_CHANGE,
+        code="device_resized")
 
 
 def device_shrink_detected(device, backend_size, caused_by=ec.CAUSED_BY_CLI):
@@ -123,7 +127,8 @@ def device_shrink_detected(device, backend_size, caused_by=ec.CAUSED_BY_CLI):
                  f"supported: restore the LUN to at least the device size"),
         node_id=device.get_id(),
         event_level=EventObj.LEVEL_ERROR,
-        storage_id=device.cluster_device_order)
+        storage_id=device.cluster_device_order,
+        code="device_shrink_detected")
 
 
 def device_resize_failed(device, message, caused_by=ec.CAUSED_BY_CLI):
@@ -141,4 +146,5 @@ def device_resize_failed(device, message, caused_by=ec.CAUSED_BY_CLI):
         message=message,
         node_id=device.get_id(),
         event_level=EventObj.LEVEL_WARN,
-        storage_id=device.cluster_device_order)
+        storage_id=device.cluster_device_order,
+        code="device_resize_failed")

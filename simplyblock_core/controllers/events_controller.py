@@ -67,6 +67,8 @@ def log_distr_event(cluster_id, node_id, event_dict, level=EventObj.LEVEL_ERROR)
     ds.status = 'new'
 
     ds.event = event_dict['event_type']
+    # A distrib's event type is already the situation (device_unavailable, ...).
+    ds.code = event_dict['event_type']
     ds.message = event_dict['status']
 
     if 'storage_ID' in event_dict:
@@ -128,6 +130,7 @@ def log_jm_event(cluster_id, node_id, event_dict):
     ds.status = "new"
 
     ds.event = str(event_dict.get("event_type", "jm_event"))
+    ds.code = ds.event
     ds.message = f"{status} (error_code={error_code})"
 
     # jm_vuid arrives as a string ("1"); EventObj.vuid is an int with -1 for
@@ -148,7 +151,8 @@ def log_jm_event(cluster_id, node_id, event_dict):
 
 
 def log_event_cluster(cluster_id, domain, event, db_object, caused_by, message,
-                      node_id=None, event_level=EventObj.LEVEL_INFO, status=None, storage_id=None):
+                      node_id=None, event_level=EventObj.LEVEL_INFO, status=None, storage_id=None,
+                      code=None):
     """
     uuid:
     cluster_uuid: 1234
@@ -176,6 +180,9 @@ def log_event_cluster(cluster_id, domain, event, db_object, caused_by, message,
     ds.caused_by = caused_by
     ds.message = message
     ds.status = status
+    # The situation, where event is coarse; the helpers in *_events.py pass
+    # their own name (tests/unit/test_event_codes.py).
+    ds.code = code or ""
     if storage_id:
         ds.storage_id = storage_id
 
@@ -228,7 +235,9 @@ def log_object_limit_reached(cluster_id, db_object, message, limit_key,
             db_object=db_object,
             caused_by=caused_by,
             event_level=EventObj.LEVEL_WARN,
-            message=message)
+            message=message,
+            # The limit's own name: "snapshots:<lvol_id>" -> limit_reached_snapshots.
+            code="limit_reached_" + str(limit_key).split(":", 1)[0])
     except Exception as e:
         logger.error("Failed to log object-limit event (%s): %s", limit_key, e)
         return None

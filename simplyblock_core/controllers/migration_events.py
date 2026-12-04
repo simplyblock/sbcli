@@ -7,7 +7,7 @@ logger = logging.getLogger()
 db_controller = DBController()
 
 
-def _migration_event(migration, message, caused_by, event, event_level=ec.EventObj.LEVEL_INFO):
+def _migration_event(migration, message, caused_by, event, event_level=ec.EventObj.LEVEL_INFO, code=None):
     ec.log_event_cluster(
         cluster_id=migration.cluster_id,
         domain=ec.DOMAIN_CLUSTER,
@@ -17,6 +17,7 @@ def _migration_event(migration, message, caused_by, event, event_level=ec.EventO
         message=message,
         node_id=migration.source_node_id,
         event_level=event_level,
+        code=code,
     )
 
 
@@ -27,6 +28,7 @@ def migration_created(migration, caused_by=ec.CAUSED_BY_CLI):
         f"src={migration.source_node_id} dst={migration.target_node_id}",
         caused_by,
         ec.EVENT_OBJ_CREATED,
+        code="migration_created",
     )
 
 
@@ -36,6 +38,7 @@ def migration_phase_changed(migration, caused_by=ec.CAUSED_BY_MONITOR):
         f"Volume migration phase changed to '{migration.phase}': lvol={migration.lvol_id}",
         caused_by,
         ec.EVENT_STATUS_CHANGE,
+        code="migration_phase_changed",
     )
 
 
@@ -45,6 +48,7 @@ def migration_snap_copied(migration, snap_uuid, caused_by=ec.CAUSED_BY_MONITOR):
         f"Snapshot copied to target: snap={snap_uuid} lvol={migration.lvol_id}",
         caused_by,
         ec.EVENT_STATUS_CHANGE,
+        code="migration_snap_copied",
     )
 
 
@@ -55,6 +59,7 @@ def migration_completed(migration, caused_by=ec.CAUSED_BY_MONITOR):
         f"src={migration.source_node_id} dst={migration.target_node_id}",
         caused_by,
         ec.EVENT_STATUS_CHANGE,
+        code="migration_completed",
     )
     _log_lvol_moved(migration, caused_by)
 
@@ -82,6 +87,7 @@ def _log_lvol_moved(migration, caused_by):
         f"{src_hostname} to node {tgt_hostname}",
         caused_by,
         ec.EVENT_STATUS_CHANGE,
+        code="lvol_moved",
     )
 
 
@@ -92,6 +98,7 @@ def migration_failed(migration, reason, caused_by=ec.CAUSED_BY_MONITOR):
         caused_by,
         ec.EVENT_STATUS_CHANGE,
         event_level=ec.EventObj.LEVEL_ERROR,
+        code="migration_failed",
     )
 
 
@@ -102,4 +109,5 @@ def migration_cancelled(migration, caused_by=ec.CAUSED_BY_CLI):
         caused_by,
         ec.EVENT_STATUS_CHANGE,
         event_level=ec.EventObj.LEVEL_WARN,
+        code="migration_cancelled",
     )

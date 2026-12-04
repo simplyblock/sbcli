@@ -666,6 +666,23 @@ def _count_status(cluster, snodes, jm_repl_by_node, dp_quorum_by_node, cluster_t
 _floor_violations_reported: dict = {}
 
 
+def _persist_floor_violations(cluster, violations):
+    """Keep the violations on the cluster record, which the API returns and
+    the operator turns into a condition. The record, not this process's
+    memory, is what is compared: a restarted monitor writes nothing for an
+    unchanged state. Compare-and-set, since the record has other writers."""
+    if list(cluster.floor_violations or []) == violations:
+        return
+
+    def _set(fresh):
+        fresh.floor_violations = list(violations)
+
+    try:
+        db.atomic_update(cluster, _set)
+    except Exception as e:  # noqa: BLE001 - the status verdict must not fail on this write
+        logger.warning("floor violations of cluster %s not recorded: %s", cluster.get_id(), e)
+
+
 def _apply_floors(cluster, snodes, status):
     """DEGRADED, naming the floor, while the ONLINE resources are below a
     floor (simplyblock_core.floors) and the existing rules did not already
@@ -691,6 +708,7 @@ def _apply_floors(cluster, snodes, status):
             except Exception as e:  # noqa: BLE001
                 logger.debug("floor event not recorded: %s", e)
         _floor_violations_reported[key] = violations
+    _persist_floor_violations(cluster, violations)
     if violations and status != Cluster.STATUS_SUSPENDED:
         return Cluster.STATUS_DEGRADED
     return status

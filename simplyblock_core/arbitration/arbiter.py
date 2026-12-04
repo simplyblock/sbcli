@@ -2058,7 +2058,8 @@ def default_notify(cluster_id: str, node: StorageNode, code: str, message: str) 
     from simplyblock_core.models.events import EventObj
     try:
         ec.log_event_cluster(cluster_id, ec.DOMAIN_JM, code, node, ec.CAUSED_BY_MONITOR,
-                             message, node_id=node.get_id(), event_level=EventObj.LEVEL_WARN)
+                             message, node_id=node.get_id(), event_level=EventObj.LEVEL_WARN,
+                             code=code.lower())
     except Exception as e:                          # noqa: BLE001 - logging only
         logger.warning("Could not log %s for %s: %s", code, node.get_id(), e)
 
@@ -2129,6 +2130,6 @@ def default_log_event(item: ArbitrationEvent, event: dict) -> None:
     try:
         ec.log_event_cluster(item.cluster_id, ec.DOMAIN_JM, "TWO_NODE_" + status.upper(), item,
                              ec.CAUSED_BY_MONITOR, " ".join(parts), node_id=item.node_id,
-                             event_level=level)
+                             event_level=level, code="two_node_" + status.lower())
     except Exception as e:                          # noqa: BLE001 - logging only
         logger.warning("Could not log HA event %s of %s: %s", status, item.node_id, e)

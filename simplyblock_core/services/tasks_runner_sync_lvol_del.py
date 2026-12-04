@@ -131,7 +131,8 @@ def _alert_repeated_failure(task, node_id, what, msg):
                      f"it will keep retrying, but this is not a transient "
                      f"condition and needs attention. Last error: {msg}"),
             node_id=node_id,
-            event_level="Critical")
+            event_level="Critical",
+            code="lvol_task_failing_repeatedly")
     except Exception as event_error:
         logger.warning(f"Could not log repeated-failure event: {event_error}")
 
@@ -320,7 +321,8 @@ def alert_sync_delete_failure(task, reason):
                  f"node {task.node_id} after a successful async delete; the volume "
                  f"stays in_deletion until this drains. {reason}"),
         node_id=task.node_id,
-        event_level="Error")
+        event_level="Error",
+        code="sync_delete_failed")
 
 
 def _fail_sync_del(task, node, lvol_bdev_name, msg) -> NoReturn:

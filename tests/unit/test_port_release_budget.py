@@ -152,5 +152,54 @@ class TestForgetNode(unittest.TestCase):
         store.assert_not_called()
 
 
+class TestRefuseRecordsTheLoopOnTheCluster(unittest.TestCase):
+    """A fence loop is state the operator turns into a condition (event bridge
+    design §4.1, §6.3), so the report also puts it on the cluster record:
+    which lvstore, which nodes' paths, and until when it is reported."""
+
+    NOW = 10_000.0
+
+    def _refuse(self, reported_by_us=True, existing=None):
+        from simplyblock_core import constants
+        from simplyblock_core.models.cluster import Cluster
+        from simplyblock_core.models.fence_release import FenceReleaseLedger
+        _, cm17, cm18 = _ams1()
+        ledger = FenceReleaseLedger()
+        ledger.cluster_id, ledger.lvstore = "cl-1", "LVS_4033"
+        ledger.releases = {cm18.get_id(): [self.NOW - 30], cm17.get_id(): [self.NOW - 20, self.NOW - 10]}
+        stored = FenceReleaseLedger()
+        stored.loop_reported_at = self.NOW if reported_by_us else self.NOW - 1
+        cluster = Cluster()
+        cluster.uuid = "cl-1"
+        cluster.fence_loops = dict(existing or {})
+        db = MagicMock()
+        db.get_cluster_by_id.return_value = cluster
+        db.atomic_update.side_effect = lambda obj, mutate: mutate(cluster)
+        with patch.object(budget, "load", return_value=ledger), \
+             patch.object(budget, "_store", return_value=stored), \
+             patch.object(budget, "storage_events"):
+            budget.refuse(db, cm17, 9113, "LVS_4033", held_sec=40, now=self.NOW)
+        self.window = constants.FENCE_RELEASE_WINDOW_SEC
+        return db, cluster
+
+    def test_the_loop_is_recorded_with_its_nodes_and_its_end(self):
+        _, cluster = self._refuse()
+        self.assertEqual(cluster.fence_loops, {
+            "LVS_4033": {"node_ids": ["428ae3c4", "438a0878"], "until": self.NOW + self.window},
+        })
+
+    def test_a_window_another_process_reported_is_not_recorded_twice(self):
+        db, cluster = self._refuse(reported_by_us=False)
+        db.atomic_update.assert_not_called()
+        self.assertEqual(cluster.fence_loops, {})
+
+    def test_a_loop_that_ended_is_pruned_and_others_kept(self):
+        _, cluster = self._refuse(existing={
+            "LVS_OLD": {"node_ids": ["x"], "until": self.NOW - 1},
+            "LVS_LIVE": {"node_ids": ["y"], "until": self.NOW + 5},
+        })
+        self.assertEqual(set(cluster.fence_loops), {"LVS_4033", "LVS_LIVE"})
+
+
 if __name__ == "__main__":
     unittest.main()

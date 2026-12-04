@@ -162,7 +162,7 @@ def _local_lock(device_id) -> threading.Lock:
         return _local_locks.setdefault(device_id, threading.Lock())
 
 
-def _event(cluster_id, device, message, level=EventObj.LEVEL_INFO):
+def _event(cluster_id, device, message, level=EventObj.LEVEL_INFO, *, code):
     try:
         ec.log_event_cluster(
             cluster_id=cluster_id,
@@ -173,7 +173,8 @@ def _event(cluster_id, device, message, level=EventObj.LEVEL_INFO):
             message=message,
             node_id=device.get_id(),
             event_level=level,
-            storage_id=device.cluster_device_order)
+            storage_id=device.cluster_device_order,
+            code=code)
     except Exception as e:                                  # noqa: BLE001
         logger.error("LUN takeover event of %s not logged: %s", device.get_id(), e)
 
@@ -331,7 +332,7 @@ def _take_over_locked(db, cluster, device_id, failed_node_id, reason, deadline) 
                    f"{failed_node_id}: no standby can read it ({why}); holding I/O until "
                    f"the peers' hold expires")
             logger.error(msg)
-            _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL)
+            _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL, code="lun_takeover_no_reader")
             return NO_STANDBY
         # 4. Open-only export on the standby. A standby that fails and no
         # longer answers is left for the next candidate (2026-11-20 FTT2 bed:
@@ -381,12 +382,12 @@ def _take_over_locked(db, cluster, device_id, failed_node_id, reason, deadline) 
     except TakeoverError as e:
         msg = f"LUN takeover of device {device_id} from node {failed_node_id} failed: {e}"
         logger.error(msg)
-        _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL)
+        _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL, code="lun_takeover_failed")
         return FAILED
     except Exception as e:                                  # noqa: BLE001
         msg = f"LUN takeover of device {device_id} from node {failed_node_id} failed: {e}"
         logger.exception(msg)
-        _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL)
+        _event(cluster_id, dev, msg, EventObj.LEVEL_CRITICAL, code="lun_takeover_failed")
         return FAILED
 
     dev = _device_on_owner(db.get_storage_node_by_id(owner.get_id()), device_id) or dev
@@ -412,7 +413,7 @@ def _take_over_locked(db, cluster, device_id, failed_node_id, reason, deadline) 
     msg = (f"LUN {dev.lun_wwn} of device {device_id} taken over from node {failed_node_id} "
            f"by node {standby.get_id()} ({path}); new path on {len(added)} node(s)")
     logger.info(msg)
-    _event(cluster_id, dev, msg, EventObj.LEVEL_WARN)
+    _event(cluster_id, dev, msg, EventObj.LEVEL_WARN, code="lun_taken_over")
     return TAKEN_OVER
 
 
@@ -895,12 +896,12 @@ def _activate_warm_standby(db, cluster, owner, dev, standby, failed, path, expor
             msg = (f"LUN takeover of device {device_id}: warm standby {alceml} on {sid} did not "
                    f"activate and the node no longer answers ({e}); the LUN is taken over from it next")
             logger.warning(msg)
-            _event(owner.cluster_id, dev, msg, EventObj.LEVEL_WARN)
+            _event(owner.cluster_id, dev, msg, EventObj.LEVEL_WARN, code="lun_warm_standby_unreachable")
             return None
         msg = (f"LUN takeover of device {device_id}: warm standby {alceml} on {sid} did not "
                f"activate ({e}); fencing node {failed.get_id()} at the array and opening the LUN cold")
         logger.warning(msg)
-        _event(owner.cluster_id, dev, msg, EventObj.LEVEL_WARN)
+        _event(owner.cluster_id, dev, msg, EventObj.LEVEL_WARN, code="lun_warm_standby_failed")
     try:
         _fence(cluster, dev, failed)
         _record_fenced(db, owner, device_id, failed.get_id())
@@ -916,7 +917,7 @@ def _activate_warm_standby(db, cluster, owner, dev, standby, failed, path, expor
         msg = (f"LUN takeover of device {device_id} from node {failed.get_id()} failed: the warm "
                f"standby on {sid} did not activate and the cold open failed: {e}")
         logger.error(msg)
-        _event(owner.cluster_id, dev, msg, EventObj.LEVEL_CRITICAL)
+        _event(owner.cluster_id, dev, msg, EventObj.LEVEL_CRITICAL, code="lun_cold_open_failed")
         # The record names the standby, so the takeover worker would not mark
         # the device lost: do it here (the regular node-loss behaviour).
         try:
@@ -1244,7 +1245,7 @@ def _check_lun_visible(node, dev, wait_sec=None):
     msg = (f"Node {node.get_id()} is a standby of LUN {dev.lun_wwn} (device {dev.get_id()}) again, "
            f"but its host does not show the LUN after {wait} s ({last}); it cannot take it over")
     logger.warning(msg)
-    _event(node.cluster_id, dev, msg, EventObj.LEVEL_WARN)
+    _event(node.cluster_id, dev, msg, EventObj.LEVEL_WARN, code="lun_standby_not_visible")
     return False
 
 
@@ -1292,7 +1293,7 @@ def unfence_node(device_id, node_id) -> bool:
         return True
 
     db.atomic_update(owner, _mut)
-    _event(owner.cluster_id, dev, f"Node {node_id} unfenced from LUN {dev.lun_wwn} of device {device_id}")
+    _event(owner.cluster_id, dev, f"Node {node_id} unfenced from LUN {dev.lun_wwn} of device {device_id}", code="lun_unfenced")
     try:
         if not array.plugin_for_cluster(cluster).unfence(
                 multi_attach.array_lun_ref(dev), multi_attach.array_host_ref(node)):
@@ -1487,6 +1488,7 @@ def _report_over_budget(cluster, node, device_ids, committed, budget):
             caused_by=ec.CAUSED_BY_MONITOR,
             message=msg,
             node_id=node_id,
-            event_level=EventObj.LEVEL_WARN)
+            event_level=EventObj.LEVEL_WARN,
+            code="lun_warm_standby_over_budget")
     except Exception as e:                                  # noqa: BLE001
         logger.error("Warm standby budget event of %s not logged: %s", node_id, e)

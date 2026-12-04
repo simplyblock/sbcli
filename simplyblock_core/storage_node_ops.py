@@ -11633,7 +11633,8 @@ def _hand_over_luns(snode, devices, reason, wait_sec=None) -> list:
     for dev in devices:
         lun_takeover._event(snode.cluster_id, dev,
                             f"Planned handover of LUN {dev.lun_wwn} (device {dev.get_id()}) "
-                            f"from node {node_id}: {reason}")
+                            f"from node {node_id}: {reason}",
+                            code="lun_planned_handover")
     threads = []
     for device_id in ids:
         t = threading.Thread(target=storage_node_monitor._lun_takeover_worker,
@@ -11662,7 +11663,7 @@ def _hand_over_luns(snode, devices, reason, wait_sec=None) -> list:
                f"background and the node monitor retries it")
         logger.error(msg)
         lun_takeover._event(snode.cluster_id, by_id[device_id], msg,
-                            lun_takeover.EventObj.LEVEL_CRITICAL)
+                            lun_takeover.EventObj.LEVEL_CRITICAL, code="lun_handover_not_settled")
     return pending
 
 

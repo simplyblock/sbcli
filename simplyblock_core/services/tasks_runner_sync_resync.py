@@ -144,7 +144,8 @@ def _alert_once(task, owner, flag, message):
         caused_by=events_controller.CAUSED_BY_MONITOR,
         message=message,
         node_id=owner.get_id(),
-        event_level="Error")
+        event_level="Error",
+        code="sync_resync_not_converging")
     task = checkpoint(task, **{flag: True})
     if task is None:
         raise TaskAbort("canceled")

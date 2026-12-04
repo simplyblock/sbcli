@@ -105,14 +105,15 @@ def journal_lun_size(cluster) -> int:
     return math.ceil(size / (1 << 30)) << 30
 
 
-def _event(cluster_id, message, error=False):
+def _event(cluster_id, message, code, error=False):
     try:
         from simplyblock_core.controllers import events_controller as ec
         from simplyblock_core.models.events import EventObj
         ec.log_event_cluster(
             cluster_id=cluster_id, domain=ec.DOMAIN_CLUSTER, event=ec.EVENT_ARRAY_LUN,
             db_object=_db().get_cluster_by_id(cluster_id), caused_by=ec.CAUSED_BY_MONITOR,
-            message=message, event_level=EventObj.LEVEL_ERROR if error else EventObj.LEVEL_INFO)
+            message=message, event_level=EventObj.LEVEL_ERROR if error else EventObj.LEVEL_INFO,
+            code=code)
     except Exception:                                   # noqa: BLE001 - an event is best effort
         logger.exception("could not log the array event")
 
@@ -655,7 +656,8 @@ def reconcile_lun_attachments(cluster_id, path_timeout=LUN_PATH_TIMEOUT_SEC) -> 
             logger.error("LUN %s of device %s: attachments not reconciled: %s",
                          dev.array_lun_id, dev.get_id(), e)
     if report["errors"]:
-        _event(cluster_id, f"Array LUN attachments incomplete: {report['errors']}", error=True)
+        _event(cluster_id, f"Array LUN attachments incomplete: {report['errors']}",
+               code="array_lun_attachments_incomplete", error=True)
     return report
 
 
@@ -893,7 +895,8 @@ def release_node_luns(node) -> None:
         plugin = array.plugin_for_cluster(cluster)
     except Exception as e:                              # noqa: BLE001
         logger.error("LUNs of node %s not released: %s", node.get_id(), e)
-        _event(node.cluster_id, f"LUNs of node {node.get_id()} not released at the array: {e}", error=True)
+        _event(node.cluster_id, f"LUNs of node {node.get_id()} not released at the array: {e}",
+               code="array_luns_not_released", error=True)
         return
     errors = []
     for lun_id, host in work:
@@ -906,7 +909,8 @@ def release_node_luns(node) -> None:
             errors.append(f"{lun_id}: {e}")
     if errors:
         logger.error("LUNs of node %s not fully released: %s", node.get_id(), errors)
-        _event(node.cluster_id, f"LUNs of node {node.get_id()} not fully released: {errors}", error=True)
+        _event(node.cluster_id, f"LUNs of node {node.get_id()} not fully released: {errors}",
+               code="array_luns_partly_released", error=True)
 
 
 def delete_cluster_luns(cluster, force=False) -> None:

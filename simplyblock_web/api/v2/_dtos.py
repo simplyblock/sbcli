@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv4Address
 from typing import Annotated, Literal, cast
@@ -184,6 +185,30 @@ class CapacityStatDTO(BaseModel):
         )
 
 
+class FenceLoopDTO(BaseModel):
+    """Client ports of one lvstore left fenced because SPDK re-fenced them
+    after every release (controllers/port_release_budget)."""
+    lvstore: str
+    # The nodes whose path for the lvstore was released inside the window.
+    node_ids: list[str]
+    # When the loop is reported to end, unless it is reported again first.
+    until: AwareDatetime
+
+    @staticmethod
+    def active_from_model(model: Cluster, now: float) -> list['FenceLoopDTO']:
+        """The loops of ``model`` still going at ``now``, by lvstore. One whose
+        end passed is over: nothing notices a loop stopping."""
+        return [
+            FenceLoopDTO(
+                lvstore=lvstore,
+                node_ids=list(loop.get('node_ids', [])),
+                until=datetime.fromtimestamp(loop['until'], UTC),
+            )
+            for lvstore, loop in sorted((model.fence_loops or {}).items())
+            if loop.get('until', 0) > now
+        ]
+
+
 class ClusterDTO(BaseModel):
     id: UUID
     name: str | None
@@ -236,6 +261,11 @@ class ClusterDTO(BaseModel):
     # A control plane on each of two sites over one FoundationDB
     # (docs/stretched-control-plane.md).
     stretched_control_plane: bool = False
+    # Lasting problems, which the operator turns into conditions: the
+    # resource floors the online resources are below (the reason the status
+    # is degraded), and the fence loops still going.
+    floor_violations: list[str] = []
+    fence_loops: list[FenceLoopDTO] = []
     capacity: CapacityStatDTO
     snode_api_service: str
     spdk_proxy_service: str
@@ -295,6 +325,8 @@ class ClusterDTO(BaseModel):
             lost_site_state=model.lost_site_state,
             leader_site=model.leader_site,
             stretched_control_plane=model.stretched_control_plane,
+            floor_violations=list(model.floor_violations or []),
+            fence_loops=FenceLoopDTO.active_from_model(model, time.time()),
             capacity=CapacityStatDTO.from_model(
                 stat_obj if stat_obj else StatsObject()
             ),
@@ -319,6 +351,25 @@ class ClusterLogEntryDTO(BaseModel):
     storage_id: util.OptionalIndex
     vuid: int | None
     status: str
+    #: Where in the control plane the entry came from: cluster, management,
+    #: storage, distr or jm.
+    domain: str = ''
+    #: Who caused it: cli, api or monitor.
+    caused_by: str = ''
+    #: How often the same occurrence repeated into this entry.
+    count: int = 1
+    #: The situation reported (EventObj.code), or None on older entries.
+    code: str | None = None
+    #: The object the entry is about, by its model name (StorageNode,
+    #: NVMeDevice, LVol, SnapShot, Pool, Cluster, ...), and its id. None for an
+    #: entry about no model, such as a distrib's own event.
+    object_kind: str | None = None
+    object_id: str | None = None
+    #: The storage node the object is on, and the pool, where it has them.
+    #: node_id above is not always a node: a device entry carries the device's
+    #: own id there.
+    object_node_id: str | None = None
+    object_pool_id: str | None = None
 
     @staticmethod
     def from_model(model: EventObj):
@@ -331,6 +382,8 @@ class ClusterLogEntryDTO(BaseModel):
         if model.event in ("device_status", "node_status"):
             message = f"{message} ({model.count})"
 
+        object_kind, object_id, object_node_id, object_pool_id = _log_entry_object(model)
+
         return ClusterLogEntryDTO(
             id=UUID(model.uuid),
             cluster_id=UUID(model.cluster_uuid),
@@ -342,7 +395,43 @@ class ClusterLogEntryDTO(BaseModel):
             storage_id=storage_id,
             vuid=model.vuid if model.vuid > 0 else None,
             status=model.status,
+            domain=model.domain,
+            caused_by=model.caused_by,
+            count=model.count,
+            code=model.code or None,
+            object_kind=object_kind,
+            object_id=object_id,
+            object_node_id=object_node_id,
+            object_pool_id=object_pool_id,
         )
+
+
+def _log_entry_object(model: EventObj) -> tuple[str | None, str | None, str | None, str | None]:
+    """The kind, id, storage node and pool of the object a log entry is about.
+
+    The object is in ``object_dict``, the model's own dict, so each kind keeps
+    its node and pool under its own field names. An entry written about no
+    model (a distrib's event) names nothing.
+    """
+    kind = model.object_name or None
+    obj = model.object_dict or {}
+    object_id = obj.get('uuid') or None
+    if kind is None or object_id is None:
+        return None, None, None, None
+
+    node_id = pool_id = None
+    if kind == 'StorageNode':
+        node_id = object_id
+    elif kind == 'Pool':
+        pool_id = object_id
+    elif kind == 'SnapShot':
+        lvol = obj.get('lvol') or {}
+        node_id = lvol.get('node_id') or None
+        pool_id = obj.get('pool_uuid') or None
+    else:
+        node_id = obj.get('node_id') or None
+        pool_id = obj.get('pool_uuid') or None
+    return kind, object_id, node_id, pool_id
 
 
 class DeviceDTO(BaseModel):

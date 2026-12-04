@@ -655,7 +655,8 @@ def _log_transitions(cluster, state, raised_ids, resolved_ids):
                 event=ALERT_RAISED, db_object=cluster,
                 caused_by=ec.CAUSED_BY_MONITOR, event_level=level,
                 node_id=alert.get("node_id") or None,
-                message=f"Alert raised: {alert.get('message', alert_id)}")
+                message=f"Alert raised: {alert.get('message', alert_id)}",
+                code=f"alert_raised_{alert.get('kind') or 'unknown'}")
         except Exception as e:
             logger.error("Failed to log raised alert %s: %s", alert_id, e)
 
@@ -668,7 +669,8 @@ def _log_transitions(cluster, state, raised_ids, resolved_ids):
                 caused_by=ec.CAUSED_BY_MONITOR,
                 event_level=EventObj.LEVEL_INFO,
                 node_id=alert.get("node_id") or None,
-                message=f"Alert resolved: {alert.get('message', alert_id)}")
+                message=f"Alert resolved: {alert.get('message', alert_id)}",
+                code=f"alert_resolved_{alert.get('kind') or 'unknown'}")
         except Exception as e:
             logger.error("Failed to log resolved alert %s: %s", alert_id, e)
 

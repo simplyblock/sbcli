@@ -98,7 +98,8 @@ def override(cluster: Cluster, body: _Override) -> None:
     events_controller.log_event_cluster(
         cluster.get_id(), events_controller.DOMAIN_CLUSTER, "TWO_NODE_OVERRIDE", cluster,
         events_controller.CAUSED_BY_API,
-        f"Arbitration override: {body.winner} leads; reason: {body.reason}")
+        f"Arbitration override: {body.winner} leads; reason: {body.reason}",
+        code="two_node_override")
 
 
 class _Remediation(BaseModel):
@@ -170,4 +171,5 @@ def release_host_fence(cluster: Cluster, body: _HostFenceRelease) -> None:
     db.atomic_update(rec, put)
     events_controller.log_event_cluster(
         cluster.get_id(), events_controller.DOMAIN_CLUSTER, "TWO_NODE_HOST_FENCE_RELEASE", cluster,
-        events_controller.CAUSED_BY_API, f"Host fence release requested for {body.node_id}")
+        events_controller.CAUSED_BY_API, f"Host fence release requested for {body.node_id}",
+        code="two_node_host_fence_release")

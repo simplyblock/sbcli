@@ -7,7 +7,7 @@ from simplyblock_core.db_controller import DBController
 logger = logging.getLogger()
 
 
-def _lvol_event(lvol, message, caused_by, event):
+def _lvol_event(lvol, message, caused_by, event, code=None):
     db_controller = DBController()
     snode = None
     cluster = None
@@ -33,7 +33,8 @@ def _lvol_event(lvol, message, caused_by, event):
         db_object=lvol,
         caused_by=caused_by,
         message=message,
-        node_id=lvol.get_id())
+        node_id=lvol.get_id(),
+        code=code)
 
     if snode is None or cluster is None:
         return  # the CR bookkeeping below needs both
@@ -128,31 +129,31 @@ def _lvol_event(lvol, message, caused_by, event):
         )
 
 def lvol_create(lvol, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol created, {lvol.lvol_bdev}", caused_by, ec.EVENT_OBJ_CREATED)
+    _lvol_event(lvol, f"LVol created, {lvol.lvol_bdev}", caused_by, ec.EVENT_OBJ_CREATED, code="lvol_create")
 
 
 def lvol_delete(lvol, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol deleted {lvol.lvol_bdev}", caused_by, ec.EVENT_OBJ_DELETED)
+    _lvol_event(lvol, f"LVol deleted {lvol.lvol_bdev}", caused_by, ec.EVENT_OBJ_DELETED, code="lvol_delete")
 
 
 def lvol_status_change(lvol, new_state, old_status, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol status changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _lvol_event(lvol, f"LVol status changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE, code="lvol_status_change")
 
 
 def lvol_migrate(lvol, old_node, new_node, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol migrated from: {old_node} to: {new_node}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _lvol_event(lvol, f"LVol migrated from: {old_node} to: {new_node}", caused_by, ec.EVENT_STATUS_CHANGE, code="lvol_migrate")
 
 
 def lvol_health_check_change(lvol, new_state, old_status, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol health check changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _lvol_event(lvol, f"LVol health check changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE, code="lvol_health_check_change")
 
 
 def lvol_io_error_change(lvol, new_state, old_status, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol IO Error changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _lvol_event(lvol, f"LVol IO Error changed from: {old_status} to: {new_state}", caused_by, ec.EVENT_STATUS_CHANGE, code="lvol_io_error_change")
 
 
 def lvol_replicated(lvol, new_lvol, caused_by=ec.CAUSED_BY_CLI):
-    _lvol_event(lvol, f"LVol Replicated, {lvol.get_id()}, new lvol: {new_lvol.get_id()}", caused_by, ec.EVENT_STATUS_CHANGE)
+    _lvol_event(lvol, f"LVol Replicated, {lvol.get_id()}, new lvol: {new_lvol.get_id()}", caused_by, ec.EVENT_STATUS_CHANGE, code="lvol_replicated")
 
 
 def replication_merge_failing(lvol, target_node_id, rc, fails, retry_in, caused_by=ec.CAUSED_BY_MONITOR):
@@ -176,7 +177,8 @@ def replication_merge_failing(lvol, target_node_id, rc, fails, retry_in, caused_
                  f"target node {target_node_id} failed {fails} times in a row (rc {rc}); "
                  f"retrying in {int(retry_in)}s"),
         node_id=lvol.get_id(),
-        event_level=EventObj.LEVEL_ERROR)
+        event_level=EventObj.LEVEL_ERROR,
+        code="replication_merge_failing")
 
 
 def replication_target_leaderless(lvol, lvs_name, waited_s, why, caused_by=ec.CAUSED_BY_MONITOR):
@@ -198,7 +200,8 @@ def replication_target_leaderless(lvol, lvs_name, waited_s, why, caused_by=ec.CA
         message=(f"Replication of LVol {lvol.get_id()} is stalled: its target lvstore "
                  f"{lvs_name} has had no leader for {int(waited_s)}s ({why})"),
         node_id=lvol.get_id(),
-        event_level=EventObj.LEVEL_ERROR)
+        event_level=EventObj.LEVEL_ERROR,
+        code="replication_target_leaderless")
 
 
 def replication_full_send(lvol, what, partial_base, err, caused_by=ec.CAUSED_BY_MONITOR):
@@ -228,7 +231,8 @@ def replication_full_send(lvol, what, partial_base, err, caused_by=ec.CAUSED_BY_
                  f"against base {int(partial_base):#x} (the base is not reachable from the "
                  f"source through open snapshots: {err}); sent in full instead"),
         node_id=lvol.get_id(),
-        event_level=EventObj.LEVEL_WARN)
+        event_level=EventObj.LEVEL_WARN,
+        code="replication_full_send")
 
 
 def migration_space_low(lvol, reason, caused_by=ec.CAUSED_BY_MONITOR):
@@ -251,4 +255,5 @@ def migration_space_low(lvol, reason, caused_by=ec.CAUSED_BY_MONITOR):
         message=(f"Migration of LVol {lvol.get_id()} is waiting for free space on its "
                  f"source cluster: {reason}"),
         node_id=lvol.get_id(),
-        event_level=EventObj.LEVEL_WARN)
+        event_level=EventObj.LEVEL_WARN,
+        code="migration_space_low")
