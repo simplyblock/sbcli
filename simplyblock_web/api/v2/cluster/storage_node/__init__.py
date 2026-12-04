@@ -298,7 +298,7 @@ def shutdown(cluster: Cluster, storage_node: StorageNode, force: bool = False) -
         from simplyblock_core.storage_node_ops import _check_ftt_allows_node_removal
         allowed, reason = _check_ftt_allows_node_removal(storage_node.get_id(), DBController())
         if not allowed:
-            raise ValueError(reason)
+            raise HTTPException(409, reason)
 
         # Evaluate every condition that would make the background shutdown bail
         # BEFORE answering: a refusal after 202 is invisible to the caller (the
