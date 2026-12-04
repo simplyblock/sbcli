@@ -284,6 +284,58 @@ class TestResolveLblkEntries(unittest.TestCase):
         self.assertEqual([e["serial"] for e in resolved], ["S2"])
         self.assertEqual([e["serial"] for e in missing], ["S1"])
 
+    def test_a_name_does_not_take_the_device_of_another_entry(self):
+        # Talos lab, 2026-12-02: S1 is out, and S2 came back under the name
+        # the kernel had given S1. S1's entry matched S2 by name, S2 was
+        # resolved twice, and the node could not be restarted.
+        host = [_blk("sdb", serial="S2")]
+        resolved, missing = utils.resolve_lblk_entries(self.CONFIGURED, host)
+        self.assertEqual([(e["serial"], e["name"]) for e in resolved], [("S2", "sdb")])
+        self.assertEqual([e["serial"] for e in missing], ["S1"])
+
+    def test_a_name_does_not_take_a_device_an_entry_further_down_identifies(self):
+        configured = list(reversed(self.CONFIGURED))        # S2 (sdc), then S1 (sdb)
+        host = [_blk("sdc", serial="S1")]
+        resolved, missing = utils.resolve_lblk_entries(configured, host)
+        self.assertEqual([(e["serial"], e["name"]) for e in resolved], [("S1", "sdc")])
+        self.assertEqual([e["serial"] for e in missing], ["S2"])
+
+    def test_one_device_is_not_matched_by_name_twice(self):
+        configured = [{"name": "sdb", "serial": "S1", "by_id": "", "size": 100, "numa": 0},
+                      {"name": "sdb", "serial": "S9", "by_id": "", "size": 100, "numa": 0}]
+        resolved, missing = utils.resolve_lblk_entries(configured, [_blk("sdb", serial="OTHER")])
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual([e["serial"] for e in missing], ["S9"])
+
+    def test_a_partition_name_does_not_take_the_partition_of_another_entry(self):
+        # The lab case as it was: journal and data partition of two drives.
+        configured = [
+            {"name": "nvme1n1p1", "serial": "A-part-j", "type": "part", "journal_raid": True},
+            {"name": "nvme1n1p2", "serial": "A-part-d", "type": "part"},
+            {"name": "nvme0n1p1", "serial": "B-part-j", "type": "part", "journal_raid": True},
+            {"name": "nvme0n1p2", "serial": "B-part-d", "type": "part"},
+        ]
+        host = [_blk("nvme1n1p1", serial="B-part-j", dtype="part"),
+                _blk("nvme1n1p2", serial="B-part-d", dtype="part")]
+        resolved, missing = utils.resolve_lblk_entries(configured, host)
+        self.assertEqual([e["serial"] for e in resolved], ["B-part-j", "B-part-d"])
+        self.assertEqual([e["serial"] for e in missing], ["A-part-j", "A-part-d"])
+
+    def test_a_taken_name_is_not_matched_with_the_fallback_off_either(self):
+        host = [_blk("sdb", serial="S2")]
+        resolved, missing = utils.resolve_lblk_entries(self.CONFIGURED, host, name_fallback=False)
+        self.assertEqual([e["serial"] for e in resolved], ["S2"])
+        self.assertEqual([e["serial"] for e in missing], ["S1"])
+
+    def test_one_device_is_not_returned_for_two_entries_that_both_identify_it(self):
+        live = _blk("sdb1", serial="P-1", dtype="part")
+        live["partuuid"] = "aaaa-bbbb"
+        configured = [{"name": "sdb1", "serial": "P-1", "type": "part"},
+                      {"name": "sdz9", "serial": "OLD", "type": "part", "partuuid": "AAAA-BBBB"}]
+        resolved, missing = utils.resolve_lblk_entries(configured, [live])
+        self.assertEqual([e["serial"] for e in resolved], ["P-1"])
+        self.assertEqual([e["serial"] for e in missing], ["OLD"])
+
     def test_serial_less_entry_still_falls_back_by_name(self):
         configured = [{"name": "sdb", "serial": "", "by_id": "", "size": 100, "numa": 0}]
         resolved, missing = utils.resolve_lblk_entries(configured, [_blk("sdb", serial="X")],
