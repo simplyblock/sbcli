@@ -321,6 +321,35 @@ class TestStorageNodeLifecycle:
         assert response.status_code == 202
         storage_node_ops.shutdown_storage_node.assert_called_once_with(STORAGE_NODE_ID, True)
 
+    # Regression (SFAM-2870): a graceful shutdown refused on the resource floors
+    # answered 500, so the k8s operator retried it until its step deadline.
+    def test_graceful_shutdown_refused_on_the_floors_is_a_conflict(
+            self, client, storage_node, storage_node_ops, monkeypatch):
+        reason = 'removing node would take the cluster below the resource floors'
+        monkeypatch.setattr('simplyblock_core.db_controller.DBController', lambda: None)
+        monkeypatch.setattr('simplyblock_core.storage_node_ops._check_ftt_allows_node_removal',
+                            lambda node_id, db: (False, reason))
+
+        response = client.post(f'{BASE}/{STORAGE_NODE_ID}/shutdown')
+
+        assert response.status_code == 409
+        assert reason in response.json()['detail']
+        storage_node_ops.shutdown_storage_node.assert_not_called()
+
+    def test_graceful_shutdown_refused_on_preconditions_is_a_conflict(
+            self, client, storage_node, storage_node_ops, monkeypatch):
+        reason = 'a migration task is running'
+        monkeypatch.setattr('simplyblock_core.db_controller.DBController', lambda: None)
+        monkeypatch.setattr('simplyblock_core.storage_node_ops._check_ftt_allows_node_removal',
+                            lambda node_id, db: (True, ''))
+        storage_node_ops.check_node_shutdown_preconditions.return_value = (False, reason)
+
+        response = client.post(f'{BASE}/{STORAGE_NODE_ID}/shutdown')
+
+        assert response.status_code == 409
+        assert reason in response.json()['detail']
+        storage_node_ops.shutdown_storage_node.assert_not_called()
+
     def test_restart(self, client, storage_node, storage_node_ops):
         response = client.post(
             f'{BASE}/{STORAGE_NODE_ID}/restart',
