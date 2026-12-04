@@ -1443,13 +1443,15 @@ def test_a_returned_drive_with_no_partitions_is_cut_like_a_new_one(env):
     device_id = _returned_drive(env)
 
     with _adding(env) as stack:
-        cut = stack.enter_context(patch.object(
+        # The name is taken at the call: the record is the first data
+        # partition once the drive is cut.
+        fake_cut, cut = storage_node_ops._create_device_partitions, []
+        stack.enter_context(patch.object(
             storage_node_ops, "_create_device_partitions",
-            wraps=storage_node_ops._create_device_partitions))
+            side_effect=lambda rpc, nvme, *rest: cut.append(nvme.nvme_bdev) or fake_cut(rpc, nvme, *rest)))
         assert device_controller.add_device(device_id) == device_id
 
-    assert cut.call_count == 1
-    assert cut.call_args.args[1].nvme_bdev == "nvme_4n1"
+    assert cut == ["nvme_4n1"]
     dev = _device(env, device_id)
     assert (dev.nvme_bdev, dev.is_partition, dev.status) == ("nvme_4n1p2", True, ONLINE)
     assert device_controller.jm_raid_target_members(env.node()) == _members(5)
