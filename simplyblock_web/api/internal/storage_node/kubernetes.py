@@ -1420,8 +1420,18 @@ def spdk_process_start(body: SPDKParams):
     # Keyed by the whole request: secrets dump masked, which is enough to tell
     # a repeat of the running call from a call with other parameters.
     outcome = _spdk_process_starts.run(body.model_dump_json(), lambda: _start_spdk_process(body))
-    # Each request gets a response of its own; the outcome may be shared.
-    return Response(outcome.get_data(), status=outcome.status_code, mimetype=outcome.mimetype)
+    return _response_of_its_own(outcome)
+
+
+def _response_of_its_own(outcome):
+    """A copy of a view's outcome for one request; the outcome may be shared
+    with a repeat of the call. utils.get_response answers with a response, or
+    with a response and a status code when it was given one."""
+    if isinstance(outcome, tuple):
+        return tuple(_response_of_its_own(part) for part in outcome)
+    if isinstance(outcome, Response):
+        return Response(outcome.get_data(), status=outcome.status_code, mimetype=outcome.mimetype)
+    return outcome
 
 
 def _start_spdk_process(body: SPDKParams):

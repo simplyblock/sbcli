@@ -129,3 +129,18 @@ def test_the_endpoint_runs_the_start_once_and_answers_each_request():
     assert responses[0] is not responses[1]
     assert [r.get_data() for r in responses] == [b'{"status": true, "results": "Pod created"}'] * 2
     assert [r.status_code for r in responses] == [200, 200]
+
+
+def test_an_outcome_with_a_status_code_is_answered_with_it():
+    """utils.get_response answers an error that carries an HTTP code with a
+    (response, code) pair, not with a response."""
+    body = mock.Mock()
+    body.model_dump_json.return_value = '{"rpc_port": 4420}'
+    refused = Response('{"status": false, "error": "not started"}', mimetype="application/json")
+
+    with mock.patch.object(k8s_node, "_start_spdk_process", return_value=(refused, 503)):
+        response, code = k8s_node.spdk_process_start(body)
+
+    assert code == 503
+    assert response is not refused
+    assert response.get_data() == b'{"status": false, "error": "not started"}'
