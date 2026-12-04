@@ -181,6 +181,60 @@ def test_the_reverse_attach_on_a_fail_over_defers_the_placement(db, peer):
         assert (stored.do_replicate, stored.replication_node_id) == (True, "")
 
 
+def _group(db, cluster, node, vols, policy_id=""):
+    group = ConsistencyGroup()
+    group.uuid = str(uuid.uuid4())
+    group.cluster_id = cluster.get_id()
+    group.group_name = "wordpress"
+    group.node_id = node.get_id()
+    group.lvs_name = node.lvstore
+    group.last_group_seq = 4
+    group.policy_id = policy_id
+    group.members = {v.get_id(): {"joined_seq": 5, "removed_seq": 0} for v in vols}
+    group.write_to_db(db.kv_store)
+    for v in vols:
+        _with(db, v, group_id=group.get_id())
+    return group
+
+
+def test_a_member_that_joined_after_the_policy_starts_replicating(db, peer):
+    """Bed run 20261204-0408-ebs-splitdr, F3: csi-addons attached the emptied
+    group to its policy, then the fail-back's promote rejoined the clone. The
+    group already followed the policy, so the reverse attach did nothing and
+    the clone never replicated back."""
+    cluster, node, policy, (clone,) = _site_a(db)
+    group = _group(db, cluster, node, [clone], policy_id=policy.get_id())
+
+    assert cgc.attach_reverse_replication(group, PEER_CLUSTER).get_id() == policy.get_id()
+
+    stored = db.get_lvol_by_id(clone.get_id())
+    assert (stored.do_replicate, stored.replication_policy_id) == (True, policy.get_id())
+    assert peer.placed == [], "the placement waits for the first task"
+
+
+def test_a_replicating_member_is_not_started_again(db, peer, monkeypatch):
+    from simplyblock_core.controllers import replication_policy_controller as rpc
+    cluster, node, policy, (vol,) = _site_a(db)
+    _with(db, vol, replication_policy_id=policy.get_id(), do_replicate=True)
+    group = _group(db, cluster, node, [vol], policy_id=policy.get_id())
+    started = []
+    monkeypatch.setattr(rpc, "start_member_replication", lambda *a, **k: started.append(a))
+
+    cgc.attach_reverse_replication(group, PEER_CLUSTER)
+
+    assert started == []
+
+
+def test_a_group_whose_policy_points_elsewhere_is_left_alone(db, peer):
+    cluster, node, policy, (clone,) = _site_a(db)
+    group = _group(db, cluster, node, [clone], policy_id=policy.get_id())
+
+    assert cgc.attach_reverse_replication(group, "some-other-cluster") is None
+
+    stored = db.get_lvol_by_id(clone.get_id())
+    assert (stored.do_replicate, stored.replication_policy_id) == (False, "")
+
+
 # ------------------------------------------------------------------ the replication task
 
 @pytest.fixture()
