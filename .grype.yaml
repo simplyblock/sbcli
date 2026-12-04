@@ -128,8 +128,10 @@ ignore:
   # attribute value and reproduces them verbatim in every output format
   # (OutputString/js_output/__repr__), so attacker-controlled input can
   # inject extra Set-Cookie attributes and relax a cookie's Domain or
-  # SameSite restriction (python/cpython#161707). Fixed in 3.16.0 only;
-  # there is no 3.14.x release carrying it.
+  # SameSite restriction (python/cpython#161707). Merged to the 3.14
+  # branch but not yet in a release -- the next scheduled 3.14.x is
+  # 3.14.11 (2026-12-08) per PEP 745, so `only-fixed` does not filter it
+  # out.
   # dell_powerstore.py's _adopt_cookies() is the only place this image
   # parses cookies: it loads an inbound Set-Cookie header from a storage
   # array into a SimpleCookie, then copies out the already-decoded
@@ -147,8 +149,9 @@ ignore:
   # a crafted archive write or link outside the destination directory when
   # extracted to a relative path -- but only on Windows, where a bare
   # drive letter is meaningful; on POSIX it is just an ordinary path
-  # segment (python/cpython#161323). Fixed in 3.16.0 only; there is no
-  # 3.14.x release carrying it.
+  # segment (python/cpython#161323). Merged to the 3.14 branch but not
+  # yet in a release -- the next scheduled 3.14.x is 3.14.11 (2026-12-08)
+  # per PEP 745, so `only-fixed` does not filter it out.
   # This image never runs on Windows -- it is the UBI 10 / free-threaded
   # 3.14 control-plane container (see docker/Dockerfile), and the
   # published `sbctl` wheel targets the management node's own Linux
