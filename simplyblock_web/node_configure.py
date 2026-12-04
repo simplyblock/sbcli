@@ -192,7 +192,9 @@ def parse_arguments() -> argparse.Namespace:
         help='Comma separated list of block devices to use (requires --lblk). An entry is a '
              'persistent /dev/disk name '
              '(/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0, '
-             '/dev/disk/by-partuuid/28427de0-1916-4c05-895f-0829cd8790ba). A kernel name '
+             '/dev/disk/by-partuuid/28427de0-1916-4c05-895f-0829cd8790ba), or the by-path '
+             'link (/dev/disk/by-path/pci-0000:00:08.0) of a disk that publishes no other, '
+             'such as a virtio-blk disk without a serial. A kernel name '
              "(sdb) or kernel path (/dev/sdb) is refused: it states a position in this "
              "boot's enumeration order, and it would name another disk after a reboot that "
              'probes the controllers in another order. The path is taken as given: the node '

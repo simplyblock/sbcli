@@ -184,14 +184,17 @@ DEV_ROOT = "/dev"
 # The /dev/disk directories a persistent name is taken from, in the order a
 # device's preferred link is looked for.
 #
-# The ones left out are left out for the same reason. by-uuid and by-label name
-# the filesystem on the device, which mkfs writes and which moves to whatever
-# disk an image is restored onto; by-path names the slot the device is plugged
-# into, which is the enclosure's enumeration order rather than the device's own
-# name and hands its link to the replacement when a disk is swapped. All of them
-# survive a reboot and none of them identifies the device, so recording one
-# would answer the wrong question stably.
-PERSISTENT_LINK_DIRS = ("by-partuuid", "by-id")
+# by-uuid and by-label are left out. They name the filesystem on the device,
+# which mkfs writes and which moves to whatever disk an image is restored onto,
+# so they name the content rather than the device.
+#
+# by-path names the slot the device is plugged into, and hands its link to the
+# replacement when a disk is swapped, so it ranks after every link that names
+# the device (_persistent_link_rank). It is still the better of the two names a
+# device without such a link has left. A virtio-blk disk without a serial
+# publishes no by-id link, and its kernel name moves whenever a disk ahead of it
+# is added or removed, while its PCI address moves only with its own slot.
+PERSISTENT_LINK_DIRS = ("by-partuuid", "by-id", "by-path")
 
 # by-id links built from an identifier the device reports about itself, rather
 # than from strings assembled around it.
@@ -213,13 +216,20 @@ def _persistent_link_rank(link: str) -> int:
     written in the partition table on the device itself: it survives the disk
     being re-exported under another serial, which a hypervisor or an enclosure
     swap does and which renames every by-id link the partition has.
+
+    The by-path links come last. Among them the pci- link comes first: udev's
+    current rules name a virtio device that way, and the virtio-pci- link
+    beside it is kept only for compatibility with older rules.
     """
     directory = os.path.basename(os.path.dirname(link))
     if directory == "by-partuuid":
         return 0
     if directory == "by-id" and os.path.basename(link).startswith(_SELF_REPORTED_PREFIXES):
         return 1
+    if directory == "by-path":
+        return 3 if os.path.basename(link).startswith("pci-") else 4
     return 2
+
 
 
 def read_persistent_links(dev_root: str = DEV_ROOT) -> dict[str, list[str]]:
@@ -305,8 +315,11 @@ def get_block_devices_info() -> list[dict]:
     (serial-first) and AIO bdev creation. Sizes are bytes (lsblk -b).
 
     Disk identity: SERIAL, falling back to WWN; devices with neither get a
-    synthetic-stable id derived from hostname|by-id-or-name|size so identity
-    survives reboots.
+    synthetic-stable id derived from hostname|recorded-link-or-name|size so
+    identity survives reboots. The recorded link is the one the node opens the
+    disk by, a by-path link for a disk that publishes no other, so the serial
+    follows the disk exactly as far as the path does. Like the path, it passes
+    to a blank disk of the same size swapped into the same slot.
 
     Partition identity: partitions have no lsblk SERIAL of their own, so the
     serial is derived from the parent disk's serial plus the PARTUUID
