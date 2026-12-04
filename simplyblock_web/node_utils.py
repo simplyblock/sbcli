@@ -231,19 +231,6 @@ def _persistent_link_rank(link: str) -> int:
     return 2
 
 
-def _identity_link(links: list[str]) -> str:
-    """The best of a device's links that names the device rather than its slot.
-
-    It seeds the synthetic serial of a disk that reports none. The seed was
-    taken before by-path links were read, so a disk whose only links are
-    by-path ones was seeded from its kernel name: seeding it from its slot now
-    would give a deployed node's own disk another serial.
-    """
-    for link in links:
-        if os.path.basename(os.path.dirname(link)) != "by-path":
-            return link
-    return ""
-
 
 def read_persistent_links(dev_root: str = DEV_ROOT) -> dict[str, list[str]]:
     """Every persistent /dev/disk link the host publishes, by kernel name.
@@ -328,8 +315,11 @@ def get_block_devices_info() -> list[dict]:
     (serial-first) and AIO bdev creation. Sizes are bytes (lsblk -b).
 
     Disk identity: SERIAL, falling back to WWN; devices with neither get a
-    synthetic-stable id derived from hostname|by-id-or-name|size so identity
-    survives reboots.
+    synthetic-stable id derived from hostname|recorded-link-or-name|size so
+    identity survives reboots. The recorded link is the one the node opens the
+    disk by, a by-path link for a disk that publishes no other, so the serial
+    follows the disk exactly as far as the path does. Like the path, it passes
+    to a blank disk of the same size swapped into the same slot.
 
     Partition identity: partitions have no lsblk SERIAL of their own, so the
     serial is derived from the parent disk's serial plus the PARTUUID
@@ -376,7 +366,7 @@ def get_block_devices_info() -> list[dict]:
             serial = wwn
         synthetic = False
         if not serial:
-            seed = f"{hostname}|{_identity_link(by_id_paths) or name}|{dev.get('size') or 0}"
+            seed = f"{hostname}|{by_id_path or name}|{dev.get('size') or 0}"
             serial = "SYN-" + hashlib.sha1(seed.encode()).hexdigest()[:16]
             synthetic = True
         numa_node = int(_read_sysfs(f"/sys/block/{name}/device/numa_node") or -1)

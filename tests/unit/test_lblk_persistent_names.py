@@ -307,15 +307,19 @@ class TestASerialLessVirtioDisk(unittest.TestCase):
             [vdb], include_names=[self.VDB_BY_PATH])
         self.assertEqual([d["name"] for d in selected], ["vdb"])
 
-    def test_the_synthetic_serial_does_not_change_with_the_slot(self):
-        # A node deployed before the slot was read recorded the disk under a
-        # serial seeded from its kernel name. Seeding it from the slot now
-        # would make that node's own disk a stranger to it.
-        before = self._inventory({})["vdb"]["serial"]
-        after = self._inventory({"vdb": [self.VDB_BY_PATH]})["vdb"]["serial"]
+    def test_the_synthetic_serial_follows_the_slot_across_a_rename(self):
+        # The node opens the disk by its recorded slot link, so its serial has
+        # to follow the slot too: when a disk ahead of it is removed, vdb comes
+        # back as vdc, and a serial seeded from the kernel name would change
+        # while the recorded path did not. lblk_identity.same_partition rejects
+        # a changed parent serial, so the node's own partitions would look
+        # removed and the same partitions new.
+        before = self._inventory({"vdb": [self.VDB_BY_PATH]})["vdb"]["serial"]
+        renamed = dict(self.LSBLK["blockdevices"][0], name="vdc", kname="vdc")
+        with patch.object(self, "LSBLK", {"blockdevices": [renamed]}):
+            after = self._inventory({"vdc": [self.VDB_BY_PATH]})["vdc"]["serial"]
         self.assertTrue(before.startswith("SYN-"))
         self.assertEqual(after, before)
-
 
 if __name__ == "__main__":
     unittest.main()
