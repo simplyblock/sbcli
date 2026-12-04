@@ -123,3 +123,41 @@ ignore:
     package:
       name: python
       type: binary
+
+  # http.cookies.Morsel allows separator semicolons through into an
+  # attribute value and reproduces them verbatim in every output format
+  # (OutputString/js_output/__repr__), so attacker-controlled input can
+  # inject extra Set-Cookie attributes and relax a cookie's Domain or
+  # SameSite restriction (python/cpython#161707). Fixed in 3.16.0 only;
+  # there is no 3.14.x release carrying it.
+  # dell_powerstore.py's _adopt_cookies() is the only place this image
+  # parses cookies: it loads an inbound Set-Cookie header from a storage
+  # array into a SimpleCookie, then copies out the already-decoded
+  # `.value`/`["path"]` strings into a requests session's cookie jar,
+  # which does its own quoting. Nothing here ever calls back into a
+  # Morsel's output formatting, so the vulnerable serialization path is
+  # never reached.
+  - vulnerability: CVE-2026-16052
+    package:
+      name: python
+      type: binary
+
+  # tarfile's extraction filters fail to reject a member name or symlink
+  # target that specifies a drive letter without a root directory, letting
+  # a crafted archive write or link outside the destination directory when
+  # extracted to a relative path -- but only on Windows, where a bare
+  # drive letter is meaningful; on POSIX it is just an ordinary path
+  # segment (python/cpython#161323). Fixed in 3.16.0 only; there is no
+  # 3.14.x release carrying it.
+  # This image never runs on Windows -- it is the UBI 10 / free-threaded
+  # 3.14 control-plane container (see docker/Dockerfile), and the
+  # published `sbctl` wheel targets the management node's own Linux
+  # Python. The two call sites that read a tar archive
+  # (preflight/__main__.py's load_bundle, collect_logs.py) never extract
+  # to disk either -- both go through `extractfile()` into memory -- so
+  # the path-traversal-on-extract primitive isn't reachable even in
+  # principle.
+  - vulnerability: CVE-2026-107784
+    package:
+      name: python
+      type: binary
