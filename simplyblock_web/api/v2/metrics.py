@@ -14,6 +14,7 @@ an object that no longer exists stops being exported, and every instance
 returns an identical response because the only input is shared FDB state.
 """
 
+import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from fastapi import APIRouter
@@ -360,6 +361,35 @@ def _cpu_families(entries: Iterable[tuple[list[str], CpuStats]]) -> Iterator[Met
         yield family
 
 
+def _problem_families(entries: Iterable[tuple[list[str], object]], now: float) -> Iterator[Metric]:
+    """Lasting problems the monitors keep on the cluster record, as gauges an
+    alert can fire on for as long as they last.
+
+    `cluster_floor_violation` is 1 while the online resources are below a
+    resource floor and 0 otherwise, so a healthy cluster is a series and not a
+    gap. `snode_fence_loop_active` has a series per node and lvstore whose
+    client port a fence loop keeps fenced, and none once the loop's end has
+    passed, the way a deleted object's series is gone.
+    """
+    floor = GaugeMetricFamily(
+        f'{NAMESPACE}_cluster_floor_violation',
+        '1 while the online resources are below a resource floor (the cluster is degraded for it)',
+        labels=_CLUSTER_LABELS)
+    fence_loop = GaugeMetricFamily(
+        f'{NAMESPACE}_snode_fence_loop_active',
+        '1 while a fence loop keeps this node\'s client port for the lvstore fenced',
+        labels=_CLUSTER_LABELS + ['snode', 'lvstore'])
+    for labelvalues, cluster in entries:
+        floor.add_metric(labelvalues, 1 if getattr(cluster, 'floor_violations', None) else 0)
+        for lvstore, loop in sorted((getattr(cluster, 'fence_loops', None) or {}).items()):
+            if loop.get('until', 0) <= now:
+                continue
+            for node_id in loop.get('node_ids', []):
+                fence_loop.add_metric(labelvalues + [node_id, lvstore], 1)
+    yield floor
+    yield fence_loop
+
+
 class SimplyblockCollector(Collector):
     """Builds the full metric set from FoundationDB on every scrape."""
 
@@ -450,6 +480,7 @@ class SimplyblockCollector(Collector):
         yield from _stat_families('cluster', _CLUSTER_LABELS, cluster_stats)
         yield _status_family('cluster', _CLUSTER_LABELS, cluster_objects)
         yield from _threshold_families(cluster_objects)
+        yield from _problem_families(cluster_objects, time.time())
 
         yield from _stat_families('snode', _NODE_LABELS, node_stats)
         yield _status_family('snode', _NODE_LABELS, node_objects)

@@ -134,6 +134,49 @@ class TestExportedValues:
             cluster=cluster.get_id(),
         ) == 1.9
 
+    # Lasting problems as gauges, for alerting (operator event bridge design
+    # §4.1): 1 while the problem is open, so an alert fires for as long as it
+    # lasts, and 0 on a cluster without it, so its absence is not a gap.
+
+    def _bare(self, db):
+        _no_stats(db)
+        db.get_storage_nodes_by_cluster_id.return_value = []
+        db.get_pools.return_value = []
+        db.get_lvols.return_value = []
+
+    def test_a_cluster_below_a_floor(self, client, db, cluster):
+        self._bare(db)
+        cluster.floor_violations = ['nodes online 3 < floor 4 (n+2k)']
+
+        body = client.get(METRICS_URL).text
+
+        assert _value(body, 'simplyblock_cluster_floor_violation', cluster=cluster.get_id()) == 1
+
+    def test_a_cluster_at_its_floors(self, client, db, cluster):
+        self._bare(db)
+
+        body = client.get(METRICS_URL).text
+
+        assert _value(body, 'simplyblock_cluster_floor_violation', cluster=cluster.get_id()) == 0
+
+    def test_a_fence_loop_per_lvstore_and_node(self, client, db, cluster):
+        import time
+        self._bare(db)
+        cluster.fence_loops = {
+            'LVS_4033': {'node_ids': ['n1', 'n2'], 'until': time.time() + 300},
+            'LVS_OLD': {'node_ids': ['n3'], 'until': time.time() - 1},
+        }
+
+        body = client.get(METRICS_URL).text
+
+        assert _value(body, 'simplyblock_snode_fence_loop_active',
+                      cluster=cluster.get_id(), snode='n1', lvstore='LVS_4033') == 1
+        assert _value(body, 'simplyblock_snode_fence_loop_active',
+                      cluster=cluster.get_id(), snode='n2', lvstore='LVS_4033') == 1
+        # A loop that ended is gone, as a deleted object's series is.
+        assert _samples(body, 'simplyblock_snode_fence_loop_active') and \
+            not any('LVS_OLD' in line for line in _samples(body, 'simplyblock_snode_fence_loop_active'))
+
     def test_provisioned_size_omitted_where_collector_never_sets_it(
         self, client, db, cluster, storage_node, device,
     ):

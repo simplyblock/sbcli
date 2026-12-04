@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime, timedelta
 from ipaddress import IPv4Address
 from typing import Annotated, Literal, cast
@@ -184,6 +185,30 @@ class CapacityStatDTO(BaseModel):
         )
 
 
+class FenceLoopDTO(BaseModel):
+    """Client ports of one lvstore left fenced because SPDK re-fenced them
+    after every release (controllers/port_release_budget)."""
+    lvstore: str
+    # The nodes whose path for the lvstore was released inside the window.
+    node_ids: list[str]
+    # When the loop is reported to end, unless it is reported again first.
+    until: AwareDatetime
+
+    @staticmethod
+    def active_from_model(model: Cluster, now: float) -> list['FenceLoopDTO']:
+        """The loops of ``model`` still going at ``now``, by lvstore. One whose
+        end passed is over: nothing notices a loop stopping."""
+        return [
+            FenceLoopDTO(
+                lvstore=lvstore,
+                node_ids=list(loop.get('node_ids', [])),
+                until=datetime.fromtimestamp(loop['until'], UTC),
+            )
+            for lvstore, loop in sorted((model.fence_loops or {}).items())
+            if loop.get('until', 0) > now
+        ]
+
+
 class ClusterDTO(BaseModel):
     id: UUID
     name: str | None
@@ -236,6 +261,11 @@ class ClusterDTO(BaseModel):
     # A control plane on each of two sites over one FoundationDB
     # (docs/stretched-control-plane.md).
     stretched_control_plane: bool = False
+    # Lasting problems, which the operator turns into conditions: the
+    # resource floors the online resources are below (the reason the status
+    # is degraded), and the fence loops still going.
+    floor_violations: list[str] = []
+    fence_loops: list[FenceLoopDTO] = []
     capacity: CapacityStatDTO
     snode_api_service: str
     spdk_proxy_service: str
@@ -295,6 +325,8 @@ class ClusterDTO(BaseModel):
             lost_site_state=model.lost_site_state,
             leader_site=model.leader_site,
             stretched_control_plane=model.stretched_control_plane,
+            floor_violations=list(model.floor_violations or []),
+            fence_loops=FenceLoopDTO.active_from_model(model, time.time()),
             capacity=CapacityStatDTO.from_model(
                 stat_obj if stat_obj else StatsObject()
             ),

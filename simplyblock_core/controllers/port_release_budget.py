@@ -163,3 +163,27 @@ def refuse(db, node, port, lvstore, held_sec: float, now: float | None = None) -
         return  # another process reported this window
     storage_events.snode_fence_loop_detected(
         node, port, lvstore, count, constants.FENCE_RELEASE_WINDOW_SEC)
+    _record_on_cluster(db, node.cluster_id, lvstore, sorted(ledger.releases), now)
+
+
+def _record_on_cluster(db, cluster_id, lvstore, node_ids, now: float) -> None:
+    """Put the loop on the cluster record, which the API returns and the
+    operator turns into a condition.
+
+    It is reported to last one window: a loop still going is reported again
+    within that window, which moves `until`, and one that stopped is over
+    when `until` passes, without anything having to notice that it stopped.
+    Ended loops are pruned here, so the record stays the size of the loops
+    of the last window."""
+    until = now + constants.FENCE_RELEASE_WINDOW_SEC
+
+    def _set(fresh):
+        loops = {name: loop for name, loop in (fresh.fence_loops or {}).items()
+                 if loop.get("until", 0) > now}
+        loops[lvstore] = {"node_ids": list(node_ids), "until": until}
+        fresh.fence_loops = loops
+
+    try:
+        db.atomic_update(db.get_cluster_by_id(cluster_id), _set)
+    except Exception as e:  # noqa: BLE001 - the fence itself must not fail on this write
+        logger.warning("fence loop on %s not recorded on cluster %s: %s", lvstore, cluster_id, e)

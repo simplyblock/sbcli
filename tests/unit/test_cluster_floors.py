@@ -343,6 +343,63 @@ class TestMonitorFloors(unittest.TestCase):
             self.assertEqual(mod.get_next_cluster_status("cluster-1"), Cluster.STATUS_ACTIVE)
             events.cluster_floor_restored.assert_called_once()
 
+    # The violations are state the operator turns into a condition (event
+    # bridge design §4.1, §6.3), so they are kept on the cluster record, not
+    # only in this process: a monitor restart or a second monitor still has
+    # them, and the API returns them.
+
+    def _persist_run(self, cluster, node_sets):
+        from simplyblock_core.services import storage_node_monitor as mod
+        mod._floor_violations_reported.clear()
+        written = []
+
+        def atomic_update(obj, mutate):
+            mutate(cluster)
+            written.append(list(cluster.floor_violations))
+            return cluster
+
+        with patch.object(mod, "db") as mock_db, patch.object(mod, "cluster_events", MagicMock()), \
+                patch.object(mod, "is_new_migrated_node", return_value=False):
+            mock_db.get_cluster_by_id.return_value = cluster
+            mock_db.get_job_tasks.return_value = []
+            mock_db.atomic_update.side_effect = atomic_update
+            for nodes in node_sets:
+                mock_db.get_primary_storage_nodes_by_cluster_id.return_value = nodes
+                mod.get_next_cluster_status("cluster-1")
+        return written
+
+    def test_the_violations_are_kept_on_the_cluster_record(self):
+        cl = _cluster(2, 1)
+        written = self._persist_run(cl, [[_node(f"n{i}", devices=2) for i in range(3)]])
+        self.assertEqual(written, [["nodes online 3 < floor 4 (n+2k)"]])
+        self.assertEqual(cl.floor_violations, ["nodes online 3 < floor 4 (n+2k)"])
+
+    def test_the_record_is_written_only_when_the_violations_change(self):
+        cl = _cluster(2, 1)
+        short = [_node(f"n{i}", devices=2) for i in range(3)]
+        written = self._persist_run(cl, [short, short, short])
+        self.assertEqual(len(written), 1)
+
+    def test_restoring_the_floors_clears_the_record(self):
+        cl = _cluster(2, 1)
+        short = [_node(f"n{i}", devices=2) for i in range(3)]
+        whole = short + [_node("n3", devices=2)]
+        written = self._persist_run(cl, [short, whole])
+        self.assertEqual(written[-1], [])
+        self.assertEqual(cl.floor_violations, [])
+
+    def test_a_restarted_monitor_does_not_rewrite_what_the_record_already_holds(self):
+        # The in-process memory is empty after a restart; the record is what
+        # is compared, so an unchanged state writes nothing.
+        cl = _cluster(2, 1)
+        cl.floor_violations = ["nodes online 3 < floor 4 (n+2k)"]
+        written = self._persist_run(cl, [[_node(f"n{i}", devices=2) for i in range(3)]])
+        self.assertEqual(written, [])
+
+    def test_a_healthy_cluster_never_writes(self):
+        written = self._persist_run(_cluster(2, 1), [[_node(f"n{i}") for i in range(4)]])
+        self.assertEqual(written, [])
+
 
 # ---------------------------------------------------------------------------
 # Shutdown preconditions

@@ -297,6 +297,18 @@ class Cluster(BaseModel):
     # (its devices are not all rebuilt yet); without that node it would be
     # ACTIVE. A removal driver must not pause on that degraded state.
     is_degraded_by_removal: bool = False
+    # The resource floors (simplyblock_core.floors) the online resources are
+    # below, as the monitor last found them; empty when none. The cluster is
+    # DEGRADED for them, and this says why. Written by the monitor only when
+    # the set changes.
+    floor_violations: list[str] = default_factory(list)
+    # Client LVS ports left fenced because SPDK re-fenced them after every
+    # release (controllers/port_release_budget): lvstore -> {"node_ids": the
+    # nodes whose path was released inside the window, "until": epoch seconds
+    # the loop is reported to last}. A loop still going is reported again
+    # before `until`, which moves it; an entry whose `until` passed is over,
+    # and is pruned on the next write.
+    fence_loops: dict[str, dict] = default_factory(dict)
     # Migrations that ended with errors while every node and device was online,
     # so retrying them would only hit the same errors: "<node_id>/<distr_name>"
     # -> {"error", "ft_impacted_pages", "time"}. Only entries whose pages are not
