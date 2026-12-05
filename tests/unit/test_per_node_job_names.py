@@ -8,8 +8,14 @@ then shared one Job, and each deleted the other's as a stale one. With three
 nodes, a whole failure domain restarting at once, the starts never finished.
 """
 import inspect
+import os
 import re
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from flask import Flask
+from kubernetes.client import ApiException
 
 from simplyblock_web.api.internal.storage_node import kubernetes as k8s_node
 
@@ -66,6 +72,77 @@ class TestAJobNameIsOneNodes(unittest.TestCase):
         source = inspect.getsource(k8s_node.spdk_process_start)
         self.assertNotIn("-63:", source)
         self.assertGreaterEqual(source.count("_job_name("), 3)
+
+
+class _Jobs:
+    """The Jobs of a namespace, as far as a start uses them."""
+
+    def __init__(self):
+        self.created: list[str] = []
+        self.live: set[str] = set()
+
+    def create_namespaced_job(self, namespace, body):
+        name = body["metadata"]["name"]
+        self.created.append(name)
+        self.live.add(name)
+        return SimpleNamespace(metadata=SimpleNamespace(name=name))
+
+    def read_namespaced_job(self, name, namespace):
+        if name not in self.live:
+            raise ApiException(status=404)
+
+    def delete_namespaced_job(self, name, namespace, body=None):
+        if name not in self.live:
+            raise ApiException(status=404)
+        self.live.discard(name)
+
+
+def _jobs_of_a_start_on(node_name):
+    """The names of the Jobs spdk_process_start creates on an Ubuntu host that
+    gets its kubelet's CPU topology configured: the three it names itself."""
+    jobs = _Jobs()
+    core = MagicMock()
+    core.read_node.return_value.spec.unschedulable = False
+    body = k8s_node.SPDKParams(
+        server_ip="10.0.0.12", cluster_ip="10.0.0.2", rpc_port=4420, rpc_username="user",
+        rpc_password="password", l_cores="2,3", namespace=None, cluster_mode="kubernetes",
+        cluster_id="338f1821-85e2-4fef-89c0-c95432b62371")
+    host = {"HOSTNAME": node_name, "UBUNTU_HOST": "true", "CPU_TOPOLOGY_ENABLED": "true",
+            "OPENSHIFT_CLUSTER": "false", "SKIP_KUBELET_CONFIGURATION": "false"}
+    with Flask(__name__).app_context(), \
+            patch.dict(os.environ, host), \
+            patch.object(k8s_node.node_utils_k8s, "get_namespace", return_value="simplyblock"), \
+            patch.object(k8s_node.node_utils_k8s, "wait_for_job_completion"), \
+            patch.object(k8s_node.core_utils, "get_k8s_batch_client", return_value=jobs), \
+            patch.object(k8s_node.core_utils, "get_k8s_core_client", return_value=core), \
+            patch.object(k8s_node, "_is_pod_up", return_value=False), \
+            patch.object(k8s_node, "_is_pod_present", return_value=False), \
+            patch.object(k8s_node, "_talos_host", return_value=False), \
+            patch.object(k8s_node, "_read_kubelet_config", return_value=None):
+        answer = k8s_node.spdk_process_start(body).get_json()
+    assert answer["status"], answer
+    return jobs.created
+
+
+class TestAStartNamesItsJobsForItsNode(unittest.TestCase):
+    """The names as the start itself hands them to Kubernetes. It cut three of
+    them by hand, keeping the prefix and the end of the node name, and that
+    cut is the one that gave a zone a single name."""
+
+    def test_nodes_of_one_zone_starting_together_create_jobs_of_their_own(self):
+        created = [_jobs_of_a_start_on(node) for node in ZONE_A]
+        for names in created:
+            self.assertEqual(len(names), 3, names)
+        every_name = [name for names in created for name in names]
+        self.assertEqual(len(set(every_name)), len(every_name), every_name)
+
+    def test_a_start_creates_the_jobs_the_name_function_names(self):
+        node = ZONE_A[0]
+        self.assertEqual(_jobs_of_a_start_on(node), [
+            k8s_node._job_name("snode-spdk-ubuntu-extra-", node),
+            k8s_node._job_name("snode-spdk-job-", node),
+            k8s_node._job_name("snode-spdk-enable-cpu-topology-", node),
+        ])
 
 
 if __name__ == "__main__":
