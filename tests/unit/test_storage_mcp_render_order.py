@@ -39,18 +39,18 @@ needs_dash = pytest.mark.skipif(
     os.name != "posix" or not shutil.which("dash"), reason="dash is not installed")
 
 
-def _job(hostname="worker-1", names=None):
+def _job(hostname="worker-1", names=None, openshift_mcp="worker"):
     env = Environment(loader=PackageLoader("simplyblock_web", "templates"), trim_blocks=True, lstrip_blocks=True)
     names = names or storage_mco_names("ac85c3")
     return yaml.safe_load(env.get_template("oc_storage_cpu_topology.yaml.j2").render(
         STORAGE_MCO=names._asdict(),
         CORE_JOBNAME="snode-core-" + hostname, NAMESPACE="simplyblock", CLUSTER_ID="ac85c3",
         HOSTNAME=hostname, MCP_MAX_UNAVAILABLE=4, RESERVED_SYSTEM_CPUS="0-1", NSOCKET=0,
-        OPENSHIFT_MCP="worker"))
+        OPENSHIFT_MCP=openshift_mcp))
 
 
-def _script(hostname="worker-1"):
-    container = _job(hostname)["spec"]["template"]["spec"]["containers"][0]
+def _script(hostname="worker-1", openshift_mcp="worker"):
+    container = _job(hostname, openshift_mcp=openshift_mcp)["spec"]["template"]["spec"]["containers"][0]
     assert container["command"] == ["/bin/sh", "-c"]
     return container["args"][0]
 
@@ -154,8 +154,14 @@ if verb == "get":
     name = args[2]
     jsonpath = opt("-o")
     if kind == "machineconfigpool":
-        if s["fail_get_pool"] > 0:
+        # fail_get_pool refuses reads of the cluster's storage pool, and
+        # fail_get_source those of the pool a host is leaving, which is read
+        # for the limit it states and is the first pool the script reads.
+        if s["fail_get_pool"] > 0 and name == s["storage_pool"]:
             s["fail_get_pool"] -= 1
+            fail('Error from server (InternalError): an error on the server ("") has prevented the request')
+        if s["fail_get_source"] > 0 and name != s["storage_pool"] and "spec.maxUnavailable" in jsonpath:
+            s["fail_get_source"] -= 1
             fail('Error from server (InternalError): an error on the server ("") has prevented the request')
         if "nodeSelector" in jsonpath and s["fail_get_hosts"] > 0:
             s["fail_get_hosts"] -= 1
@@ -163,7 +169,14 @@ if verb == "get":
         pool = s["pools"].get(name)
         if pool is None:
             fail('Error from server (NotFound): machineconfigpools.machineconfiguration.openshift.io "%s" not found' % name)
-        if "spec.configuration.name" in jsonpath:
+        if "spec.maxUnavailable" in jsonpath:
+            annotations = pool.get("annotations")
+            fields = [str(pool.get("maxUnavailable", "")),
+                      json.dumps(annotations, separators=(",", ":")) if annotations else ""]
+            if "resourceVersion" in jsonpath:
+                fields[:1] = ["1", fields[0], str(pool.get("machineCount", ""))]
+            print("|".join(fields))
+        elif "spec.configuration.name" in jsonpath:
             print(s["pool_target"].get(name, ""))
         elif "metadata.labels" in jsonpath:
             print(pool.get("labels", {}).get("custom-kubelet", ""))
@@ -228,6 +241,9 @@ if verb == "get":
         print("true")
     elif kind == "node":
         if "currentConfig" in jsonpath:
+            if s["fail_get_node"] > 0:
+                s["fail_get_node"] -= 1
+                fail('Error from server (InternalError): an error on the server ("") has prevented the request')
             print(s["node_current"].get(name, ""))
         elif jsonpath.endswith("/state}"):
             print("Done")
@@ -243,7 +259,9 @@ elif verb in ("create", "apply"):
         if name in s["pools"] and verb == "create":
             fail('Error from server (AlreadyExists): error when creating "%s": '
                  'machineconfigpools.machineconfiguration.openshift.io "%s" already exists' % (src, name))
-        s["pools"][name] = {"values": manifest["spec"]["nodeSelector"]["matchExpressions"][0]["values"]}
+        s["pools"][name] = {"values": manifest["spec"]["nodeSelector"]["matchExpressions"][0]["values"],
+                            "maxUnavailable": manifest["spec"].get("maxUnavailable", ""),
+                            "annotations": manifest["metadata"].get("annotations") or {}}
     elif kind == "MachineConfig":
         if name not in s["mcs"]:
             s["mcs"].append(name)
@@ -296,7 +314,12 @@ elif verb == "patch":
             elif op["op"] == "add":
                 pool["values"].append(op["value"])
     else:
-        pool["values"] = patch["spec"]["nodeSelector"]["matchExpressions"][0]["values"]
+        spec = patch.get("spec", {})
+        if "nodeSelector" in spec:
+            pool["values"] = spec["nodeSelector"]["matchExpressions"][0]["values"]
+        if "maxUnavailable" in spec:
+            pool["maxUnavailable"] = spec["maxUnavailable"]
+        pool.setdefault("annotations", {}).update(patch.get("metadata", {}).get("annotations", {}))
     print("machineconfigpool.machineconfiguration.openshift.io/%s patched" % args[2])
 save()
 '''
@@ -306,12 +329,13 @@ def _state(**overrides):
     state = {"pools": {}, "mcs": [], "kcs": {}, "render_after": 2, "generated_suffix": "", "masters": [],
              "kc_label": "storage-cpumanager-ac85c3", "kc_name": "storage-kubelet-ac85c3",
              "master_ours_name": "99-master-generated-kubelet", "master_kcs": [], "race_kc": None, "node_current": {}, "pool_target": {}, "extra_owners": {},
-             "reject_kubeletconfig": False, "fail_get_pool": 0, "fail_get_hosts": 0}
+             "reject_kubeletconfig": False, "fail_get_pool": 0, "fail_get_hosts": 0,
+             "storage_pool": POOL, "fail_get_source": 0, "fail_get_node": 0}
     state.update(overrides)
     return state
 
 
-def _run(tmp_path, state, hostname="worker-1", marker=False):
+def _run(tmp_path, state, hostname="worker-1", marker=False, openshift_mcp="worker"):
     """Run the job's script under dash against the fake kubectl. Returns the
     completed process, the final state and the kubectl calls in order."""
     state_dir = tmp_path / "state"
@@ -330,7 +354,7 @@ def _run(tmp_path, state, hostname="worker-1", marker=False):
     marker_path = tmp_path / "cpu_topology_applied"
     if marker:
         marker_path.touch()
-    script = (_script(hostname)
+    script = (_script(hostname, openshift_mcp)
               .replace("/var/simplyblock/.cpu_topology_applied", str(marker_path))
               .replace("/tmp/mcp.yaml", str(tmp_path / "mcp.yaml"))
               .replace("/tmp/mcp-master-kc.yaml", str(tmp_path / "mcp-master-kc.yaml")))
@@ -370,6 +394,93 @@ def test_a_pool_that_already_exists_is_never_overwritten(tmp_path):
     assert not any(c.startswith("apply MachineConfigPool") for c in calls), calls
     assert "already exists" in proc.stdout
     assert state["pools"][POOL]["values"] == joined + ["worker-4"]
+    # The refused lookup was one of the storage pool itself, and the script's
+    # first: the pool had rendered, so only a refusal makes it wait.
+    assert state["fail_get_pool"] == 0
+    first_lookup = next(c for c in calls if c.startswith("get machineconfigpool " + POOL))
+    assert "configuration.source" in first_lookup, calls
+    assert proc.stdout.count("Waiting for MCP " + POOL) == 1, proc.stdout
+
+
+# ---- The limit the host was under -------------------------------------------
+# The job reads the maxUnavailable of the pool the host is leaving and creates
+# the storage pool under it. A read the API server refuses says nothing about
+# that limit: it is made again, and a limit that cannot be read stops the job
+# before the pool exists, where an empty answer would have created the pool
+# with no limit recorded, for activation to widen.
+
+LIMIT = storage_mco_names("ac85c3").inherited_limit_annotation
+PERCENT = storage_mco_names("ac85c3").inherited_percent_annotation
+
+
+@needs_dash
+def test_the_pool_is_created_under_the_limit_its_host_was_under(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(pools={"worker": {"values": [], "maxUnavailable": 2}}))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["maxUnavailable"] == 2
+    assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+
+
+@needs_dash
+def test_a_pool_that_states_no_limit_leaves_the_bring_up_value(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(pools={"worker": {"values": []}}))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["maxUnavailable"] == 4
+    assert state["pools"][POOL]["annotations"][LIMIT] == ""
+
+
+@needs_dash
+def test_a_refused_read_of_the_limit_is_made_again(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": 1}}, fail_get_source=2))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["fail_get_source"] == 0
+    assert state["pools"][POOL]["maxUnavailable"] == 1
+    assert state["pools"][POOL]["annotations"][LIMIT] == "1"
+
+
+@needs_dash
+def test_a_limit_that_cannot_be_read_stops_the_job_before_the_pool_exists(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": 1}}, fail_get_source=10 ** 6))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "[ERROR] The limit worker-1 was under could not be read" in proc.stdout
+    assert POOL not in state["pools"]
+    assert not any(c.startswith(("create", "apply", "patch")) for c in calls), calls
+
+
+@needs_dash
+def test_a_refused_read_of_the_host_does_not_make_it_a_worker(tmp_path):
+    """Read as a worker, a host of a pool of the customer's own lost that
+    pool's limit for the worker pool's, which here states none."""
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": []}, "infra": {"values": [], "maxUnavailable": 2}},
+        node_current={"worker-1": "rendered-infra-0123456789abcdef0123456789abcdef"}, fail_get_node=1))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+
+
+@needs_dash
+def test_a_host_in_no_pool_that_can_be_told_is_read_as_the_pool_the_job_was_given(tmp_path):
+    """Where the workers sit in a pool of the customer's own, the worker
+    pool's limit, which here states none, is not theirs."""
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": []}, "infra": {"values": [], "maxUnavailable": 2}}), openshift_mcp="infra")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+    assert state["pools"][POOL]["maxUnavailable"] == 2
+
+
+@needs_dash
+def test_a_host_joining_a_pool_that_exists_narrows_it_to_its_own_limit(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": 2},
+               POOL: {"values": ["worker-1"], "maxUnavailable": 4, "annotations": {LIMIT: ""}}},
+        mcs=[MC], kcs={KC: {}}, render_after=0), hostname="worker-2")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["maxUnavailable"] == 2
+    assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+    assert state["pools"][POOL]["values"] == ["worker-1", "worker-2"]
 
 
 @needs_dash
@@ -437,6 +548,31 @@ def test_a_configured_node_only_confirms_numa_readiness(tmp_path):
     assert "numa-align/numa-0 is available (100)" in proc.stdout
 
 
+@needs_dash
+def test_a_percentage_is_recorded_as_stated_and_the_new_pool_takes_one_at_a_time(tmp_path):
+    """A percentage is a share of the pool it is stated on. The pool the host
+    leaves shrinks as its hosts move out, so the share is never taken of it;
+    the storage pool has no machines yet, and a share of none is one."""
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": "25%", "machineCount": 12}}))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"] == {LIMIT: "", PERCENT: "25"}
+    assert state["pools"][POOL]["maxUnavailable"] == 1
+    assert not any("machineCount" in c and " worker " in c for c in calls), calls
+
+
+@needs_dash
+def test_a_host_under_a_percentage_joining_a_pool_narrows_it_to_its_share(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": [], "maxUnavailable": "25%", "machineCount": 4},
+               POOL: {"values": ["worker-1"], "maxUnavailable": 4, "machineCount": 8,
+                      "annotations": {LIMIT: "3", PERCENT: ""}}},
+        mcs=[MC], kcs={KC: {}}, render_after=0), hostname="worker-2")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"] == {LIMIT: "3", PERCENT: "25"}
+    assert state["pools"][POOL]["maxUnavailable"] == 2
+
+
 # ---- Master nodes -----------------------------------------------------------
 # MCO keeps a node carrying the master pool's label in the master pool even
 # when a custom pool selects it, and ignores the custom pool. On a compact
@@ -469,6 +605,32 @@ def test_a_master_gets_a_kubelet_config_of_its_own_for_the_master_pool(tmp_path)
     assert state["pools"][POOL]["values"] == [PENDING], "a master joins no storage pool"
     assert not any(c.startswith(("patch machineconfigpool master", "label")) for c in calls), calls
     assert (tmp_path / "cpu_topology_applied").exists()
+
+
+@needs_dash
+def test_a_master_hands_the_master_pools_limit_to_no_storage_pool(tmp_path):
+    """The master pool's one at a time keeps etcd quorum. A master joins no
+    storage pool, and its Job, which may be the one that creates the pool,
+    records no limit there for the workers that do."""
+    proc, state, calls = _run(tmp_path, _state(
+        masters=["master-3"], pools={"master": _master_pool(maxUnavailable=1)},
+        node_current={"master-3": "rendered-master-0123456789abcdef0123456789abcdef"}), hostname="master-3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == ""
+    assert state["pools"][POOL]["maxUnavailable"] == 4
+    assert state["pools"]["master"]["maxUnavailable"] == 1
+
+
+@needs_dash
+def test_a_master_does_not_narrow_a_storage_pool_that_exists(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        masters=["master-3"],
+        pools={"master": _master_pool(maxUnavailable=1),
+               POOL: {"values": ["worker-1"], "maxUnavailable": 4, "annotations": {LIMIT: ""}}},
+        node_current={"master-3": "rendered-master-0123456789abcdef0123456789abcdef"}), hostname="master-3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == ""
+    assert state["pools"][POOL]["maxUnavailable"] == 4
 
 
 @needs_dash
