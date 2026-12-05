@@ -112,6 +112,23 @@ def _remote_device_from_device(device, status, remote_bdev=None):
     return remote_device
 
 
+def _remote_bdev_present(node, device) -> bool:
+    """Whether ``node``'s SPDK holds the remote bdev of ``device`` now.
+
+    One bounded, name-filtered probe (a registry lookup, never a bdev dump),
+    asked only on the path that would otherwise downgrade the device for the
+    node. Unknown (RPC error, timeout) reads as absent: the downgrade is the
+    conservative answer when the data path cannot be asked.
+    """
+    if not device.alceml_bdev:
+        return False
+    try:
+        return bool(node.rpc_client(timeout=1, retry=0).bdev_get(f"remote_{device.alceml_bdev}n1"))
+    except Exception as e:
+        logger.debug("Remote bdev probe of %s on %s failed: %s", device.get_id(), node.get_id(), e)
+        return False
+
+
 def _persist_target_device_event(device, status, target_node):
     # Atomic CAS on the node row, NOT read + full-object write_to_db: this
     # runs once per cluster node per device event, so a 16-node restart wave
@@ -259,6 +276,17 @@ def send_dev_status_event(device, status, target_node=None):
                 # reachable via other paths.
                 if dev_node and dev_node.status == StorageNode.STATUS_DOWN:
                     logger.info(f"Device not connected to node but device node is down (transient), keeping online status, dev: {device.get_id()}, node: {node.get_id()}")
+                elif _remote_bdev_present(node, device):
+                    # The record is stale, the connection is not: SPDK on the
+                    # recipient holds the remote bdev (outage 18, 2026-11-27:
+                    # vm204's record had just been rebuilt without vm202's
+                    # devices although its controllers to them were up, and
+                    # `unavailable` here took the last readable column of a
+                    # 1+1 stripe away). Send what the data path has; the
+                    # persist below puts the record back.
+                    logger.warning(
+                        f"Device is not recorded as connected to node but SPDK holds its "
+                        f"bdev, sending online, dev: {device.get_id()}, node: {node.get_id()}")
                 else:
                     dev_status = NVMeDevice.STATUS_UNAVAILABLE
                     logger.warning(f"Device is not connected to node, dev: {device.get_id()}, node: {node.get_id()}")

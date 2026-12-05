@@ -78,12 +78,18 @@ class _DB:
     def get_storage_node_by_id(self, _nid):
         return self.node
 
+    def atomic_update(self, obj, mutate):
+        # The task writes its remote-device lists by CAS, never write_to_db.
+        if mutate(self.node) is not False:
+            self.writes += 1
+        return self.node
+
 
 def _run(monkeypatch, remote_jms, keep):
     node = SimpleNamespace(
         status=StorageNode.STATUS_ONLINE, mgmt_ip="10.0.0.1", data_nics=[],
         cluster_id="CL", remote_devices=[], remote_jm_devices=[],
-        write_to_db=lambda: None, rpc_client=lambda **_: MagicMock())
+        rpc_client=lambda **_: MagicMock())
     monkeypatch.setattr(pa, "db", _DB(node))
     monkeypatch.setattr(pa.health_controller, "_check_node_ping", lambda ip: True)
     monkeypatch.setattr(sno, "_connect_to_remote_devs", lambda n, reattach=False: ["dev"])

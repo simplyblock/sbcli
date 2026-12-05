@@ -697,29 +697,38 @@ def exec_port_allow_task(task):
 
     logger.info("connect to remote devices")
     # connect to remote devs
+    #
+    # Never a full-object write of the node record here (outage 18,
+    # 2026-11-27 02:36:42, `[NODE-WRITE] ... tasks_runner_port_allow.py:708`):
+    # the record is read, the connect takes seconds, and whatever another
+    # service committed meanwhile -- the restart flow's connect-back of a
+    # peer's devices, a status flip -- was written over with the stale copy.
+    # atomic_update replaces only the one list, on the fresh row; the connect
+    # itself runs under the node's connect lock and reads the row fresh, so
+    # the rebuild starts from the records that are there now (and
+    # _connect_to_remote_devs keeps the ones of peers it does not reconcile).
     try:
-        remote_devices = storage_node_ops._connect_to_remote_devs(node, reattach=False)
-        if not remote_devices:
-            raise TaskDefer("Node unable to connect to remote devs, retry task")
-        else:
-            # Re-read fresh before writing to avoid overwriting concurrent changes
+        with storage_node_ops._remote_connect_lock(task.node_id):
             node = db.get_storage_node_by_id(task.node_id)
-            node.remote_devices = remote_devices
-            node.write_to_db()
+            remote_devices = storage_node_ops._connect_to_remote_devs(node, reattach=False)
+            if not remote_devices:
+                raise TaskDefer("Node unable to connect to remote devs, retry task")
+            node = db.atomic_update(
+                node, lambda n, rd=remote_devices: setattr(n, "remote_devices", rd))
+            if node is None:
+                raise TaskAbort("node not found")
 
         logger.info("connect to remote JM devices")
         remote_jm_devices = storage_node_ops._connect_to_remote_jm_devs(node)
         if not remote_jm_devices or (len(remote_jm_devices) < 2
                                      and not _single_peer_jm_is_complete(db, node, remote_jm_devices)):
             raise TaskDefer("Node unable to connect to remote JMs, retry task")
-        else:
-            # Re-read fresh before writing to avoid overwriting concurrent changes
-            node = db.get_storage_node_by_id(task.node_id)
-            node.remote_jm_devices = remote_jm_devices
-            node.write_to_db()
+        node = db.atomic_update(
+            node, lambda n, rjd=remote_jm_devices: setattr(n, "remote_jm_devices", rjd))
+        if node is None:
+            raise TaskAbort("node not found")
 
-
-    except TaskDefer:
+    except (TaskDefer, TaskAbort):
         raise
     except Exception as e:
         logger.error(e)

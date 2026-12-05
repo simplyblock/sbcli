@@ -3012,7 +3012,63 @@ def _connect_to_remote_devs(
             remote_devices.append(remote_bdev)
             remote_device_ids.add(dev.get_id())
 
+    # Peers this pass did not reconcile keep the records they already have,
+    # as long as SPDK still holds the bdev. A peer in in_restart / unreachable
+    # / offline is skipped above, so until now its devices simply vanished
+    # from the rebuilt list -- and every caller that persists this list
+    # (port-allow, the restart connect-back) then told the fan-out that this
+    # node is "not connected" to them. Outage 18 (2026-11-27 02:36:42): the
+    # port-allow task of vm204 rebuilt its list while vm202 was in_restart
+    # and vm203 unreachable, 20 s after the restart flow had connected vm204
+    # to vm202's devices 4 and 5; the write dropped them, the 02:36:43
+    # fan-out sent vm204 `unavailable` for both, and with vm203's column
+    # already out of the read path the 1+1 stripe became unreadable (EIO).
+    # The controllers were never detached (disconnect_device detaches only
+    # on an admin remove), so SPDK is the authority: keep what it still has.
+    reconciled_owner_ids = {this_node.get_id()}
+    for node in nodes:
+        if node.status in allowed_node_statuses or taken_over.get(node.get_id()):
+            reconciled_owner_ids.add(node.get_id())
+
+    def _bdev_present(name):
+        if _sweep_bdev_names is not None:
+            return name in _sweep_bdev_names
+        try:
+            return bool(rpc_client.bdev_get(name))
+        except Exception:
+            return False
+
+    carried = _carry_over_unreconciled_remote_devices(
+        existing_remote_devices, reconciled_owner_ids, remote_device_ids, _bdev_present)
+    for rem_dev in carried:
+        logger.info("Keeping remote device %s of unreconciled peer %s on %s: SPDK still holds %s",
+                    rem_dev.get_id(), rem_dev.node_id, this_node.get_id(), rem_dev.remote_bdev)
+        remote_devices.append(rem_dev)
+        remote_device_ids.add(rem_dev.get_id())
+
     return remote_devices
+
+
+def _carry_over_unreconciled_remote_devices(existing_remote_devices, reconciled_owner_ids,
+                                            remote_device_ids, bdev_present):
+    """The existing remote-device records a rebuild must keep.
+
+    ``existing_remote_devices`` maps device id to the record the node holds
+    now; ``reconciled_owner_ids`` are the peers the rebuild (re)connected, so
+    their records are authoritative and nothing of theirs is carried;
+    ``remote_device_ids`` are the devices the rebuild already lists;
+    ``bdev_present(name)`` says whether SPDK still holds a bdev. A record of
+    any other peer is kept only while SPDK holds its bdev: the data path is
+    the authority, the control-plane status of the peer is not.
+    """
+    carried = []
+    for dev_id, rem_dev in existing_remote_devices.items():
+        if dev_id in remote_device_ids or rem_dev.node_id in reconciled_owner_ids:
+            continue
+        if not rem_dev.remote_bdev or not bdev_present(rem_dev.remote_bdev):
+            continue
+        carried.append(rem_dev)
+    return carried
 
 
 def _fetch_bdev_name_set(rpc_client):
