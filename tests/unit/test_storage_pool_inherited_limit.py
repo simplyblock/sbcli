@@ -27,12 +27,12 @@ NAMES = storage_mco_names("cluster1")
 RENDER_HASH = "0123456789abcdef0123456789abcdef"
 
 
-def _script(max_unavailable=8) -> str:
+def _script(max_unavailable=8, openshift_mcp="worker") -> str:
     env = Environment(loader=FileSystemLoader(str(TEMPLATE_DIR)), trim_blocks=True, lstrip_blocks=True)
     job = yaml.safe_load(env.get_template("oc_storage_cpu_topology.yaml.j2").render(
         CLUSTER_ID="cluster1", CORE_JOBNAME="core-job", HOSTNAME="node-a",
         MCP_MAX_UNAVAILABLE=max_unavailable, NAMESPACE="simplyblock", NSOCKET=0,
-        OPENSHIFT_MCP="worker", RESERVED_SYSTEM_CPUS="0-1", STORAGE_MCO=NAMES._asdict()))
+        OPENSHIFT_MCP=openshift_mcp, RESERVED_SYSTEM_CPUS="0-1", STORAGE_MCO=NAMES._asdict()))
     return job["spec"]["template"]["spec"]["containers"][0]["args"][0]
 
 
@@ -42,7 +42,8 @@ class _InheritedLimit(unittest.TestCase):
 
     # The node read and the pool reads can each be refused a number of times,
     # counted in a file because a read runs in a subshell. A pool that is not
-    # the expected one or the worker pool does not exist.
+    # the expected one or the one workers are in does not exist. The file a
+    # refused read leaves its reason in is the test's own.
     STUB = r'''
 sleep() { :; }
 kubectl() {
@@ -57,7 +58,7 @@ kubectl() {
   case "$*" in *status.machineCount*) printf %s "$POOL_MACHINES"; return 0 ;; esac
   if [ "$3" = "$EXPECTED_POOL" ] && [ -z "$POOL_MISSING" ]; then
     printf '%s|%s' "$POOL_STATED" "$POOL_ANNOTATIONS"
-  elif [ "$3" = worker ] && [ "$EXPECTED_POOL" != worker ]; then
+  elif [ "$3" = "${OPENSHIFT_MCP:-worker}" ] && [ "$EXPECTED_POOL" != "$3" ]; then
     printf '%s|' "$WORKER_STATED"
   else
     echo "Error from server (NotFound): machineconfigpools.machineconfiguration.openshift.io \"$3\" not found" >&2
@@ -67,7 +68,7 @@ kubectl() {
 '''
 
     def _run_inherited(self, *, config, stated, machines="", annotations="", worker_stated="",
-                       fail_node=0, fail_pool=0, missing=False):
+                       fail_node=0, fail_pool=0, missing=False, openshift_mcp="", is_master=""):
         script = _script()
         functions = [re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.DOTALL | re.MULTILINE)
                      for name in ("read_or_fail", "recorded", "inherited_limit")]
@@ -83,6 +84,8 @@ kubectl() {
                      "POOL_MACHINES": machines,
                      "POOL_ANNOTATIONS": annotations, "WORKER_STATED": worker_stated,
                      "POOL_MISSING": "1" if missing else "",
+                     "OPENSHIFT_MCP": openshift_mcp, "IS_MASTER": is_master,
+                     "TMPDIR": state.replace("\\", "/"),
                      "EXPECTED_POOL": self.expected_pool, "STATE": state.replace("\\", "/")})
 
     def _inherited(self, **kwargs):
@@ -129,6 +132,39 @@ class TestInheritedLimit(_InheritedLimit):
 
     def test_a_host_with_no_rendered_config_is_read_as_a_worker(self):
         self.assertEqual(self._inherited(config="", stated="3"), "3")
+
+    def test_a_host_with_no_rendered_config_is_read_as_the_pool_the_job_was_given(self):
+        """Where the workers sit in a pool of the customer's own, the Job is
+        handed its name, and the worker pool's limit is not theirs."""
+        self.expected_pool = "infra-storage"
+        value = self._inherited(config="", stated="2", openshift_mcp="infra-storage")
+        self.assertEqual(value, "2")
+
+    def test_a_master_inherits_nothing(self):
+        """A master joins no storage pool. The master pool's one at a time
+        keeps etcd quorum and says nothing about storage workers; handed on,
+        it held the storage pool of a cluster with masters and workers to
+        one."""
+        self.expected_pool = "master"
+        value = self._inherited(config=f"rendered-master-{RENDER_HASH}", stated="1",
+                                is_master="node/node-a")
+        self.assertEqual(value, "")
+
+    def test_the_job_knows_a_master_before_it_reads_the_limit(self):
+        script = _script()
+        self.assertLess(script.index("IS_MASTER=$(kubectl get nodes"), script.index("LIMITS=$(inherited_limit)"))
+
+    def test_the_job_is_given_the_pool_its_workers_are_in(self):
+        self.assertIn('OPENSHIFT_MCP="infra-storage"\n', _script(openshift_mcp="infra-storage"))
+        self.assertIn('OPENSHIFT_MCP=""\n', _script(openshift_mcp=None))
+
+    def test_a_refused_read_leaves_its_reason_in_a_directory_that_can_be_given(self):
+        """One fixed path is shared by every script run on a host at the same
+        time, as these tests are."""
+        script = _script()
+        self.assertIn("${TMPDIR:-/tmp}/kubectl-read.err", script)
+        self.assertNotIn(" /tmp/kubectl-read.err", script)
+        self.assertNotIn(">/tmp/kubectl-read.err", script)
 
     def test_a_host_already_in_the_storage_pool_inherits_nothing_from_it(self):
         """Its limit is the one this code wrote, which is not the customer's."""
@@ -244,6 +280,10 @@ class TestAHostOfAnEarlierDeployment(_InheritedLimit):
         its hosts came from, and storage hosts come from the worker pool."""
         self.assertEqual(self._from_earlier(annotations="", worker_stated="2"), "2")
         self.assertEqual(self._from_earlier(annotations='{"some/other":"1"}', worker_stated=""), "")
+
+    def test_an_earlier_pool_with_no_record_is_read_as_the_pool_the_job_was_given(self):
+        value = self._from_earlier(annotations="", worker_stated="2", openshift_mcp="infra-storage")
+        self.assertEqual(value, "2")
 
     def test_a_pool_of_the_customers_own_keeps_its_stated_limit(self):
         """Only a pool named as this code names them is taken for one of its

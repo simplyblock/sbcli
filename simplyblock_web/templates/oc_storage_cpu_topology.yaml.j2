@@ -48,6 +48,9 @@ spec:
               KC_LABEL="{{ STORAGE_MCO.kubelet_label }}"
               MASTER_KC_NAME="{{ STORAGE_MCO.master_kubelet_config }}"
               HOSTNAME="{{ HOSTNAME }}"
+              # The pool the storage workers sit in before they join the storage pool,
+              # when it is one of the customer's own. Empty for the worker pool.
+              OPENSHIFT_MCP="{{ OPENSHIFT_MCP or '' }}"
 
               # ---- Order --------------------------------------------------
               # A pool renders from the MachineConfigs that exist when it is
@@ -96,22 +99,33 @@ spec:
               # made again when it fails, and a limit that still cannot be read
               # stops the node add, as a limit that cannot be recorded does.
               # Only what the API server says does not exist is absent.
+              #
+              # A host that is in no pool that can be told, and the hosts of a pool
+              # from before the record existed, are read as hosts of the pool the
+              # Job was given as OPENSHIFT_MCP, and of the worker pool when it was
+              # given none.
+              #
+              # A master inherits nothing. It joins no storage pool, and the master
+              # pool's one at a time keeps etcd quorum, which says nothing about
+              # storage workers: handed on, it holds the storage pool of a cluster
+              # with masters and workers to one for good.
 
               # Prints what a kubectl read ("$@") returned. Returns 1 when it
               # kept failing; prints nothing for an object that does not exist.
               read_or_fail() {
+                READ_ERR="${TMPDIR:-/tmp}/kubectl-read.err"
                 READ_TRY=0
                 while :; do
-                  if READ_OUT=$(kubectl "$@" 2>/tmp/kubectl-read.err); then
+                  if READ_OUT=$(kubectl "$@" 2>"$READ_ERR"); then
                     printf '%s' "$READ_OUT"
                     return 0
                   fi
-                  if grep -q 'NotFound' /tmp/kubectl-read.err; then
+                  if grep -q 'NotFound' "$READ_ERR"; then
                     return 0
                   fi
                   READ_TRY=$((READ_TRY + 1))
                   if [ $READ_TRY -ge 15 ]; then
-                    echo "[ERROR] kubectl $1 $2 $3 failed: $(cat /tmp/kubectl-read.err)" >&2
+                    echo "[ERROR] kubectl $1 $2 $3 failed: $(cat "$READ_ERR")" >&2
                     return 1
                   fi
                   sleep 2
@@ -128,10 +142,11 @@ spec:
                 esac
               }
               inherited_limit() {
+                [ -z "$IS_MASTER" ] || return 0
                 SOURCE_CONFIG=$(read_or_fail get node "$HOSTNAME" \
                   -o jsonpath='{.metadata.annotations.machineconfiguration\.openshift\.io/currentConfig}') || return 1
                 SOURCE_POOL=$(echo "$SOURCE_CONFIG" | sed -n 's/^rendered-\(.*\)-[0-9a-f]\{32\}$/\1/p')
-                [ -n "$SOURCE_POOL" ] || SOURCE_POOL=worker
+                [ -n "$SOURCE_POOL" ] || SOURCE_POOL=${OPENSHIFT_MCP:-worker}
                 [ "$SOURCE_POOL" != "$MCP_NAME" ] || return 0
                 # The value and the record come from one read of the pool.
                 SOURCE=$(read_or_fail get machineconfigpool "$SOURCE_POOL" \
@@ -151,7 +166,7 @@ spec:
                 esac
                 case "$SOURCE_POOL" in
                   storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
-                    SOURCE=$(read_or_fail get machineconfigpool worker \
+                    SOURCE=$(read_or_fail get machineconfigpool "${OPENSHIFT_MCP:-worker}" \
                       -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1 ;;
                 esac
                 STATED=${SOURCE%%"|"*}
@@ -242,6 +257,10 @@ spec:
                 echo "[ERROR] Could not keep $MCP_NAME to the limit this host was under (${INHERITED:-no} worker(s), ${INHERITED_PERCENT:-no} percent)"
                 exit 1
               }
+              # Asked before the limit is read, which a master is not under. A failed
+              # lookup stops the job rather than treat a master as a worker.
+              IS_MASTER=$(kubectl get nodes -l node-role.kubernetes.io/master \
+                --field-selector "metadata.name=$HOSTNAME" -o name)
               if ! LIMITS=$(inherited_limit); then
                 echo "[ERROR] The limit $HOSTNAME was under could not be read; it does not join $MCP_NAME without it"
                 exit 1
@@ -369,8 +388,7 @@ spec:
               # storage node is a master. Such a node gets the settings through the
               # master pool instead, and joins no storage pool. Every master then gets
               # the settings and reboots into them, one at a time. The master pool's
-              # maxUnavailable is never touched, because it keeps etcd quorum. A failed
-              # lookup stops the job rather than treat a master as a worker.
+              # maxUnavailable is never touched, because it keeps etcd quorum.
               #
               # The settings come from a KubeletConfig of their own that selects the
               # master pool by the label it always carries. MCO's KubeletConfig
@@ -380,8 +398,6 @@ spec:
               # there. Only one cluster's settings can apply to the masters: a previous
               # simplyblock cluster's master KubeletConfig, which a teardown leaves
               # behind, is deleted, and MCO removes its generated config with it.
-              IS_MASTER=$(kubectl get nodes -l node-role.kubernetes.io/master \
-                --field-selector "metadata.name=$HOSTNAME" -o name)
               RENDER_POOL="$MCP_NAME"
               RENDER_MC="$MC_NAME"
               RENDER_KC="$KC_NAME"

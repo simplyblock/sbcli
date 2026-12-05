@@ -39,18 +39,18 @@ needs_dash = pytest.mark.skipif(
     os.name != "posix" or not shutil.which("dash"), reason="dash is not installed")
 
 
-def _job(hostname="worker-1", names=None):
+def _job(hostname="worker-1", names=None, openshift_mcp="worker"):
     env = Environment(loader=PackageLoader("simplyblock_web", "templates"), trim_blocks=True, lstrip_blocks=True)
     names = names or storage_mco_names("ac85c3")
     return yaml.safe_load(env.get_template("oc_storage_cpu_topology.yaml.j2").render(
         STORAGE_MCO=names._asdict(),
         CORE_JOBNAME="snode-core-" + hostname, NAMESPACE="simplyblock", CLUSTER_ID="ac85c3",
         HOSTNAME=hostname, MCP_MAX_UNAVAILABLE=4, RESERVED_SYSTEM_CPUS="0-1", NSOCKET=0,
-        OPENSHIFT_MCP="worker"))
+        OPENSHIFT_MCP=openshift_mcp))
 
 
-def _script(hostname="worker-1"):
-    container = _job(hostname)["spec"]["template"]["spec"]["containers"][0]
+def _script(hostname="worker-1", openshift_mcp="worker"):
+    container = _job(hostname, openshift_mcp=openshift_mcp)["spec"]["template"]["spec"]["containers"][0]
     assert container["command"] == ["/bin/sh", "-c"]
     return container["args"][0]
 
@@ -335,7 +335,7 @@ def _state(**overrides):
     return state
 
 
-def _run(tmp_path, state, hostname="worker-1", marker=False):
+def _run(tmp_path, state, hostname="worker-1", marker=False, openshift_mcp="worker"):
     """Run the job's script under dash against the fake kubectl. Returns the
     completed process, the final state and the kubectl calls in order."""
     state_dir = tmp_path / "state"
@@ -354,7 +354,7 @@ def _run(tmp_path, state, hostname="worker-1", marker=False):
     marker_path = tmp_path / "cpu_topology_applied"
     if marker:
         marker_path.touch()
-    script = (_script(hostname)
+    script = (_script(hostname, openshift_mcp)
               .replace("/var/simplyblock/.cpu_topology_applied", str(marker_path))
               .replace("/tmp/mcp.yaml", str(tmp_path / "mcp.yaml"))
               .replace("/tmp/mcp-master-kc.yaml", str(tmp_path / "mcp-master-kc.yaml")))
@@ -458,6 +458,17 @@ def test_a_refused_read_of_the_host_does_not_make_it_a_worker(tmp_path):
         node_current={"worker-1": "rendered-infra-0123456789abcdef0123456789abcdef"}, fail_get_node=1))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+
+
+@needs_dash
+def test_a_host_in_no_pool_that_can_be_told_is_read_as_the_pool_the_job_was_given(tmp_path):
+    """Where the workers sit in a pool of the customer's own, the worker
+    pool's limit, which here states none, is not theirs."""
+    proc, state, calls = _run(tmp_path, _state(
+        pools={"worker": {"values": []}, "infra": {"values": [], "maxUnavailable": 2}}), openshift_mcp="infra")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == "2"
+    assert state["pools"][POOL]["maxUnavailable"] == 2
 
 
 @needs_dash
@@ -594,6 +605,32 @@ def test_a_master_gets_a_kubelet_config_of_its_own_for_the_master_pool(tmp_path)
     assert state["pools"][POOL]["values"] == [PENDING], "a master joins no storage pool"
     assert not any(c.startswith(("patch machineconfigpool master", "label")) for c in calls), calls
     assert (tmp_path / "cpu_topology_applied").exists()
+
+
+@needs_dash
+def test_a_master_hands_the_master_pools_limit_to_no_storage_pool(tmp_path):
+    """The master pool's one at a time keeps etcd quorum. A master joins no
+    storage pool, and its Job, which may be the one that creates the pool,
+    records no limit there for the workers that do."""
+    proc, state, calls = _run(tmp_path, _state(
+        masters=["master-3"], pools={"master": _master_pool(maxUnavailable=1)},
+        node_current={"master-3": "rendered-master-0123456789abcdef0123456789abcdef"}), hostname="master-3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == ""
+    assert state["pools"][POOL]["maxUnavailable"] == 4
+    assert state["pools"]["master"]["maxUnavailable"] == 1
+
+
+@needs_dash
+def test_a_master_does_not_narrow_a_storage_pool_that_exists(tmp_path):
+    proc, state, calls = _run(tmp_path, _state(
+        masters=["master-3"],
+        pools={"master": _master_pool(maxUnavailable=1),
+               POOL: {"values": ["worker-1"], "maxUnavailable": 4, "annotations": {LIMIT: ""}}},
+        node_current={"master-3": "rendered-master-0123456789abcdef0123456789abcdef"}), hostname="master-3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state["pools"][POOL]["annotations"][LIMIT] == ""
+    assert state["pools"][POOL]["maxUnavailable"] == 4
 
 
 @needs_dash
