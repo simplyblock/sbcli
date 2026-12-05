@@ -23,24 +23,35 @@ class SNodeClientException(Exception):
         self.message = message
 
 
+class SNodeUnreachableError(SNodeClientException):
+    """The node agent gave no answer: the request did not get to it, or its
+    answer did not come back."""
+
+
+class SNodeAgentError(SNodeClientException):
+    """The node agent answered, and its answer was an error."""
+
+
 # The most of an agent's stated error that an exception carries.
 STATED_ERROR_MAX_LEN = 500
 
 
 def _stated_error(response) -> str:
-    """The reason the node agent gave for refusing a request, "" when it gave
+    """The reason the node agent gave for a request it failed, "" when it gave
     none.
 
     The agent answers a request it refuses with its usual envelope and a
     status of 400 or 500: `{"status": false, "error": "<reason>"}`
-    (simplyblock_web.utils.get_response_error). Without the reason a caller
-    can only report the status code, which says that the agent refused and
-    not why.
+    (simplyblock_web.utils.get_response_error). One that raised while it was
+    handled is answered with the text of what was raised and a stack trace:
+    `{"exception": "<reason>", "stacktrace": [...]}`
+    (simplyblock_web.utils.error_handler). Without the reason a caller can
+    only report the status code, which says that the agent failed and not why.
 
-    Only that `error` text is taken, and only when it is text. The body of any
-    other failed answer (the page of an unhandled exception, say) is not
-    quoted, and none is logged here: logging answers stays behind
-    Settings().log_response_bodies.
+    Only the `error` or the `exception` text is taken, and only when it is
+    text. The stack trace and the body of any other failed answer (an HTML
+    error page, say) are not quoted, and none is logged here: logging answers
+    stays behind Settings().log_response_bodies.
     """
     try:
         body = response.json()
@@ -49,10 +60,11 @@ def _stated_error(response) -> str:
         return ""
     if not isinstance(body, dict):
         return ""
-    error = body.get("error")
-    if not isinstance(error, str):
-        return ""
-    return error.strip()[:STATED_ERROR_MAX_LEN]
+    for key in ("error", "exception"):
+        stated = body.get(key)
+        if isinstance(stated, str) and stated.strip():
+            return stated.strip()[:STATED_ERROR_MAX_LEN]
+    return ""
 
 
 class SNodeClient:
@@ -104,6 +116,8 @@ class SNodeClient:
 
             response = self.session.request(method, self.url+path, data=data,
                                             timeout=self.timeout, params=params)
+        except requests.RequestException as e:
+            raise SNodeUnreachableError(str(e)) from e
         except Exception as e:
             raise SNodeClientException(str(e))
 
@@ -135,13 +149,13 @@ class SNodeClient:
         if ret_code in [500, 400]:
             stated = _stated_error(response)
             if stated:
-                raise SNodeClientException(f"Invalid http status: {ret_code}: {stated}")
-            raise SNodeClientException("Invalid http status: %s" % ret_code)
+                raise SNodeAgentError(f"Invalid http status: {ret_code}: {stated}")
+            raise SNodeAgentError("Invalid http status: %s" % ret_code)
 
         if ret_code == 422:
-            raise SNodeClientException("Request validation failed (status 422)")
+            raise SNodeAgentError("Request validation failed (status 422)")
 
-        raise SNodeClientException(f"Unknown http status: {ret_code}")
+        raise SNodeAgentError(f"Unknown http status: {ret_code}")
 
     def is_live(self):
         try:

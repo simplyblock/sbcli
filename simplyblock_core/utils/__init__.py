@@ -4335,6 +4335,12 @@ def render_and_deploy_alerting_configs(alert_config: dict[str, Any] | None, cont
 # and modules are gone after the next node reboot — which wedged node-adds
 # resuming after the CPU-topology reboot (2026-07-06, bind_device_to_spdk 500).
 HOST_MODULES_LOAD_DIR = "/host/etc/modules-load.d"
+LOCAL_MODULES_LOAD_DIR = "/etc/modules-load.d"
+
+
+class KernelModuleNotPersistedError(OSError):
+    """A kernel module is loaded, and the file that would load it again after
+    a reboot could not be written."""
 
 
 def load_kernel_module(module) -> None:
@@ -4345,20 +4351,29 @@ def load_kernel_module(module) -> None:
     hostPath mount), otherwise locally.
 
     Raises ``subprocess.CalledProcessError`` when modprobe does not load the
-    module (built into the kernel, or not on the host), and ``OSError`` when
-    modprobe cannot be run at all or the module file cannot be written.
+    module (built into the kernel, or not on the host), ``OSError`` when
+    modprobe cannot be run at all, and ``KernelModuleNotPersistedError``, an
+    ``OSError`` too, when the module is loaded and its file cannot be written.
     """
     subprocess.check_call(["modprobe", module])
     logger.info(f"{module} module loaded successfully.")
 
     # Ensure persistence across reboots
     target_dir = Path(HOST_MODULES_LOAD_DIR)
-    if not target_dir.is_dir():
-        target_dir = Path("/etc/modules-load.d")
-        target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"{module}.conf"
-    path.write_text(f"{module}\n")
-    logger.info(f"Created persistent module config: {path}")
+    on_host = target_dir.is_dir()
+    try:
+        if not on_host:
+            target_dir = Path(LOCAL_MODULES_LOAD_DIR)
+            target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / f"{module}.conf"
+        path.write_text(f"{module}\n")
+    except OSError as e:
+        raise KernelModuleNotPersistedError(f"could not write {module}.conf in {target_dir}: {e}") from e
+    if on_host or not os.environ.get("KUBERNETES_SERVICE_HOST"):
+        logger.info(f"Created persistent module config: {path}")
+    else:
+        logger.info(f"{module} is loaded now and not after a reboot of the host: {HOST_MODULES_LOAD_DIR} is not "
+                    f"mounted, so {path} is written in this container, where the host does not read it.")
 
 
 def load_spdk_pci_drivers() -> None:
@@ -4371,15 +4386,18 @@ def load_spdk_pci_drivers() -> None:
     `sn configure`. lblk hosts do not need them, their devices stay on the
     kernel driver.
 
-    A module that does not load is logged and the next one is tried: the
-    caller goes on either way, and the bind is what reports a host that cannot
-    take a device.
+    A module that does not load, or loads and is not kept for the next boot,
+    is logged as the one or the other and the next one is tried: the caller
+    goes on either way, and the bind is what reports a host that cannot take a
+    device.
     """
     for module in ("vfio_pci", "uio_pci_generic"):
         try:
             load_kernel_module(module)
+        except KernelModuleNotPersistedError as e:
+            logger.warning(f"{module} module is loaded, but will not be after a reboot: {e}")
         except (OSError, subprocess.CalledProcessError) as e:
-            logger.warning(f"Failed to load {module} module persistently: {e}")
+            logger.warning(f"Failed to load {module} module: {e}")
 
 
 def load_kube_config_with_fallback():

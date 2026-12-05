@@ -113,7 +113,7 @@ def test_a_module_that_does_not_load_is_logged_and_the_next_one_is_tried(caplog)
          caplog.at_level("WARNING"):
         utils.load_spdk_pci_drivers()
     assert [call.args[0] for call in loaded.call_args_list] == ["vfio_pci", "uio_pci_generic"]
-    assert "Failed to load vfio_pci module persistently" in caplog.text
+    assert "Failed to load vfio_pci module" in caplog.text
 
 
 def test_a_loaded_module_is_written_where_the_host_loads_modules_from(tmp_path):
@@ -121,3 +121,52 @@ def test_a_loaded_module_is_written_where_the_host_loads_modules_from(tmp_path):
          patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path)):
         utils.load_kernel_module("vfio_pci")
     assert (tmp_path / "vfio_pci.conf").read_text() == "vfio_pci\n"
+
+
+def test_a_file_on_the_host_is_logged_as_what_keeps_the_module(tmp_path, caplog):
+    with patch.object(utils.subprocess, "check_call"), \
+         patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path)), \
+         caplog.at_level("INFO"):
+        utils.load_kernel_module("vfio_pci")
+    assert "Created persistent module config" in caplog.text
+
+
+def test_a_file_inside_the_agent_s_container_is_not_logged_as_persistent(tmp_path, caplog):
+    """An agent whose pod does not mount the host's modules-load.d writes the
+    file into its own container, where the host never reads it."""
+    with patch.object(utils.subprocess, "check_call"), \
+         patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path / "not-mounted")), \
+         patch.object(utils, "LOCAL_MODULES_LOAD_DIR", str(tmp_path / "local")), \
+         patch.dict(utils.os.environ, {"KUBERNETES_SERVICE_HOST": "10.96.0.1"}), \
+         caplog.at_level("INFO"):
+        utils.load_kernel_module("vfio_pci")
+    assert (tmp_path / "local" / "vfio_pci.conf").read_text() == "vfio_pci\n"
+    assert "persistent module config" not in caplog.text
+    assert "not after a reboot" in caplog.text
+
+
+def test_a_file_on_a_host_that_runs_no_container_is_logged_as_persistent(tmp_path, caplog):
+    """`sn configure` on the host itself: its own modules-load.d is the host's."""
+    environ = {k: v for k, v in utils.os.environ.items() if k != "KUBERNETES_SERVICE_HOST"}
+    with patch.object(utils.subprocess, "check_call"), \
+         patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path / "not-mounted")), \
+         patch.object(utils, "LOCAL_MODULES_LOAD_DIR", str(tmp_path / "local")), \
+         patch.dict(utils.os.environ, environ, clear=True), \
+         caplog.at_level("INFO"):
+        utils.load_kernel_module("vfio_pci")
+    assert "Created persistent module config" in caplog.text
+
+
+def test_a_loaded_module_whose_file_cannot_be_written_is_not_logged_as_not_loaded(tmp_path, caplog):
+    """modprobe loaded it. What failed is keeping it across a reboot."""
+    denied = PermissionError(13, "Permission denied")
+    with patch.object(utils.subprocess, "check_call"), \
+         patch.object(utils, "HOST_MODULES_LOAD_DIR", str(tmp_path)), \
+         patch.object(utils.Path, "write_text", side_effect=denied), \
+         caplog.at_level("WARNING"):
+        with pytest.raises(OSError):
+            utils.load_kernel_module("vfio_pci")
+        utils.load_spdk_pci_drivers()
+    assert "Failed to load" not in caplog.text
+    assert "vfio_pci module is loaded" in caplog.text
+    assert "Permission denied" in caplog.text
