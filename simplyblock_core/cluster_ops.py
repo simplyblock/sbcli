@@ -1660,6 +1660,80 @@ def _restore_lvstore_statuses(statuses) -> None:
             db_controller.atomic_update(node, lambda n, v=value: setattr(n, "lvstore_status", v))
 
 
+def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
+    """How many workers the storage MachineConfigPool may take at once.
+
+    The pool's maxUnavailable is how many machines OpenShift cordons together
+    when it rolls a MachineConfig. The storage can afford ``max_fault_tolerance``
+    units down, and what a unit is depends on the layout:
+
+      * With failure domains on, every node in a domain, and at least as many
+        domains as a stripe has chunks, a domain holds one chunk of a stripe at
+        most. A whole domain down then costs a stripe what one node down costs
+        it, so the pool may take the workers of the ``max_fault_tolerance``
+        largest domains, provided the domains left are still as many as the
+        failure-domain floor asks for (``floors``, floor 3). A planned
+        shutdown that leaves fewer online is refused, so without spare
+        domains the last worker of a domain would only sit cordoned until
+        another of its domain came back.
+      * Everywhere else a unit is a worker, and the answer is the fault
+        tolerance. That includes a cluster spread over sites, sync replication
+        or a stretched control plane, where a failure domain is a site.
+
+    This is the same rule the operator applies to a maintenance window, and
+    the pool is only the outer bound: OpenShift does not know the domains, so
+    it may cordon workers of several, and the operator then holds back those
+    the storage cannot lose yet.
+
+    ``worker_cap`` is the owner's spec.maxConcurrentWorkerRestarts, counted in
+    workers. It narrows the answer and cannot widen it. Never below one: a pool
+    at zero never rolls a node.
+    """
+    tolerance = max(int(cluster.max_fault_tolerance or 0), 1)
+    limit = tolerance
+
+    nodes = [n for n in nodes if n.status != StorageNode.STATUS_REMOVED]
+    chunks = cluster.distr_ndcs + cluster.distr_npcs
+    # A cluster spread over sites keeps the count in workers. With a stretched
+    # control plane the failure domain of a node is its site, and with sync
+    # replication the nodes are on two sites while the pool selects the workers
+    # of one: sized by failure domain, the pool would let a rollout take a
+    # site's worth of workers at once.
+    over_sites = (cluster.sync_replication or cluster.stretched_control_plane
+                  or any(n.site for n in nodes))
+    if cluster.enable_failure_domain and cluster.distr_npcs >= 1 and not over_sites \
+            and nodes and all(n.failure_domain >= 0 for n in nodes):
+        workers_by_domain: dict[int, set] = {}
+        for node in nodes:
+            workers_by_domain.setdefault(node.failure_domain, set()).add(node.mgmt_ip)
+        # The same number the shutdown guard holds a planned shutdown to
+        # (check_node_shutdown_preconditions -> floors.evaluate).
+        domain_floor = floors.cluster_floors(cluster, True).failure_domains or chunks
+        if len(workers_by_domain) - tolerance >= max(chunks, domain_floor):
+            sizes = sorted((len(workers) for workers in workers_by_domain.values()), reverse=True)
+            limit = sum(sizes[:tolerance])
+
+    if worker_cap:
+        limit = min(limit, int(worker_cap))
+    return max(limit, 1)
+
+
+def _storage_pool_worker_cap(cluster):
+    """The owner's cap on workers restarting together, for sizing the pool.
+
+    None where no cap is stated. A cap that cannot be read may be any number,
+    one included, so it is taken as one: the pool is sized once, at
+    activation, and sized without the cap it would stay wider than the owner
+    allows. The activation goes on either way; this is rollout pacing.
+    """
+    try:
+        return utils.get_max_concurrent_worker_restarts_from_cr(
+            cluster.cr_name, cluster.cr_namespace, cluster.cr_plural)
+    except utils.WorkerRestartCapUnreadableError as e:
+        logger.warning(f"{e}; the storage MachineConfigPool takes one worker at a time")
+        return 1
+
+
 def _cluster_activate_impl(cl_id, force=False, force_lvstore_create=False, site_activation=None) -> None:
     if site_activation is not None:
         # A site activation never writes the cluster status: nothing to revert.
@@ -2921,14 +2995,16 @@ def _cluster_activate(cl_id, force=False, force_lvstore_create=False, site_activ
     # The cluster is now active and about to serve IO. During node-add the
     # storage MCP was created wide (= parallel-add count) so the first-time
     # CPU-topology reboots happened in one parallel wave rather than a
-    # serialized queue. Now narrow it to the cluster's fault tolerance so any
-    # future MachineConfig/KubeletConfig rollout never reboots more storage
-    # nodes at once than the data plane can absorb. Done here (success path,
+    # serialized queue. Now narrow it to what the storage can afford to lose
+    # together (storage_pool_max_unavailable) so any future
+    # MachineConfig/KubeletConfig rollout never reboots more storage workers
+    # at once than the data plane can absorb. Done here (success path,
     # before flipping to ACTIVE) so a failed/aborted activation leaves the
     # cluster non-serving with the wide value — harmless, since no data is at
-    # risk until it goes ACTIVE. (Use max_fault_tolerance - 1 instead if you
-    # want headroom for an unplanned failure concurrent with a rollout.)
-    utils.set_storage_mcp_max_unavailable(cl_id, cluster.max_fault_tolerance)
+    # risk until it goes ACTIVE.
+    utils.set_storage_mcp_max_unavailable(cl_id, storage_pool_max_unavailable(
+        cluster, db_controller.get_storage_nodes_by_cluster_id(cl_id),
+        _storage_pool_worker_cap(cluster)))
 
     # JM mesh gate (2026-08-05 incident: nodes joined via add-node retries
     # activated with peers missing their remote_jm controllers — the cluster

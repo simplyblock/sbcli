@@ -48,6 +48,9 @@ spec:
               KC_LABEL="{{ STORAGE_MCO.kubelet_label }}"
               MASTER_KC_NAME="{{ STORAGE_MCO.master_kubelet_config }}"
               HOSTNAME="{{ HOSTNAME }}"
+              # The pool the storage workers sit in before they join the storage pool,
+              # when it is one of the customer's own. Empty for the worker pool.
+              OPENSHIFT_MCP="{{ OPENSHIFT_MCP or '' }}"
 
               # ---- Order --------------------------------------------------
               # A pool renders from the MachineConfigs that exist when it is
@@ -68,6 +71,225 @@ spec:
                   -o jsonpath='{range .spec.nodeSelector.matchExpressions[?(@.key=="kubernetes.io/hostname")].values[*]}{@}{"\n"}{end}' 2>/dev/null
               }
 
+              # ---- Inherited limit ------------------------------------------
+              # Prints how many workers the pool this host is leaving let go at
+              # once, or nothing when that pool states no maxUnavailable. A pool
+              # that states none rolls one worker at a time only because that is
+              # what OpenShift does by default, which is nobody's decision, so it
+              # hands no limit on.
+              # The storage pool's own value is the one written here, and a host
+              # already in it inherits nothing from it.
+              #
+              # A percentage is printed as it was stated, "25%", and never
+              # turned into a number here. On a pool it is a share of that
+              # pool's machines, so for these workers it becomes a share of the
+              # storage pool's, which activation works out once the pool has
+              # them. The pool the host is leaving loses a machine with every
+              # host that moves out: worked out against it, 25% of twelve
+              # workers was 3 for the first host and 1 for one of the last
+              # four, and the pool kept whichever was lower. An earlier
+              # deployment's pool may record a number and a percentage, and
+              # both are printed, one a line.
+              #
+              # A read that failed is not an empty answer. Taken for one, a
+              # refused read of the pool was a pool that states no limit, and a
+              # refused read of the host made it a worker and lost the limit of
+              # a pool of the customer's own; the storage pool was then created
+              # recording no limit, and activation widened it. So every read is
+              # made again when it fails, and a limit that still cannot be read
+              # stops the node add, as a limit that cannot be recorded does.
+              # Only what the API server says does not exist is absent.
+              #
+              # A host that is in no pool that can be told, and the hosts of a pool
+              # from before the record existed, are read as hosts of the pool the
+              # Job was given as OPENSHIFT_MCP, and of the worker pool when it was
+              # given none.
+              #
+              # A master inherits nothing. It joins no storage pool, and the master
+              # pool's one at a time keeps etcd quorum, which says nothing about
+              # storage workers: handed on, it holds the storage pool of a cluster
+              # with masters and workers to one for good.
+
+              # Prints what a kubectl read ("$@") returned. Returns 1 when it
+              # kept failing; prints nothing for an object that does not exist.
+              read_or_fail() {
+                READ_ERR="${TMPDIR:-/tmp}/kubectl-read.err"
+                READ_TRY=0
+                while :; do
+                  if READ_OUT=$(kubectl "$@" 2>"$READ_ERR"); then
+                    printf '%s' "$READ_OUT"
+                    return 0
+                  fi
+                  if grep -q 'NotFound' "$READ_ERR"; then
+                    return 0
+                  fi
+                  READ_TRY=$((READ_TRY + 1))
+                  if [ $READ_TRY -ge 15 ]; then
+                    echo "[ERROR] kubectl $1 $2 $3 failed: $(cat "$READ_ERR")" >&2
+                    return 1
+                  fi
+                  sleep 2
+                done
+              }
+              # Prints the number a pool's annotations ($1) record under a key
+              # ($2), or nothing when they record none.
+              recorded() {
+                case "$1" in
+                  *"\"$2\":\""*)
+                    RECORDED_VALUE=${1#*"\"$2\":\""}
+                    RECORDED_VALUE=${RECORDED_VALUE%%'"'*}
+                    case "$RECORDED_VALUE" in ""|*[!0-9]*) ;; *) echo "$RECORDED_VALUE" ;; esac ;;
+                esac
+              }
+              inherited_limit() {
+                [ -z "$IS_MASTER" ] || return 0
+                SOURCE_CONFIG=$(read_or_fail get node "$HOSTNAME" \
+                  -o jsonpath='{.metadata.annotations.machineconfiguration\.openshift\.io/currentConfig}') || return 1
+                SOURCE_POOL=$(echo "$SOURCE_CONFIG" | sed -n 's/^rendered-\(.*\)-[0-9a-f]\{32\}$/\1/p')
+                [ -n "$SOURCE_POOL" ] || SOURCE_POOL=${OPENSHIFT_MCP:-worker}
+                [ "$SOURCE_POOL" != "$MCP_NAME" ] || return 0
+                # The value and the record come from one read of the pool.
+                SOURCE=$(read_or_fail get machineconfigpool "$SOURCE_POOL" \
+                  -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1
+                # The storage pool of an earlier deployment states a
+                # maxUnavailable this code wrote, sized for that cluster. What
+                # the customer stated is what that pool recorded when it was
+                # created, and a pool from before the record existed is read
+                # as the worker pool its hosts came from.
+                ANNOTATIONS=${SOURCE#*"|"}
+                case "$ANNOTATIONS" in
+                  *'"{{ STORAGE_MCO.inherited_limit_annotation }}":"'*)
+                    recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_limit_annotation }}"
+                    RECORDED_PERCENT=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_percent_annotation }}")
+                    [ -z "$RECORDED_PERCENT" ] || echo "$RECORDED_PERCENT%"
+                    return 0 ;;
+                esac
+                case "$SOURCE_POOL" in
+                  storage-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    SOURCE=$(read_or_fail get machineconfigpool "${OPENSHIFT_MCP:-worker}" \
+                      -o jsonpath='{.spec.maxUnavailable}{"|"}{.metadata.annotations}') || return 1 ;;
+                esac
+                STATED=${SOURCE%%"|"*}
+                case "$STATED" in
+                  "") return 0 ;;
+                  # Stated, and not a number anybody can count to: one at a
+                  # time is the only value no limit is stricter than.
+                  %|*[!0-9]*%|*[!0-9%]*|*%?*) STATED=1 ;;
+                  *%) ;;
+                  *) [ "$STATED" -ge 1 ] || STATED=1 ;;
+                esac
+                echo "$STATED"
+              }
+              # A host that joins a pool another host's Job created was not
+              # asked what limit it had been under: the pool records the first
+              # host's. Storage hosts can come from pools with different limits,
+              # and which Job creates the pool is a race when nodes are added
+              # together, so a joining host lowers the record, and the pool's
+              # maxUnavailable with it, when its own limit is the stricter.
+              #
+              # The record, the value and the version they were read at come
+              # from one read, and the write names that version: the API server
+              # refuses it when another Job wrote in between, and this one reads
+              # again. A stricter limit written meanwhile is then left alone,
+              # where a write from the stale read would have loosened it.
+              #
+              # Only a value that was read and is a wider number is narrowed. A
+              # read that failed is not an unset value, an unset value is
+              # OpenShift's one at a time, and a percentage is somebody's own.
+              #
+              # A limit that cannot be recorded stops the node add, as a pool
+              # that cannot be joined does. Going on would leave the pool with a
+              # looser record than this host was under, and activation takes
+              # the record for the customer's limit.
+              #
+              # A number and a percentage are recorded apart, the strictest of
+              # each kind, so the record is the same whatever order the hosts
+              # join in; which of the two is the stricter depends on how many
+              # machines the pool ends up with, and activation takes the lower.
+              # Until then a percentage holds the pool to its share of the
+              # machines the pool has now, one at the least: fewer than it will
+              # have, so never more than was stated.
+              keep_to_stricter_limit() {
+                [ -n "$INHERITED$INHERITED_PERCENT" ] || return 0
+                for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                  if ! POOL=$(kubectl get machineconfigpool "$MCP_NAME" -o jsonpath='{.metadata.resourceVersion}{"|"}{.spec.maxUnavailable}{"|"}{.status.machineCount}{"|"}{.metadata.annotations}' 2>/dev/null); then
+                    sleep 2
+                    continue
+                  fi
+                  VERSION=${POOL%%"|"*}
+                  POOL=${POOL#*"|"}
+                  CURRENT=${POOL%%"|"*}
+                  POOL=${POOL#*"|"}
+                  MACHINES=${POOL%%"|"*}
+                  ANNOTATIONS=${POOL#*"|"}
+                  CHANGE=""
+                  ALLOWED=$INHERITED
+                  if [ -n "$INHERITED" ]; then
+                    RECORDED=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_limit_annotation }}")
+                    if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED" ]; then
+                      CHANGE="\"{{ STORAGE_MCO.inherited_limit_annotation }}\":\"$INHERITED\""
+                    fi
+                  fi
+                  if [ -n "$INHERITED_PERCENT" ]; then
+                    RECORDED=$(recorded "$ANNOTATIONS" "{{ STORAGE_MCO.inherited_percent_annotation }}")
+                    if [ -z "$RECORDED" ] || [ "$RECORDED" -gt "$INHERITED_PERCENT" ]; then
+                      CHANGE="${CHANGE:+$CHANGE,}\"{{ STORAGE_MCO.inherited_percent_annotation }}\":\"$INHERITED_PERCENT\""
+                    fi
+                    case "$MACHINES" in ""|*[!0-9]*) MACHINES=0 ;; esac
+                    SHARE=$(( INHERITED_PERCENT * MACHINES / 100 ))
+                    [ "$SHARE" -ge 1 ] || SHARE=1
+                    if [ -z "$ALLOWED" ] || [ "$SHARE" -lt "$ALLOWED" ]; then
+                      ALLOWED=$SHARE
+                    fi
+                  fi
+                  NARROW=""
+                  case "$CURRENT" in
+                    ""|*[!0-9]*) ;;
+                    *) [ "$CURRENT" -le "$ALLOWED" ] || NARROW=",\"spec\":{\"maxUnavailable\":$ALLOWED}" ;;
+                  esac
+                  if [ -z "$CHANGE" ] && [ -z "$NARROW" ]; then
+                    return 0
+                  fi
+                  echo "[INFO] This host's pool let ${INHERITED:+$INHERITED worker(s)}${INHERITED:+${INHERITED_PERCENT:+ and }}${INHERITED_PERCENT:+$INHERITED_PERCENT% of its machines} go at once; $MCP_NAME keeps to that"
+                  [ -z "$CHANGE" ] || CHANGE=",\"annotations\":{$CHANGE}"
+                  kubectl patch machineconfigpool "$MCP_NAME" --type merge -p "{\"metadata\":{\"resourceVersion\":\"$VERSION\"$CHANGE}$NARROW}" > /dev/null 2>&1 || sleep 2
+                done
+                echo "[ERROR] Could not keep $MCP_NAME to the limit this host was under (${INHERITED:-no} worker(s), ${INHERITED_PERCENT:-no} percent)"
+                exit 1
+              }
+              # Asked before the limit is read, which a master is not under. A failed
+              # lookup stops the job rather than treat a master as a worker.
+              IS_MASTER=$(kubectl get nodes -l node-role.kubernetes.io/master \
+                --field-selector "metadata.name=$HOSTNAME" -o name)
+              if ! LIMITS=$(inherited_limit); then
+                echo "[ERROR] The limit $HOSTNAME was under could not be read; it does not join $MCP_NAME without it"
+                exit 1
+              fi
+              INHERITED=""
+              INHERITED_PERCENT=""
+              for LIMIT in $LIMITS; do
+                case "$LIMIT" in
+                  *%)
+                    INHERITED_PERCENT=${LIMIT%?}
+                    # A leading zero would make it an octal number to the shell.
+                    while [ "${INHERITED_PERCENT#0}" != "$INHERITED_PERCENT" ] && [ "$INHERITED_PERCENT" != 0 ]; do
+                      INHERITED_PERCENT=${INHERITED_PERCENT#0}
+                    done ;;
+                  *) INHERITED=$LIMIT ;;
+                esac
+              done
+              MAX_UNAVAILABLE={{ MCP_MAX_UNAVAILABLE }}
+              if [ -n "$INHERITED" ] && [ "$INHERITED" -lt "$MAX_UNAVAILABLE" ]; then
+                echo "[INFO] The host's pool let $INHERITED worker(s) go at once; $MCP_NAME keeps to that"
+                MAX_UNAVAILABLE=$INHERITED
+              fi
+              # A pool created here has no machines yet, and a share of none
+              # is one worker.
+              if [ -n "$INHERITED_PERCENT" ]; then
+                echo "[INFO] The host's pool let $INHERITED_PERCENT% of its machines go at once; $MCP_NAME takes one worker at a time until activation counts its own"
+                MAX_UNAVAILABLE=1
+              fi
+
               # ---- MachineConfigPool ----------------------------------------
               # Created, never applied: `kubectl apply` on a pool that already
               # exists replaces its nodeSelector values with the placeholder below
@@ -81,6 +303,10 @@ spec:
                 name: $MCP_NAME
                 labels:
                   custom-kubelet: $KC_LABEL
+                annotations:
+                  # Empty when the pool the hosts came from stated no limit.
+                  {{ STORAGE_MCO.inherited_limit_annotation }}: "$INHERITED"
+                  {{ STORAGE_MCO.inherited_percent_annotation }}: "$INHERITED_PERCENT"
               spec:
                 machineConfigSelector:
                   matchExpressions:
@@ -100,15 +326,15 @@ spec:
                         - $PENDING_HOST
                 # Wide during initial node-add so first-time CPU-topology
                 # reboots roll in parallel (nodes are empty pre-activation);
-                # cluster_activate narrows this to the fault tolerance once the
-                # cluster serves IO.
-                maxUnavailable: {{ MCP_MAX_UNAVAILABLE }}
+                # cluster_activate narrows this to what the storage can afford
+                # once the cluster serves IO. Never above the inherited limit.
+                maxUnavailable: $MAX_UNAVAILABLE
               MCPEOF
               if CREATE_OUT=$(kubectl create -f /tmp/mcp.yaml 2>&1); then
                 echo "[INFO] Created MCP $MCP_NAME, selecting no host until it has rendered"
               else
                 case "$CREATE_OUT" in
-                  *AlreadyExists*) echo "[INFO] MCP $MCP_NAME already exists" ;;
+                  *AlreadyExists*) echo "[INFO] MCP $MCP_NAME already exists"; keep_to_stricter_limit ;;
                   *) echo "[ERROR] Creating MCP $MCP_NAME failed: $CREATE_OUT"; exit 1 ;;
                 esac
               fi
@@ -162,8 +388,7 @@ spec:
               # storage node is a master. Such a node gets the settings through the
               # master pool instead, and joins no storage pool. Every master then gets
               # the settings and reboots into them, one at a time. The master pool's
-              # maxUnavailable is never touched, because it keeps etcd quorum. A failed
-              # lookup stops the job rather than treat a master as a worker.
+              # maxUnavailable is never touched, because it keeps etcd quorum.
               #
               # The settings come from a KubeletConfig of their own that selects the
               # master pool by the label it always carries. MCO's KubeletConfig
@@ -173,8 +398,6 @@ spec:
               # there. Only one cluster's settings can apply to the masters: a previous
               # simplyblock cluster's master KubeletConfig, which a teardown leaves
               # behind, is deleted, and MCO removes its generated config with it.
-              IS_MASTER=$(kubectl get nodes -l node-role.kubernetes.io/master \
-                --field-selector "metadata.name=$HOSTNAME" -o name)
               RENDER_POOL="$MCP_NAME"
               RENDER_MC="$MC_NAME"
               RENDER_KC="$KC_NAME"
