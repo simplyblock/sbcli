@@ -96,7 +96,7 @@ jobs:
           sed -i "s|^SIMPLY_BLOCK_VERSION=.*|SIMPLY_BLOCK_VERSION=${version}|" simplyblock_core/env_var
 
           echo "Replacing SIMPLY_BLOCK_DOCKER_IMAGE with $version"
-          sed -i "s|^SIMPLY_BLOCK_DOCKER_IMAGE=.*|SIMPLY_BLOCK_DOCKER_IMAGE=simplyblock/simplyblock:${version}|" simplyblock_core/env_var
+          sed -i "s|^SIMPLY_BLOCK_DOCKER_IMAGE=.*|SIMPLY_BLOCK_DOCKER_IMAGE=quay.io/simplyblock-io/simplyblock:${version}|" simplyblock_core/env_var
 
           #echo "Replacing SIMPLY_BLOCK_SPDK_ULTRA_IMAGE with R25.6-Hotfix-$spdk_tag"
           #sed -i "s|^SIMPLY_BLOCK_SPDK_ULTRA_IMAGE=.*|SIMPLY_BLOCK_SPDK_ULTRA_IMAGE=simplyblock/spdk:R25.6-Hotfix-${spdk_tag}|" simplyblock_core/env_var
@@ -128,6 +128,7 @@ jobs:
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       short_sha: ${{ needs.resolve.outputs.short_sha }}
+      self_image: quay.io/simplyblock-io/simplyblock:${{ needs.resolve.outputs.tag }}
       push_dockerhub: true
       push_ecr: true
       push_quay: true

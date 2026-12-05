@@ -32,6 +32,12 @@ on:
         required: false
         type: boolean
         default: false
+      # The name the image records for itself in simplyblock_core/env_var. A
+      # release sets it; a branch build keeps the pin committed on the branch.
+      self_image:
+        required: false
+        type: string
+        default: ''
     secrets:
       DOCKER_PASS:
         required: false
@@ -141,6 +147,19 @@ jobs:
         tags: |
           type=raw,value=${{ inputs.tag }}
           type=raw,value=${{ inputs.tag }}-${{ inputs.short_sha }}
+
+    # The control plane starts a storage node's SPDK proxy container from
+    # SIMPLY_BLOCK_DOCKER_IMAGE. The tree a release is cut from carries
+    # whatever was last committed there, so the released image is told its
+    # own name here rather than by a hand edit on the release branch.
+    - name: Record the image's own name in env_var
+      if: inputs.self_image != ''
+      env:
+        SELF_IMAGE: ${{ inputs.self_image }}
+      run: |
+        sed -i "s|^SIMPLY_BLOCK_DOCKER_IMAGE=.*|SIMPLY_BLOCK_DOCKER_IMAGE=${SELF_IMAGE}|" simplyblock_core/env_var
+        grep -qxF "SIMPLY_BLOCK_DOCKER_IMAGE=${SELF_IMAGE}" simplyblock_core/env_var
+        cat simplyblock_core/env_var
 
     - name: Build & Push
       uses: docker/build-push-action@v6
