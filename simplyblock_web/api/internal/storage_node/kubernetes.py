@@ -614,6 +614,61 @@ api.post('/delete_dev_gpt_partitions')(snode_ops.delete_gpt_partitions_for_dev)
 # disappear after its deletion was requested.
 _STALE_JOB_GONE_TIMEOUT_S = 120
 
+# How long a preparation Job stays after it finished. A Job that succeeds is
+# deleted by the start that waited for it. One that fails is left for its pod
+# log, and was left for good where no start followed it: a week is long enough
+# to read why it failed.
+_FINISHED_JOB_TTL_S = 7 * 24 * 3600
+
+# The name prefixes of the Jobs spdk_process_start runs on a node. The Talos
+# ones are in _TALOS_STEPS.
+_PREPARATION_JOB_PREFIXES = (
+    "snode-spdk-job-",
+    "snode-spdk-ubuntu-extra-",
+    "snode-spdk-core-isolate-",
+    "snode-spdk-enable-cpu-topology-",
+)
+
+
+def _create_preparation_job(batch_v1, namespace: str, job_yaml: dict):
+    """Create a node-preparation Job that Kubernetes removes some time after it
+    finished, unless its template states a time of its own."""
+    job_yaml['spec'].setdefault('ttlSecondsAfterFinished', _FINISHED_JOB_TTL_S)
+    return batch_v1.create_namespaced_job(namespace=namespace, body=job_yaml)
+
+
+def _delete_jobs_under_other_names(batch_v1, namespace: str, node_name: str, names_in_use):
+    """Delete the preparation Jobs of this node that this start will not find
+    by name.
+
+    A start replaces the Job it finds under the name it is about to use
+    (_create_job_replacing_stale). A Job under any other name was never found:
+    one named before the names were per node, and the one of the other CPU
+    preparation after that setting changed. Finished, it stayed for good;
+    still running, it went on beside the new one on the same node.
+
+    A Job is this node's when its pods are pinned to it, which is how every
+    preparation Job is placed. The names from before were shared by the nodes
+    of a zone, so the name alone does not say whose a Job is.
+    """
+    prefixes = _PREPARATION_JOB_PREFIXES + tuple(prefix for prefix, _ in _TALOS_STEPS.values())
+    for job in batch_v1.list_namespaced_job(namespace=namespace).items:
+        name = job.metadata.name
+        selector = job.spec.template.spec.node_selector or {}
+        if name in names_in_use or not name.startswith(prefixes) \
+                or selector.get("kubernetes.io/hostname") != node_name:
+            continue
+        try:
+            batch_v1.delete_namespaced_job(
+                name=name, namespace=namespace,
+                body=V1DeleteOptions(propagation_policy='Foreground', grace_period_seconds=0))
+        except ApiException as e:
+            # Gone since the listing: another start, or its time to live.
+            if e.status != 404:
+                raise
+            continue
+        logger.info(f"Deleted job '{name}' left on '{node_name}' under a name no longer used")
+
 
 def _create_job_replacing_stale(batch_v1, namespace: str, job_yaml: dict):
     """Create a node-preparation Job, replacing one of the same name that a
@@ -648,7 +703,7 @@ def _create_job_replacing_stale(batch_v1, namespace: str, job_yaml: dict):
             if time.monotonic() > deadline:
                 raise RuntimeError(f"stale job '{name}' was not gone {_STALE_JOB_GONE_TIMEOUT_S}s after its deletion")
             time.sleep(1)
-    return batch_v1.create_namespaced_job(namespace=namespace, body=job_yaml)
+    return _create_preparation_job(batch_v1, namespace, job_yaml)
 
 
 def _env_flag(name):
@@ -1515,6 +1570,11 @@ def spdk_process_start(body: SPDKParams):
             'DEVICE_RESOURCES': network_attachments.device_resources(body.networks),
         }
 
+        _delete_jobs_under_other_names(
+            core_utils.get_k8s_batch_client(), namespace, node_name,
+            {node_prepration_job_name, node_prepration_ubuntu_name, node_prepration_core_name}
+            | {_job_name(prefix, node_name) for prefix, _ in _TALOS_STEPS.values()})
+
         if talos:
             err = _provision_talos_hugepages(values['MEM_MEGA'], node_name, namespace, values)
             if err:
@@ -1627,7 +1687,7 @@ def spdk_process_start(body: SPDKParams):
             core_template = env.get_template(template_name)
             core_yaml = yaml.safe_load(core_template.render(values))
             batch_v1 = core_utils.get_k8s_batch_client()
-            core_resp = batch_v1.create_namespaced_job(namespace=namespace, body=core_yaml)
+            core_resp = _create_preparation_job(batch_v1, namespace, core_yaml)
             msg = f"Job created: '{core_resp.metadata.name}' in namespace '{namespace}"
             logger.info(msg)
             # The OpenShift CPU-topology Job's first-time path waits up to 5 min
