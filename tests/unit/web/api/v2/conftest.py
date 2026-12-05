@@ -42,27 +42,20 @@ import simplyblock_web.api.v2.cluster.subsystem.migration as migration_module
 import simplyblock_web.api.v2.cluster.task as task_module
 import simplyblock_web.api.v2.management_node as management_node_module
 import simplyblock_web.api.v2.metrics as metrics_module
+import simplyblock_web.operations as operations_module
 from simplyblock_core.controllers import device_controller as real_device_controller
 from simplyblock_core.db_controller import DBController
 from tests.unit.web.api.v2 import _factories as factories
 
 
-class _InlineThread:
-    """``threading.Thread`` stand-in that runs the target on ``start()``."""
-
-    def __init__(self, target=None, args=(), kwargs=None):
-        self._target = target
-        self._args = args
-        self._kwargs = kwargs or {}
-
-    def start(self):
-        self._target(*self._args, **self._kwargs)
+def _run_inline(target, *, args=(), kwargs=None, name=None):
+    """``operations.start`` stand-in that runs the operation before it returns."""
+    target(*args, **(kwargs or {}))
 
 
 @pytest.fixture(autouse=True)
-def _inline_threads(monkeypatch):
-    monkeypatch.setattr(cluster_module, 'Thread', _InlineThread)
-    monkeypatch.setattr(storage_node_module, 'Thread', _InlineThread)
+def _inline_operations(monkeypatch):
+    monkeypatch.setattr(operations_module, 'start', _run_inline)
 
 
 @pytest.fixture(autouse=True)

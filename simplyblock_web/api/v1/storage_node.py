@@ -1,13 +1,12 @@
 
 import logging
-import threading
 
 from flask import Blueprint, request
 
 from simplyblock_core import db_controller, storage_node_ops
 from simplyblock_core.controllers import tasks_controller
 from simplyblock_core.exceptions import PromoteIncompleteError
-from simplyblock_web import utils
+from simplyblock_web import operations, utils
 
 logger = logging.getLogger(__name__)
 
@@ -155,10 +154,11 @@ def storage_node_shutdown(uuid):
         if not allowed:
             return utils.get_response_error(reason, 400)
 
-    threading.Thread(
-        target=storage_node_ops.shutdown_storage_node,
-        args=(uuid, force)
-    ).start()
+    operations.start(
+        storage_node_ops.shutdown_storage_node,
+        args=(uuid, force),
+        name=f"shutdown of storage node {uuid}",
+    )
 
     return utils.get_response(True)
 
@@ -176,15 +176,16 @@ def storage_node_restart():
     except KeyError:
         return utils.get_response_error(f"node not found: {uuid}", 404)
 
-    threading.Thread(
-        target=storage_node_ops.restart_storage_node,
+    operations.start(
+        storage_node_ops.restart_storage_node,
+        name=f"restart of storage node {uuid}",
         kwargs={
             "node_id": uuid,
             "node_address": node_ip,
             "force": force,
             "reattach_volume": reattach_volume,
         }
-    ).start()
+    )
 
     return utils.get_response(True)
 

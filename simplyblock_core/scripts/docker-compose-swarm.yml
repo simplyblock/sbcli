@@ -30,6 +30,11 @@ services:
       FLASK_DEBUG: "False"
       FLASK_ENV: "production"
       FLASK_PORT: 5000
+    # A stopping API finishes the operations it runs on its own threads (a
+    # node restart, a cluster activation): 10 s for its open requests
+    # (SB_CONNECTION_DRAIN_SECONDS), then 270 s for the operations
+    # (SB_OPERATION_WAIT_SECONDS). Swarm's default of 10 s kills it first.
+    stop_grace_period: 5m
     # Swarm replaces a task whose healthcheck fails. Without this a replica
     # whose event loop died stays "Running" with its socket open and hangs
     # every client routed to it.

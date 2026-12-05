@@ -19,6 +19,7 @@ for i in 2 3 4 5; do
     --env FLASK_DEBUG=False \
     --env FLASK_ENV=production \
     --env FLASK_PORT=$((4999 + i)) \
+    --stop-grace-period 5m \
     --log-driver gelf \
     --log-opt gelf-address=tcp://127.0.0.1:12202 \
     --log-opt mode=non-blocking \
