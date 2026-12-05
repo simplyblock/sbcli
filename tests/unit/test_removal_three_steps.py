@@ -185,7 +185,7 @@ class TestPrepareNodeForRemoval(unittest.TestCase):
         admit.assert_called_once()
         assert admit.call_args.kwargs["check_snapshots"] is False
         stamp.assert_called_once_with("n1", StorageNode.STATUS_PENDING_REMOVAL, caused_by="remove")
-        start.assert_called_once_with("n1")
+        start.assert_called_once_with("n1", start=None, stopping=None)
         assert result["status"] == StorageNode.STATUS_PENDING_REMOVAL
 
     def test_a_refused_admission_changes_nothing(self):
@@ -196,7 +196,7 @@ class TestPrepareNodeForRemoval(unittest.TestCase):
         _, admit, stamp, start = self._run(StorageNode.STATUS_MIGRATING_DEVICES)
         admit.assert_not_called()
         stamp.assert_not_called()
-        start.assert_called_once_with("n1")
+        start.assert_called_once_with("n1", start=None, stopping=None)
 
     def test_a_removed_node_is_refused(self):
         with pytest.raises(PreconditionError):
@@ -227,7 +227,7 @@ def test_the_rebuilt_node_moves_on_to_migrating_lvols():
     with patch.object(node_drain_steps, "DBController", return_value=db), \
             patch.object(storage_node_ops, "set_node_status"), \
             patch.object(node_drain_steps, "_spawn",
-                         side_effect=lambda nid, step, drive: captured.setdefault("drive", drive)), \
+                         side_effect=lambda nid, step, drive, start, stopping: captured.setdefault("drive", drive)), \
             patch.object(storage_node_ops, "_fail_and_migrate_node_devices", return_value=True), \
             patch.object(node_drain_steps, "mark_migrating_lvols") as mark:
         node_drain_steps.start_device_decommission("n1")

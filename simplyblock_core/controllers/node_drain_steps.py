@@ -22,11 +22,20 @@ driven here to completion in a worker thread:
 Starting either twice is a no-op: a step already running is left alone, and a
 step already finished answers from the database. That is what lets a controller
 which restarts mid-drain re-POST without restarting the work it is waiting for.
+
+The thread belongs to the process that asked for the step, and so does the
+decision what happens to it when that process stops. The caller passes
+``start`` to say how the thread is started: the web API passes its own
+``operations.start``, whose threads it waits for before it exits. Without one
+the thread is a daemon, which is right for a caller that does not outlive its
+own call.
 """
 
 import logging
 import threading
 import time
+from collections.abc import Callable
+from typing import Protocol
 
 from simplyblock_core.db_controller import DBController
 from simplyblock_core.exceptions import NodeTransitionInProgress
@@ -51,11 +60,49 @@ _running_lock = threading.Lock()
 _last_error: dict[tuple[str, str], str] = {}
 
 
-def _spawn(node_id: str, step: str, drive) -> bool:
+class StartThread(Protocol):
+    """Starts ``target`` on a thread of its own and returns that thread, the
+    one ``target`` runs on, already started."""
+
+    def __call__(self, target: Callable[[], None], *, name: str) -> threading.Thread:
+        """Start ``target`` and return its thread."""
+
+
+def _start_daemon(target: Callable[[], None], *, name: str) -> threading.Thread:
+    thread = threading.Thread(target=target, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for_next_pass(stopping: Callable[[], bool] | None) -> bool:
+    """Wait out the interval between two passes. False when the process that
+    drives the step is stopping, which is asked every second of the wait."""
+    waited = 0.0
+    while waited < _RETRY_INTERVAL_SEC:
+        if stopping is not None and stopping():
+            return False
+        time.sleep(min(1.0, _RETRY_INTERVAL_SEC - waited))
+        waited += 1.0
+    return not (stopping is not None and stopping())
+
+
+def _spawn(node_id: str, step: str, drive, start: StartThread | None = None,
+           stopping: Callable[[], bool] | None = None) -> bool:
     """Start ``drive`` for one step of one node, unless it is already running.
 
     Returns True if this call started it, False if it was already in flight --
     both are success for the caller, because the work is under way either way.
+
+    ``start`` is called with ``_running_lock`` held, which the thread takes
+    when it ends: it has to return without waiting for the thread.
+
+    ``stopping`` says that the process driving the step is on its way out. The
+    step is passes ``_RETRY_INTERVAL_SEC`` apart for up to
+    ``_STEP_DEADLINE_SEC``, and a process that waits for its threads before it
+    exits would wait that long for this one. The step ends after the pass it is
+    in, with no error: every pass is idempotent, and the caller that polls it
+    finds it neither running nor failed and drives it again, which is what it
+    does when the process is gone.
     """
     key = (node_id, step)
     with _running_lock:
@@ -80,7 +127,10 @@ def _spawn(node_id: str, step: str, drive) -> bool:
                         logger.exception(f"[DRAIN] {node_id}: {step} raised")
                         _last_error[key] = str(e)
                         return
-                    time.sleep(_RETRY_INTERVAL_SEC)
+                    if not _wait_for_next_pass(stopping):
+                        logger.info(f"[DRAIN] {node_id}: {step} left between passes, "
+                                    f"its process is stopping; the next call drives it on")
+                        return
                 _last_error[key] = f"{step} did not finish within {_STEP_DEADLINE_SEC}s"
                 logger.error(f"[DRAIN] {node_id}: {_last_error[key]}")
             finally:
@@ -88,9 +138,7 @@ def _spawn(node_id: str, step: str, drive) -> bool:
                     if _running.get(key) is threading.current_thread():
                         del _running[key]
 
-        thread = threading.Thread(target=run, name=f"drain-{step}-{node_id[:8]}", daemon=True)
-        _running[key] = thread
-        thread.start()
+        _running[key] = (start or _start_daemon)(run, name=f"drain-{step}-{node_id[:8]}")
         logger.info(f"[DRAIN] {node_id}: {step} started")
         return True
 
@@ -112,7 +160,8 @@ def _refuse_during_site_activation(node, db) -> None:
         raise NodeTransitionInProgress(f"node {node.get_id()}: {blocked_by}")
 
 
-def start_device_decommission(node_id: str) -> bool:
+def start_device_decommission(node_id: str, start: StartThread | None = None,
+                              stopping: Callable[[], bool] | None = None) -> bool:
     """Shut the node down, then rebuild its data devices onto its peers.
 
     Shutdown comes first, as it does in the CLI removal: a node being removed
@@ -132,6 +181,8 @@ def start_device_decommission(node_id: str) -> bool:
 
     Idempotent: a node already shut down by an earlier pass is left alone, so
     re-POSTing the step does not try to stop it twice.
+
+    ``start`` starts the thread the rebuild runs on (see the module docstring).
     """
     from simplyblock_core import storage_node_ops
     from simplyblock_core.models.storage_node import StorageNode
@@ -200,7 +251,7 @@ def start_device_decommission(node_id: str) -> bool:
         mark_migrating_lvols(node_id)
         return True
 
-    return _spawn(node_id, 'devices', drive)
+    return _spawn(node_id, 'devices', drive, start, stopping)
 
 
 def device_decommission_progress(node_id: str) -> dict:
@@ -275,7 +326,9 @@ def mark_migrating_lvols(node_id: str) -> bool:
     return True
 
 
-def prepare_node_for_removal(node_id: str, force_remove: bool = False) -> dict:
+def prepare_node_for_removal(node_id: str, force_remove: bool = False,
+                             start: StartThread | None = None,
+                             stopping: Callable[[], bool] | None = None) -> dict:
     """The removal's first step: admit, shut down, rebuild the devices.
 
     1. The same admission checks remove_storage_node makes (FTT headroom,
@@ -295,6 +348,8 @@ def prepare_node_for_removal(node_id: str, force_remove: bool = False) -> dict:
     it only makes sure the device rebuild is running; on one already past the
     device half it does nothing. Returns the node status and whether this call
     started the rebuild.
+
+    ``start`` starts the thread the rebuild runs on (see the module docstring).
     """
     from simplyblock_core import storage_node_ops
     from simplyblock_core.exceptions import PreconditionError
@@ -315,7 +370,7 @@ def prepare_node_for_removal(node_id: str, force_remove: bool = False) -> dict:
             node_id, StorageNode.STATUS_PENDING_REMOVAL, caused_by="remove")
         logger.info(f"[DRAIN] {node_id}: marked pending_removal")
 
-    started = start_device_decommission(node_id)
+    started = start_device_decommission(node_id, start=start, stopping=stopping)
     return {'status': db.get_storage_node_by_id(node_id).status, 'started': started}
 
 

@@ -462,7 +462,7 @@ class TestRemovalSteps:
         from simplyblock_web.api.v2.cluster import storage_node as module
         calls = []
         monkeypatch.setattr(module.node_drain_steps, 'prepare_node_for_removal',
-                            lambda nid, force_remove=False: calls.append((nid, force_remove)) or {})
+                            lambda nid, force_remove=False, start=None, stopping=None: calls.append((nid, force_remove)) or {})
 
         response = client.post(f'{BASE}/{STORAGE_NODE_ID}/prepare-removal', params={'force_remove': True})
 
