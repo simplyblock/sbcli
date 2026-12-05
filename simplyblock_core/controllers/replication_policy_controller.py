@@ -9,10 +9,12 @@ status is a health signal that flips on its own (a "dead" source cluster
 auto-recovers when its SPDK containers restart), so a decision keyed on it
 reverts itself silently.
 """
+import contextlib
 import uuid as uuid_module
 from dataclasses import dataclass
 
 from pydantic import SecretStr
+from tenacity import Retrying, retry_if_result, stop_after_delay, wait_fixed
 
 from simplyblock_core import db_controller as db_module
 from simplyblock_core import snapshot_retention, utils
@@ -904,7 +906,10 @@ def _promote_demoted_group_from_peer(group, policy, members):
     after a first relocate. Their own snapshots stay: delete_lvol never removes
     a snapshot taken of the volume, and the peer's copies here may chain onto
     one. Nothing is deleted while this cluster holds no generation of the peer's
-    group to clone from; the promote fails and is asked again."""
+    group to clone from; the promote fails and is asked again. A delete is
+    asynchronous, and a member keeps its name until its record is gone, so the
+    promote waits for that (bounded) and fails, to be asked again, if it is
+    still there."""
     if not _peer_generation_here(group):
         detail = (f"consistency group {group.group_name} was demoted here, and no "
                   "generation of its peer group has replicated back yet")
@@ -921,8 +926,45 @@ def _promote_demoted_group_from_peer(group, policy, members):
                      "detail": f"demoted member not deleted: {e}"} for m in members]
         logger.info("Promote of consistency group %s: deleted demoted member %s, which "
                     "the peer took over from", group.group_name, m.get_id())
+    left = _wait_members_gone(members)
+    if left:
+        detail = (f"consistency group {group.group_name}: demoted member(s) "
+                  f"{', '.join(m.get_id() for m in left)} still being deleted after "
+                  f"{DEMOTED_MEMBER_DELETE_WAIT_SEC}s; they hold the name the clone home takes")
+        logger.warning("Promote refused: %s", detail)
+        return [{"lvol_id": m.get_id(), "status": "failed", "detail": detail} for m in members]
     group = db.get_consistency_group_by_id(group.get_id())
     return _failback_group_from_local_copies(group, policy, getattr(policy, "policy_name", ""))
+
+
+# How long a demoted group's promote waits for its members' deletes to finish.
+# A volume's delete is asynchronous: its record stays (in_deletion) until the
+# storage node has removed it, and with it the volume's name, which the clone
+# home must take. About 26 s on the bed (2026-12-05). Well under the CSI
+# driver's 120 s request timeout, so a slow wait is a refusal Ramen retries,
+# not a second promote racing the first.
+DEMOTED_MEMBER_DELETE_WAIT_SEC = 60
+
+
+def _members_still_here(members):
+    """The *members* whose records are still in the database."""
+    left = []
+    for m in members:
+        # A KeyError is the delete having finished: the record is gone.
+        with contextlib.suppress(KeyError):
+            left.append(db.get_lvol_by_id(m.get_id()))
+    return left
+
+
+def _wait_members_gone(members):
+    """Wait, bounded by DEMOTED_MEMBER_DELETE_WAIT_SEC, for the records of the
+    deleted *members* to go; return those still there."""
+    return Retrying(
+        stop=stop_after_delay(DEMOTED_MEMBER_DELETE_WAIT_SEC),
+        wait=wait_fixed(2),
+        retry=retry_if_result(bool),
+        retry_error_callback=lambda state: state.outcome.result() if state.outcome else members,
+    )(_members_still_here, members)
 
 
 def _peer_groups_copied_here(group):
