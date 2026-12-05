@@ -495,7 +495,7 @@ SIMPLY_BLOCK_SPDK_ULTRA_IMAGE = get_config_var(
 # Talos API (the host has no shell and no writable sysfs for us). Pin the tag
 # to the cluster's Talos minor; the operator passes TALOSCTL_IMAGE through.
 TALOSCTL_IMAGE = get_config_var(
-        "TALOSCTL_IMAGE", "ghcr.io/siderolabs/talosctl:v1.14.3")
+        "TALOSCTL_IMAGE", "quay.io/simplyblock-io/talosctl:v1.14.3")
 # The Secret Talos issues for a `talos.dev/v1alpha1 ServiceAccount` of the same
 # name in our namespace (`talosctl inject serviceaccount` default naming); it
 # holds the client config the Job authenticates to the node's apid with.
