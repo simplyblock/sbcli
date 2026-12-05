@@ -2,10 +2,11 @@
 
 A storage node's shutdown or restart, and a cluster's start, shutdown,
 activation or expansion, outlast the request that asked for them. They run in
-this process, so they end when it does, and the server ends it on SIGTERM as
-soon as its connections are closed: it re-raises the signal, which does not
-wait for a thread. A restart cut off there leaves the node in_restart under a
-restart claim nobody refreshes.
+this process, so they end when it does, and on SIGTERM the server waits only
+for its connections, not for a thread: whatever still runs ends with the
+process, at the latest when what stops the process for good stops it. A
+restart cut off there leaves the node in_restart under a restart claim nobody
+refreshes.
 
 Operations started through ``start`` are known here, and ``lifespan`` makes the
 application wait for them before it stops, for as long as the pod is given
@@ -55,6 +56,16 @@ def stopping() -> bool:
     device rebuild) asks between them and leaves, so the exit waits for the
     pass it is in and not for the hours the loop may run."""
     return _stopping.is_set()
+
+
+def stop() -> None:
+    """Say that the API is stopping: ``start`` refuses from here on, and a loop
+    of passes leaves after the pass it is in.
+
+    Under the lock ``start`` adds a thread under, so that none is added once
+    the wait has looked at what is running."""
+    with _lock:
+        _stopping.set()
 
 
 def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any] | None = None,
@@ -119,19 +130,18 @@ def lifespan(wait_seconds: float) -> Callable[[Any], contextlib.AbstractAsyncCon
     """A FastAPI lifespan whose shutdown waits for the operations in flight.
 
     The server runs the shutdown after it has stopped taking requests and
-    before it re-raises the signal that stopped it, so this is the last point
-    at which the process can still decide to stay."""
+    before it returns, so this is the last point at which the process can
+    still decide to stay. It does not run it when it is told twice to stop;
+    ``main`` calls ``stop`` for that case."""
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Any) -> AsyncIterator[None]:
         _stopping.clear()
         try:
             yield
         finally:
-            # Under the lock ``start`` adds a thread under, so that none is
-            # added once the wait below has looked. Also when the server ends
-            # with an error: a loop of passes asks ``stopping`` to leave.
-            with _lock:
-                _stopping.set()
+            # Also when the server ends with an error: a loop of passes asks
+            # ``stopping`` to leave.
+            stop()
         running = in_flight()
         if running:
             logger.warning("stopping: waiting up to %ss for %s to finish", wait_seconds, running)
