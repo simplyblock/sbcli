@@ -7,6 +7,7 @@ record named after a pod does not exist. Every task runner asks on every cycle,
 which was a FoundationDB read and a DEBUG line "no MgmtNode record for host
 simplyblock-tasks-..." each time, enough to bury the rest of a runner's log.
 """
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -105,6 +106,54 @@ def test_one_failed_lookup_among_the_candidates_is_not_remembered(lookups, monke
     assert cpc.local_site() == ""
     db.get_mgmt_node_by_hostname.side_effect = answers
     assert cpc.local_site() == "site-a"
+
+
+def _failures_logged(caplog, level):
+    return [r for r in caplog.records
+            if r.levelno == level and "MgmtNode lookup for host" in r.getMessage()]
+
+
+def test_a_lookup_that_keeps_failing_warns_once_and_not_on_every_call(lookups, caplog):
+    """Two MgmtNode records under one hostname fail every lookup, and a failed
+    lookup is asked again on every call: about once a second in every process.
+    The fault is warned of, and then said at DEBUG until a while has passed."""
+    db, clock = lookups
+    db.get_mgmt_node_by_hostname.side_effect = ValueError("Expected at most one item, got 2")
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(50):
+            assert cpc.local_site() == ""
+            clock["now"] += 1
+    assert db.get_mgmt_node_by_hostname.call_count == 50, "a failed lookup is still not remembered"
+    assert len(_failures_logged(caplog, logging.WARNING)) == 1
+    assert len(_failures_logged(caplog, logging.DEBUG)) == 49
+    assert "Expected at most one item, got 2" in _failures_logged(caplog, logging.DEBUG)[-1].getMessage()
+
+
+def test_a_lookup_that_still_fails_after_a_while_warns_again(lookups, caplog):
+    db, clock = lookups
+    db.get_mgmt_node_by_hostname.side_effect = ValueError("Expected at most one item, got 2")
+    with caplog.at_level(logging.DEBUG):
+        assert cpc.local_site() == ""
+        clock["now"] += cpc.LOOKUP_FAILURE_WARN_SEC - 1
+        assert cpc.local_site() == ""
+        assert len(_failures_logged(caplog, logging.WARNING)) == 1
+        clock["now"] += 1
+        assert cpc.local_site() == ""
+    assert len(_failures_logged(caplog, logging.WARNING)) == 2
+
+
+def test_another_kind_of_failure_warns_at_once(lookups, caplog):
+    """The warning of one fault does not quieten the first sight of another."""
+    db, clock = lookups
+    db.get_mgmt_node_by_hostname.side_effect = ValueError("Expected at most one item, got 2")
+    with caplog.at_level(logging.DEBUG):
+        assert cpc.local_site() == ""
+        clock["now"] += 1
+        db.get_mgmt_node_by_hostname.side_effect = RuntimeError("FoundationDB: transaction timed out")
+        assert cpc.local_site() == ""
+    warnings = _failures_logged(caplog, logging.WARNING)
+    assert len(warnings) == 2
+    assert "transaction timed out" in warnings[-1].getMessage()
 
 
 def test_a_record_without_a_site_is_remembered_as_no_site(lookups):

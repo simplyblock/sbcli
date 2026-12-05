@@ -82,6 +82,16 @@ _local_site_cache: dict[str, Any] = {}
 # found is kept for the life of the process; none is kept only this long,
 # because a Docker management node can be given its site after it started.
 NO_SITE_CACHE_SEC = 60.0
+# When a failed MgmtNode lookup was last logged at WARNING, by host name and
+# kind of failure. A lookup that failed is not remembered, so one that always
+# fails (two records under one hostname) is made, and fails, on every call.
+# Process-local on purpose: it only spaces out this process's own log lines,
+# and nothing depends on another process agreeing with it. Two threads that
+# fail at the same moment may both warn, which costs one line.
+_lookup_failure_warned: dict[tuple[str, type[Exception]], float] = {}
+# How long a lookup that keeps failing the same way is logged at DEBUG after
+# it was logged at WARNING.
+LOOKUP_FAILURE_WARN_SEC = 300.0
 
 
 def local_host() -> str:
@@ -142,8 +152,15 @@ def local_site() -> str:
             continue
         except Exception as e:  # noqa: BLE001 - identity lookup, not a flow
             answered = False
-            logger.warning(f"MgmtNode lookup for host {name} failed, "
-                           f"the site of this control plane is not known: {e}")
+            failure = (name, type(e))
+            now = time.monotonic()
+            warned = _lookup_failure_warned.get(failure)
+            level = logging.DEBUG
+            if warned is None or now - warned >= LOOKUP_FAILURE_WARN_SEC:
+                _lookup_failure_warned[failure] = now
+                level = logging.WARNING
+            logger.log(level, f"MgmtNode lookup for host {name} failed, "
+                              f"the site of this control plane is not known: {e}")
             continue
         if site:
             break
@@ -157,6 +174,7 @@ def local_site() -> str:
 def reset_identity_cache() -> None:
     """Tests only."""
     _local_site_cache.clear()
+    _lookup_failure_warned.clear()
     _mode_cache.clear()
 
 
