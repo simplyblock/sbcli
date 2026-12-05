@@ -77,7 +77,21 @@ def _parse(ts: str) -> datetime.datetime | None:
     return dt
 
 
-_local_site_cache: dict[str, str] = {}
+_local_site_cache: dict[str, Any] = {}
+# How long "this control plane has no site" is remembered. A site that was
+# found is kept for the life of the process; none is kept only this long,
+# because a Docker management node can be given its site after it started.
+NO_SITE_CACHE_SEC = 60.0
+# When a failed MgmtNode lookup was last logged at WARNING, by host name and
+# kind of failure. A lookup that failed is not remembered, so one that always
+# fails (two records under one hostname) is made, and fails, on every call.
+# Process-local on purpose: it only spaces out this process's own log lines,
+# and nothing depends on another process agreeing with it. Two threads that
+# fail at the same moment may both warn, which costs one line.
+_lookup_failure_warned: dict[tuple[str, type[Exception]], float] = {}
+# How long a lookup that keeps failing the same way is logged at DEBUG after
+# it was logged at WARNING.
+LOOKUP_FAILURE_WARN_SEC = 300.0
 
 
 def local_host() -> str:
@@ -107,30 +121,60 @@ def local_site() -> str:
     or the ``site`` of this host's MgmtNode record (a Docker management
     node, found by the Swarm node hostname the service template passes in).
     "" when neither knows, which a stretched cluster treats as "no site":
-    such a control plane never leads."""
+    such a control plane never leads.
+
+    "No site" is remembered for NO_SITE_CACHE_SEC when the lookups answered
+    it (a lookup that failed is not an answer). It is the answer of every
+    Kubernetes control plane that is not stretched, where no site is handed in
+    and no MgmtNode is named after a pod, and every task runner asks on every
+    cycle: looked up each time, it was a database read and a log line each
+    time."""
     env = os.environ.get(constants.CONTROL_PLANE_SITE_ENV, "").strip()
     if env:
         return env
     if "site" in _local_site_cache:
         return _local_site_cache["site"]
+    if time.monotonic() < _local_site_cache.get("none_until", 0.0):
+        return ""
     site = ""
+    # "No site" is an answer only when every lookup gave one. A lookup that
+    # failed (FoundationDB did not answer) says nothing about the record, and
+    # on a stretched control plane "no site" means "never leads": that is
+    # asked again on the next call and not remembered.
+    answered = True
     db = DBController()
     for name in _host_candidates():
         try:
             site = db.get_mgmt_node_by_hostname(name).site or ""
-        except Exception as e:  # noqa: BLE001 - identity lookup, not a flow
+        except KeyError as e:
+            # What get_mgmt_node_by_hostname raises for "no such record".
             logger.debug(f"no MgmtNode record for host {name}: {e}")
+            continue
+        except Exception as e:  # noqa: BLE001 - identity lookup, not a flow
+            answered = False
+            failure = (name, type(e))
+            now = time.monotonic()
+            warned = _lookup_failure_warned.get(failure)
+            level = logging.DEBUG
+            if warned is None or now - warned >= LOOKUP_FAILURE_WARN_SEC:
+                _lookup_failure_warned[failure] = now
+                level = logging.WARNING
+            logger.log(level, f"MgmtNode lookup for host {name} failed, "
+                              f"the site of this control plane is not known: {e}")
             continue
         if site:
             break
     if site:
         _local_site_cache["site"] = site
+    elif answered:
+        _local_site_cache["none_until"] = time.monotonic() + NO_SITE_CACHE_SEC
     return site
 
 
 def reset_identity_cache() -> None:
     """Tests only."""
     _local_site_cache.clear()
+    _lookup_failure_warned.clear()
     _mode_cache.clear()
 
 
