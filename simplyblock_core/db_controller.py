@@ -2549,6 +2549,32 @@ class DBController(metaclass=Singleton):
             return False
         return refreshed["ok"]
 
+    def replace_node_restart_claim(self, node_id, held, by):
+        """Put the claim ``by`` in the place of the claim ``held``, each an
+        (owner, timestamp) pair, iff ``held`` is what the node carries. One
+        transaction: a claim refreshed, released or taken over since ``held``
+        was read is left as it is, and False is returned.
+
+        This is how the watchdog takes a dead driver's claim before it resets
+        the node, and gives it back when it could not."""
+        replaced = {"ok": False}
+
+        def _mutate(n):
+            replaced["ok"] = False
+            if (n.restart_claim_owner, n.restart_claim_ts) != tuple(held):
+                return False
+            n.restart_claim_owner, n.restart_claim_ts = by
+            replaced["ok"] = True
+            return True
+
+        try:
+            node = self.get_storage_node_by_id(node_id)
+        except KeyError:
+            return False
+        if self.atomic_update(node, _mutate) is None:
+            return False
+        return replaced["ok"]
+
     def release_node_restart_claim(self, node_id, claim_owner):
         """Clear the per-node restart claim iff held by ``claim_owner``.
         Owner-matched CAS: releasing someone else's claim is impossible, so
