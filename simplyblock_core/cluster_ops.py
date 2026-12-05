@@ -1675,7 +1675,11 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
         failure-domain floor asks for (``floors``, floor 3). A planned
         shutdown that leaves fewer online is refused, so without spare
         domains the last worker of a domain would only sit cordoned until
-        another of its domain came back.
+        another of its domain came back. The domains are those of the primary
+        nodes, which is how the shutdown guard counts them
+        (``floors.primary_members``): a secondary-only node holds no chunk,
+        and a domain with no other node is not one a stripe is spread over.
+        Its worker is still a worker of its domain and counts in its size.
       * Everywhere else a unit is a worker, and the answer is the fault
         tolerance. That includes a cluster spread over sites, sync replication
         or a stretched control plane, where a failure domain is a site.
@@ -1701,11 +1705,13 @@ def storage_pool_max_unavailable(cluster, nodes, worker_cap=None) -> int:
     # site's worth of workers at once.
     over_sites = (cluster.sync_replication or cluster.stretched_control_plane
                   or any(n.site for n in nodes))
+    primaries = floors.primary_members(nodes)
     if cluster.enable_failure_domain and cluster.distr_npcs >= 1 and not over_sites \
-            and nodes and all(n.failure_domain >= 0 for n in nodes):
-        workers_by_domain: dict[int, set] = {}
+            and primaries and all(n.failure_domain >= 0 for n in primaries):
+        workers_by_domain: dict[int, set] = {n.failure_domain: set() for n in primaries}
         for node in nodes:
-            workers_by_domain.setdefault(node.failure_domain, set()).add(node.mgmt_ip)
+            if node.failure_domain in workers_by_domain:
+                workers_by_domain[node.failure_domain].add(node.mgmt_ip)
         # The same number the shutdown guard holds a planned shutdown to
         # (check_node_shutdown_preconditions -> floors.evaluate).
         domain_floor = floors.cluster_floors(cluster, True).failure_domains or chunks
