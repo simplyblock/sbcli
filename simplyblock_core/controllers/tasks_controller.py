@@ -1339,6 +1339,27 @@ def get_active_node_tasks(cluster_id, node_id):
     return out
 
 
+def get_node_tasks_blocking_removal(cluster_id, node_id):
+    """The open tasks of a node that its removal has to wait for.
+
+    Every active task of the node, except a JM raid rebuild that has not taken
+    the journal down. The removal queues that rebuild itself: it migrates the
+    node's devices out, and every device that reaches failed_and_migrated
+    asks for the node's JM raid to be rebuilt without it
+    (device_controller.device_set_failed_and_migrated). The rebuild runs only
+    on an online node, so on a node being removed it waits, and counted here
+    it kept the removal waiting for it in turn: the node DELETE was refused
+    with "1 active task(s) on the node" once the drain was complete
+    (dev-ocp 2026-12-05). The task ends by itself when the node is removed
+    (tasks_runner_restart: "node is removed").
+
+    A rebuild that has taken the journal down still counts: the node has no
+    journal of its own until it finishes (jm_raid_reshape_task_owes)."""
+    return [task for task in get_active_node_tasks(cluster_id, node_id)
+            if task.function_name != JobSchedule.FN_JM_RAID_RESHAPE
+            or jm_raid_reshape_task_owes(task)]
+
+
 # Data movement on a node that JC compression waits for: migration and
 # restart work, after which the journal stops growing and one compression
 # pass is effective. Not every active task: replication, backup and sync

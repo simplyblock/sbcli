@@ -180,6 +180,7 @@ class TestRemovePreconditions(unittest.TestCase):
         tc = MagicMock()
         tc.get_active_node_removal_task.return_value = patches.get("active_removal", False)
         tc.get_active_node_tasks.return_value = patches.get("active_tasks", [])
+        tc.get_node_tasks_blocking_removal.return_value = patches.get("active_tasks", [])
         tc.get_active_node_restart_task.return_value =  []
         tc.get_active_lvol_migration.return_value =  []
         tc.add_node_removal_task.return_value = patches.get("task_id", "task-uuid-1")
@@ -276,6 +277,7 @@ class TestRemovePreconditions(unittest.TestCase):
                     with patch.object(storage_node_ops, "DBController", return_value=FakeDB(cl, nodes)),                          patch.object(storage_node_ops, "shutdown_storage_node", return_value=True),                          patch.object(storage_node_ops, "tasks_controller") as tc,                          patch.object(storage_node_ops, "_check_ftt_allows_node_removal", return_value=(True, "")),                          patch.object(storage_node_ops, "_check_replica_relocation_feasible", return_value=(True, "")):
                         tc.get_active_node_removal_task.return_value = False
                         tc.get_active_node_tasks.return_value = []
+                        tc.get_node_tasks_blocking_removal.return_value = []
                         tc.get_active_node_restart_task.return_value = []
                         tc.get_active_lvol_migration.return_value = []
                         tc.add_node_removal_task.return_value = "task-uuid-1"
@@ -295,6 +297,7 @@ class TestRemovePreconditions(unittest.TestCase):
             with patch.object(storage_node_ops, "DBController", return_value=FakeDB(cl, nodes)),                  patch.object(storage_node_ops, "shutdown_storage_node", return_value=True),                  patch.object(storage_node_ops, "tasks_controller") as tc,                  patch.object(storage_node_ops, "_check_ftt_allows_node_removal", return_value=(True, "")),                  patch.object(storage_node_ops, "_check_replica_relocation_feasible", return_value=(True, "")):
                 tc.get_active_node_removal_task.return_value = False
                 tc.get_active_node_tasks.return_value = []
+                tc.get_node_tasks_blocking_removal.return_value = []
                 tc.get_active_node_restart_task.return_value = []
                 tc.get_active_lvol_migration.return_value = []
                 tc.add_node_removal_task.return_value = "task-uuid-1"

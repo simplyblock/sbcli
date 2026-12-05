@@ -6096,11 +6096,12 @@ def check_removal_admission(snode, db_controller, force_remove=False, check_snap
     if node_snaps:
         return False, f"{len(node_snaps)} snapshot(s) present. Remove them first."
 
-    tasks = tasks_controller.get_active_node_tasks(snode.cluster_id, snode.get_id())
+    tasks = tasks_controller.get_node_tasks_blocking_removal(snode.cluster_id, snode.get_id())
     if tasks:
-        logger.warning(f"Task found: {len(tasks)}, can not remove storage node, or use --force-remove")
+        names = ", ".join(sorted({task.function_name for task in tasks}))
+        logger.warning(f"Task found: {len(tasks)} ({names}), can not remove storage node, or use --force-remove")
         if force_remove is False:
-            return False, f"{len(tasks)} active task(s) on the node; use force_remove"
+            return False, f"{len(tasks)} active task(s) on the node ({names}); use force_remove"
         for task in tasks:
             tasks_controller.cancel_task(task.uuid)
 
