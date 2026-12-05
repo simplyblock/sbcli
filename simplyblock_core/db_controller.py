@@ -71,6 +71,30 @@ def restart_claim_active(node, claim_owner=""):
     owner = getattr(node, "restart_claim_owner", "") or ""
     if not owner or owner == claim_owner:
         return None
+    age = _restart_claim_age(node)
+    if age is None or age > constants.RESTART_CLAIM_TTL_SEC:
+        return None
+    return owner
+
+
+def restart_claim_expired(node):
+    """Whether ``node`` carries a restart claim whose driver has stopped
+    refreshing it: an owner, and a timestamp older than
+    ``constants.RESTART_CLAIM_TTL_SEC``.
+
+    This is not the negation of ``restart_claim_active``. No claim, and a
+    claim whose timestamp cannot be read, are neither active nor expired:
+    they say nothing about whether a driver is at work.
+    """
+    if not (getattr(node, "restart_claim_owner", "") or ""):
+        return False
+    age = _restart_claim_age(node)
+    return age is not None and age > constants.RESTART_CLAIM_TTL_SEC
+
+
+def _restart_claim_age(node):
+    """Seconds since the node's restart claim was last refreshed, or ``None``
+    when its timestamp is missing or unreadable."""
     ts = getattr(node, "restart_claim_ts", "") or ""
     try:
         claimed = datetime.datetime.fromisoformat(ts)
@@ -78,10 +102,7 @@ def restart_claim_active(node, claim_owner=""):
         return None
     if claimed.tzinfo is None:
         claimed = claimed.replace(tzinfo=datetime.UTC)
-    age = (datetime.datetime.now(datetime.UTC) - claimed).total_seconds()
-    if age > constants.RESTART_CLAIM_TTL_SEC:
-        return None
-    return owner
+    return (datetime.datetime.now(datetime.UTC) - claimed).total_seconds()
 
 
 class Singleton(type):
@@ -2788,6 +2809,32 @@ class DBController(metaclass=Singleton):
         if self.atomic_update(node, _mutate) is None:
             return False
         return refreshed["ok"]
+
+    def replace_node_restart_claim(self, node_id, held, by):
+        """Put the claim ``by`` in the place of the claim ``held``, each an
+        (owner, timestamp) pair, iff ``held`` is what the node carries. One
+        transaction: a claim refreshed, released or taken over since ``held``
+        was read is left as it is, and False is returned.
+
+        This is how the watchdog takes a dead driver's claim before it resets
+        the node, and gives it back when it could not."""
+        replaced = {"ok": False}
+
+        def _mutate(n):
+            replaced["ok"] = False
+            if (n.restart_claim_owner, n.restart_claim_ts) != tuple(held):
+                return False
+            n.restart_claim_owner, n.restart_claim_ts = by
+            replaced["ok"] = True
+            return True
+
+        try:
+            node = self.get_storage_node_by_id(node_id)
+        except KeyError:
+            return False
+        if self.atomic_update(node, _mutate) is None:
+            return False
+        return replaced["ok"]
 
     def release_node_restart_claim(self, node_id, claim_owner):
         """Clear the per-node restart claim iff held by ``claim_owner``.

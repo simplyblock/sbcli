@@ -51,20 +51,33 @@ class StorageNode(BaseNodeObject):
     #: (2026-11-20 FTT2 bed, net cut + SPDK kill of the owner).
     LUN_OWNERSHIP_FIELDS = ("serving_node_id", "served_since", "fenced_node_ids", "array_attached_node_ids")
 
+    #: The per-node restart claim. Only the claim's own transactions change
+    #: it (try_set_node_restarting, refresh_node_restart_claim,
+    #: release_node_restart_claim); a full-object write keeps the stored
+    #: values. A restart writes the node back whole, from the copy it read
+    #: when it began, and each such write put restart_claim_ts back to the
+    #: moment the claim was taken: three minutes into a restart the claim of a
+    #: live driver read as expired until its next heartbeat.
+    RESTART_CLAIM_FIELDS = ("restart_claim_owner", "restart_claim_ts")
+
     def needs_full_write_merge(self) -> bool:
-        """Only nodes with multi-attach devices pay the stored-record read
-        (every other node's write is unchanged)."""
-        return any(getattr(d, "multi_attach", False) is True for d in self.nvme_devices or [])
+        """Every node: any of them can be written whole under a restart claim."""
+        return True
 
     @staticmethod
     def merge_on_full_write(stored: dict, value: bytes) -> bytes:
-        """``value`` (a full-object write) with the stored LUN ownership
-        fields of every multi-attach device present in both."""
+        """``value`` (a full-object write) with the stored restart claim, and
+        the stored LUN ownership fields of every multi-attach device present
+        in both."""
+        new = json.loads(value)
+        claim_kept = False
+        for f in StorageNode.RESTART_CLAIM_FIELDS:
+            held = stored.get(f, "")
+            if new.get(f, "") != held:
+                new[f] = held
+                claim_kept = True
         old = {d.get("uuid"): d for d in stored.get("nvme_devices") or []
                if isinstance(d, dict) and d.get("multi_attach") is True}
-        if not old:
-            return value
-        new = json.loads(value)
         kept = []
         for d in new.get("nvme_devices") or []:
             o = old.get(d.get("uuid")) if isinstance(d, dict) else None
@@ -74,12 +87,13 @@ class StorageNode(BaseNodeObject):
                 if f in o and d.get(f) != o.get(f):
                     kept.append(f"{d.get('uuid')}.{f}: {d.get(f)!r} -> kept {o.get(f)!r}")
                     d[f] = o[f]
-        if not kept:
+        if kept:
+            from simplyblock_core import utils
+            utils.get_logger(__name__).warning(
+                "[NODE-WRITE] full-object write of %s from a stale copy: LUN ownership kept from the "
+                "stored record (%s)", new.get("uuid"), "; ".join(kept))
+        if not kept and not claim_kept:
             return value
-        from simplyblock_core import utils
-        utils.get_logger(__name__).warning(
-            "[NODE-WRITE] full-object write of %s from a stale copy: LUN ownership kept from the "
-            "stored record (%s)", new.get("uuid"), "; ".join(kept))
         return json.dumps(new).encode()
 
     # A JM built on a whole device inherits that device's uuid
