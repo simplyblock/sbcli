@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -987,10 +988,21 @@ def _quantity_to_mib(quantity):
 
 
 def _job_name(prefix, node_name):
-    """A Job name under Kubernetes' 63-character limit that keeps the end of
-    the node name, where generated names differ."""
+    """The name of a node's own Job: the prefix and the node name, within the
+    63 characters of the job-name label the Job controller puts on its pods.
+
+    A name that does not fit keeps the start of the node name and ends in a
+    digest of all of it. A cut alone loses whichever end it drops, and node
+    names differ at either: generated ones at the end, fully qualified ones at
+    the start, where the end is the zone and the domain that every node of a
+    zone shares. Nodes that share a Job name share the Job, and each start
+    deletes the Job it finds under its name as a stale one."""
     name = prefix + node_name
-    return name[len(name) - 63:] if len(name) > 63 else name
+    if len(name) <= 63:
+        return name
+    digest = hashlib.sha256(node_name.encode()).hexdigest()[:8]
+    kept = node_name[:63 - len(prefix) - len(digest) - 1].rstrip("-.")
+    return f"{prefix}{kept}-{digest}"
 
 
 _TALOS_JOB_TIMEOUT_S = 300
@@ -1392,10 +1404,9 @@ def spdk_process_start(body: SPDKParams):
             # name, after the preparation jobs and a reboot.
             return utils.get_response(False, err)
 
-    node_prepration_job_name = "snode-spdk-job-"
-    node_prepration_ubuntu_name = "snode-spdk-ubuntu-extra-"
-
     node_name = os.environ.get("HOSTNAME", "")
+    node_prepration_job_name = _job_name("snode-spdk-job-", node_name)
+    node_prepration_ubuntu_name = _job_name("snode-spdk-ubuntu-extra-", node_name)
     core_isolate = os.environ.get("CORE_ISOLATION", False)
     if isinstance(core_isolate, str):
        core_isolate = core_isolate.strip().lower() in ("true")
@@ -1418,18 +1429,6 @@ def spdk_process_start(body: SPDKParams):
     # _configure_talos_kubelet_topology.
     talos = _talos_host(node_name)
 
-    # limit the job name length to 63 characters
-    k8s_job_name_length = len(node_prepration_job_name+node_name)
-    ubuntu_name_length = len(node_prepration_ubuntu_name+node_name)
-    if k8s_job_name_length > 63:
-        node_prepration_job_name += node_name[k8s_job_name_length-63:]
-    else:
-        node_prepration_job_name += node_name
-
-    if ubuntu_name_length > 63:
-        node_prepration_ubuntu_name += node_name[ubuntu_name_length-63:]
-    else:
-         node_prepration_ubuntu_name += node_name
     cpu_topology_enabled = os.environ.get("CPU_TOPOLOGY_ENABLED", False)
     if isinstance(cpu_topology_enabled, str):
        cpu_topology_enabled = cpu_topology_enabled.strip().lower() in ("true")
@@ -1461,14 +1460,8 @@ def spdk_process_start(body: SPDKParams):
     )
     openshift_mcp = os.environ.get("OPENSHIFT_MCP")
 
-    node_prepration_core_name = "snode-spdk-core-isolate-"
-    if cpu_topology_enabled:
-        node_prepration_core_name = "snode-spdk-enable-cpu-topology-"
-    core_name_length = len(node_prepration_core_name+node_name)
-    if core_name_length > 63:
-        node_prepration_core_name += node_name[core_name_length-63:]
-    else:
-         node_prepration_core_name += node_name
+    node_prepration_core_name = _job_name(
+        "snode-spdk-enable-cpu-topology-" if cpu_topology_enabled else "snode-spdk-core-isolate-", node_name)
     logger.debug(f"deploying k8s job to prepare worker: {node_name}")
 
     try:

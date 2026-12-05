@@ -188,11 +188,11 @@ class TestSizingHelpers(unittest.TestCase):
             with self.subTest(q=q):
                 self.assertEqual(k8s_node._quantity_to_mib(q), mib)
 
-    def test_job_name_keeps_the_tail_under_63(self):
+    def test_job_name_keeps_the_prefix_under_63(self):
         long_node = 'worker-' + 'x' * 80
         name = k8s_node._job_name('snode-talos-hugepages-', long_node)
         self.assertEqual(len(name), 63)
-        self.assertTrue(name.endswith('x' * 20))
+        self.assertTrue(name.startswith('snode-talos-hugepages-worker-x'))
         self.assertEqual(k8s_node._job_name('p-', 'w1'), 'p-w1')
 
 
