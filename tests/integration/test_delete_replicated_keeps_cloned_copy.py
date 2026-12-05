@@ -16,6 +16,8 @@ the database: ``snapshot_controller.delete``, the data-plane delete of the
 copy, replaced by a recorder.
 """
 
+import logging
+
 import pytest
 
 from simplyblock_core.controllers import snapshot_controller
@@ -98,3 +100,18 @@ def test_a_clone_that_is_itself_being_deleted_does_not_keep_the_copy(db, pair):
 
     assert snapshot_controller.delete_replicated("SRC") is True
     assert pair == ["TGT"]
+
+
+def test_a_copy_this_control_plane_does_not_hold_is_not_an_error(db, monkeypatch, caplog):
+    """With split control planes the copy lives on the peer, where retention
+    has already deleted it through the peer client; the same holds for a copy
+    already gone. Nothing is left to delete here, and nothing went wrong
+    (realbed 2026-11-30: 86 'Snapshot not found' errors in four hours)."""
+    _write_snapshot(db, "SRC", _write_lvol(db, "SRC_LV"), target="ON_THE_PEER")
+    deleted = []
+    monkeypatch.setattr(snapshot_controller, "delete",
+                        lambda uuid, *args, **kwargs: deleted.append(uuid) or True)
+
+    assert snapshot_controller.delete_replicated("SRC") is True
+    assert deleted == []
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]

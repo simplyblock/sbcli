@@ -62,6 +62,9 @@ class _FakeDB:
             raise KeyError(tid)
         return self.targets[tid]
 
+    def get_replication_targets(self):
+        return list(self.targets.values())
+
 
 @pytest.fixture
 def patched(monkeypatch):

@@ -743,16 +743,17 @@ def attach_reverse_replication(group, toward_cluster_id, former_policy_name=""):
     so without this the promoted group replicated nowhere and Ramen waited for
     a first sync forever (2026-10-04, WordPress on site B).
 
-    Idempotent: a group already following a policy is left as it is. Never
-    raises: the promote already succeeded, so a missing policy or a failure to
-    start a member is logged, not propagated. Returns the policy attached, or
-    None."""
+    Idempotent: a group already following a policy keeps it, and only its open
+    members that do not replicate under it are started. Never raises: the
+    promote already succeeded, so a missing policy or a failure to start a
+    member is logged, not propagated. Returns the policy attached or followed,
+    or None."""
     try:
         group = db.get_consistency_group_by_id(group.get_id())
     except KeyError:
         return None
     if getattr(group, "policy_id", ""):
-        return None
+        return _start_unreplicated_members(group, toward_cluster_id)
     pol = reverse_replication_policy(group.cluster_id, toward_cluster_id, former_policy_name)
     if pol is None:
         logger.warning("Consistency group %s on %s promoted, but the cluster has no "
@@ -769,6 +770,46 @@ def attach_reverse_replication(group, toward_cluster_id, former_policy_name=""):
         return None
     logger.info("Consistency group %s replicates back toward %s under policy %s",
                 group.group_name, toward_cluster_id, pol.policy_name)
+    return pol
+
+
+def _start_unreplicated_members(group, toward_cluster_id):
+    """For *group*, already following a policy: start each open member that
+    does not replicate under it, when that policy replicates toward
+    *toward_cluster_id*. A member that joined after the policy was attached
+    has nothing else to start it: csi-addons attaches the policy to the
+    emptied group just before the fail-back's promote rejoins the clone (bed
+    run 20261204-0408-ebs-splitdr, F3: WordPress home on site A, never
+    replicated back). Returns the policy, or None when it points elsewhere."""
+    from simplyblock_core.controllers import replication_policy_controller
+    try:
+        pol = db.get_replication_policy_by_id(group.policy_id)
+        target = db.get_replication_target_by_id(pol.target_id)
+    except KeyError:
+        return None
+    if target.target_cluster_id != toward_cluster_id:
+        return None
+    for member in list_members(group):
+        if member.get("removed_seq"):
+            continue
+        try:
+            lvol = db.get_lvol_by_id(member["lvol_id"])
+        except KeyError:
+            continue
+        if lvol.do_replicate and lvol.replication_policy_id == pol.get_id():
+            continue
+        try:
+            # As in attach_reverse_replication: the peer may still be cut off.
+            replication_policy_controller.start_member_replication(
+                lvol.get_id(), pol, target, defer_peer_placement=True)
+        except Exception as e:                      # noqa: BLE001 -- the promote stands
+            logger.error("Consistency group %s: member %s not started replicating "
+                         "toward %s: %s", group.group_name, lvol.get_id(),
+                         toward_cluster_id, e)
+            continue
+        logger.info("Consistency group %s: member %s replicates back toward %s under "
+                    "policy %s", group.group_name, lvol.get_id(), toward_cluster_id,
+                    pol.policy_name)
     return pol
 
 

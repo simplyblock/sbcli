@@ -799,6 +799,16 @@ def failover_group(group):
                         "fail-over", group.group_name, len(members))
             return [{"lvol_id": m.get_id(), "status": "already_primary"}
                     for m in members]
+        # Demoted here, and the group's peer is on another control plane. A
+        # promote on the peer deletes the demoted predecessors in its own
+        # records only, so these members outlive the hand-off and still carry
+        # an earlier fail-home's mark: read below as a re-drive, the promote
+        # reported success without serving (bed run 20261205-0149-ebs-splitdr,
+        # F5: WordPress's third move home made no clone and its disk never
+        # came up).
+        if all(getattr(m, "replication_demote_state", "") == LVol.REPLICATION_DEMOTE_DONE
+               for m in members) and _policy_targets_peer(policy):
+            return _promote_demoted_group_from_peer(group, policy, members)
         # Fail-back already completed. After _failback_group clones the peer's
         # members HOME, this group's members ARE those home clones -- each the
         # settled TARGET of the reverse relationship. Ramen re-drives PromoteGroup
@@ -864,8 +874,127 @@ def failover_group(group):
     #    the peer (2026-10-04, WordPress relocate: promote on site B refused with
     #    "not attached to a replication policy" against the emptied source group).
     results = _failover_group_from_target_copies(group)
+    if not results:
+        # 4. Fail-back across control planes. The peer group is in the peer's
+        #    records, not here, so neither case 1 nor 2 saw it; its members'
+        #    last data came home as copies on this cluster, tagged with the
+        #    peer's group (bed run 20261203-0241-ebs-splitdr, F3: the relocate
+        #    back refused with "promoted no members").
+        return _failback_group_from_local_copies(group, policy, former_policy)
     _attach_promoted_peer(group, results, former_policy)
     return results
+
+
+def _policy_targets_peer(policy):
+    """Whether *policy* replicates to a cluster on a peer control plane."""
+    try:
+        target = db.get_replication_target_by_id(policy.target_id)
+    except KeyError:
+        return False
+    return target.has_peer()
+
+
+def _promote_demoted_group_from_peer(group, policy, members):
+    """Promote *group*, whose *members* were demoted here and handed to the peer
+    control plane, from the newest generation the peer shipped back.
+
+    The members are what the peer took over from, and its data has moved on
+    since. They hold the name and NQN the clones home must take, so they are
+    deleted first, which leaves the group as case 4 of failover_group finds it
+    after a first relocate. Their own snapshots stay: delete_lvol never removes
+    a snapshot taken of the volume, and the peer's copies here may chain onto
+    one. Nothing is deleted while this cluster holds no generation of the peer's
+    group to clone from; the promote fails and is asked again."""
+    if not _peer_generation_here(group):
+        detail = (f"consistency group {group.group_name} was demoted here, and no "
+                  "generation of its peer group has replicated back yet")
+        logger.warning("Promote of %s refused", detail)
+        return [{"lvol_id": m.get_id(), "status": "failed", "detail": detail}
+                for m in members]
+    for m in members:
+        try:
+            lvol_controller.delete_lvol(m)
+        except Exception as e:                       # noqa: BLE001 -- refuse, Ramen asks again
+            logger.error("Promote of consistency group %s: demoted member %s not deleted: %s",
+                         group.group_name, m.get_id(), e)
+            return [{"lvol_id": m.get_id(), "status": "failed",
+                     "detail": f"demoted member not deleted: {e}"} for m in members]
+        logger.info("Promote of consistency group %s: deleted demoted member %s, which "
+                    "the peer took over from", group.group_name, m.get_id())
+    group = db.get_consistency_group_by_id(group.get_id())
+    return _failback_group_from_local_copies(group, policy, getattr(policy, "policy_name", ""))
+
+
+def _peer_groups_copied_here(group):
+    """Ids of the peer groups named like *group* with copies on its cluster,
+    newest first: an older one is from an earlier hand-off."""
+    own = (group.get_id() or "").split("/")[-1]
+    candidates: dict[str, int] = {}
+    for snap in db.get_snapshots(group.cluster_id):
+        gid = (getattr(snap, "group_id", "") or "").split("/")[-1]
+        name = (getattr(snap, "source_group", None) or {}).get("group_name", "")
+        if gid and gid != own and name == group.group_name:
+            candidates[gid] = max(candidates.get(gid, 0), getattr(snap, "created_at", 0) or 0)
+    return sorted(candidates, key=lambda g: candidates[g], reverse=True)
+
+
+def _peer_generation_here(group):
+    """Whether *group*'s cluster holds a complete generation of a peer group
+    named like it."""
+    for gid in _peer_groups_copied_here(group):
+        _, _, copies = replication_recovery_points.newest_group_generation(gid, db=db)
+        if any(getattr(c, "cluster_id", "") == group.cluster_id for c in copies):
+            return True
+    return False
+
+
+def _failback_group_from_local_copies(group, policy, former_policy):
+    """Fail-back of *group* when the group it came back from is on a peer
+    control plane: clone home the newest complete generation of the peer's
+    group of the same name from its copies on this cluster, as the fail-over
+    with the source cut off does (failover_replicated_group). The clones rejoin
+    *group* by name, and replicate back toward the peer.
+
+    Empty when there are no such copies, or when the peer's cluster cannot be
+    told: the copies name the peer's group but not its cluster, which comes
+    from *group*'s policy target, or from the only peer target here."""
+    peer_cluster_id = _peer_cluster_of_group(group, policy)
+    if not peer_cluster_id:
+        return []
+    for gid in _peer_groups_copied_here(group):
+        peer = ConsistencyGroup()
+        peer.uuid, peer.cluster_id, peer.group_name = gid, peer_cluster_id, group.group_name
+        results = _failover_group_from_target_copies(peer, on_cluster=group.cluster_id,
+                                                     source_cut_off=True)
+        if not results:
+            continue
+        logger.info("Fail-back of consistency group %s from the copies of peer group %s "
+                    "(cluster %s) on this cluster", group.group_name, gid, peer_cluster_id)
+        if _any_promoted(results):
+            _attach_reverse_replication(group, peer_cluster_id, former_policy)
+        return results
+    return []
+
+
+def _peer_cluster_of_group(group, policy):
+    """The cluster on a peer control plane that *group* replicates with: its
+    policy's target when that is a peer, else the only peer target of its
+    cluster; empty when there is none, or several and no policy to choose."""
+    if policy is not None:
+        try:
+            target = db.get_replication_target_by_id(policy.target_id)
+        except KeyError:
+            target = None
+        if target is not None and target.has_peer():
+            return target.target_cluster_id
+    peers = {t.target_cluster_id for t in db.get_replication_targets(group.cluster_id)
+             if t.has_peer()}
+    if len(peers) == 1:
+        return peers.pop()
+    if peers:
+        logger.error("Fail-back of consistency group %s: several peer clusters %s and no "
+                     "policy to choose one", group.group_name, sorted(peers))
+    return ""
 
 
 def _attach_reverse_replication(group, toward_cluster_id, former_policy):
@@ -941,6 +1070,15 @@ def _lvol_handle(lvol, cluster_id=""):
     if not (cluster_id and pool):
         return ""
     return f"{cluster_id}:{pool}:{lvol.get_id()}"
+
+
+def lineage_origin(lvol_id, reps=None):
+    """``(lvol_record, cluster_id)`` of the volume *lvol_id*'s lineage started
+    from, by this control plane's relationships (*reps*, oldest first; read
+    here when not given); ``(None, "")`` when *lvol_id* is its own origin."""
+    if reps is None:
+        reps = db.get_lvol_replication_objects()
+    return _lineage_origin(lvol_id, list(reps))
 
 
 def _lineage_origin(lvol_id, reps):

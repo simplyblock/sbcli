@@ -304,6 +304,22 @@ class TestRunnerPeerChoice:
         assert not isinstance(client, LocalPeerClient)
         assert client.cluster_id == PEER_CLUSTER_ID
 
+    def test_a_volume_without_a_policy_reaches_a_peer_cluster_over_http(
+            self, db, source_cluster, peer_answers):
+        """A chain ancestor's volume carries no policy toward the peer (after a
+        relocate, the copy that came from it). Its transfer's ensure_hub,
+        chain and discard must still reach the peer: in-process, the
+        destination's half read this control plane's records and failed on
+        "Cluster ... not found" (bed 2026-11-30, WordPress after a relocate)."""
+        from simplyblock_core.services import snapshot_replication as sr
+
+        rpc.add_target(SOURCE_CLUSTER_ID, "site-b", PEER_CLUSTER_ID, peer=PEER)
+
+        client = sr._peer_for(LVol(), PEER_CLUSTER_ID)
+
+        assert not isinstance(client, LocalPeerClient)
+        assert client.cluster_id == PEER_CLUSTER_ID
+
 
 def _copy(db, uuid, cluster_id=SOURCE_CLUSTER_ID, prev=""):
     snapshot = SnapShot()
@@ -506,8 +522,8 @@ def _volume_on_peer_policy(db):
 
 
 class TestDestinationOnAPeer:
-    """replication_start reaches a policy's peer destination through its peer
-    client; a destination in this control plane is checked here, as before."""
+    """replication_start reaches a peer destination through its peer client; a
+    destination in this control plane is checked here, as before."""
 
     def test_a_peer_destination_is_reached_through_its_client(self, db, source_cluster):
         volume = _volume_on_peer_policy(db)
@@ -525,8 +541,21 @@ class TestDestinationOnAPeer:
         assert lvol_controller.replication_start_error(VOLUME_ID, PEER_CLUSTER_ID) is None
 
     def test_a_local_destination_unknown_here_still_is(self, db, source_cluster):
+        """No target names the cluster, so it is in this control plane, where
+        it does not exist."""
+        _volume_on_peer_policy(db)
+        unknown = "0b6f4a8e-1c2d-4e3f-9a0b-1c2d3e4f5a3f"
+
+        assert "does not exist" in lvol_controller.replication_start_error(VOLUME_ID, unknown)
+
+    def test_a_volume_without_a_policy_reaches_the_peer_cluster(self, db, source_cluster):
+        """A volume that came over by a relocate names no policy toward the
+        cluster it came from; the peer target for that cluster still decides."""
         volume = _volume_on_peer_policy(db)
         volume.replication_policy_id = ""
         volume.write_to_db(db.kv_store)
 
-        assert "does not exist" in lvol_controller.replication_start_error(VOLUME_ID, PEER_CLUSTER_ID)
+        peer = lvol_controller._destination_peer(DBController(), volume, PEER_CLUSTER_ID)
+
+        assert not isinstance(peer, LocalPeerClient) and peer.cluster_id == PEER_CLUSTER_ID
+        assert lvol_controller.replication_start_error(VOLUME_ID, PEER_CLUSTER_ID) is None

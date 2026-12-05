@@ -283,6 +283,22 @@ class SourceGroup(BaseModel):
     members: list[str]
 
 
+class SourceOrigin(BaseModel):
+    """The volume the source volume's lineage started from, when the source is
+    itself a clone that came over by a fail-over or a relocate: the volume a
+    PersistentVolume's handle still names. Its relationship to the source is in
+    the source's control plane only, so a fail-back home records it again on
+    the copy's side, or the home cluster cannot resolve that handle."""
+
+    lvol_id: str
+    #: The cluster the origin volume was on: the cluster of the handle.
+    cluster_id: str
+    pool_id: str = ""
+    node_id: str = ""
+    lvol_name: str = ""
+    group_id: str = ""
+
+
 class SourceSnapshot(BaseModel):
     """What the copy's record carries over from the source snapshot."""
 
@@ -298,6 +314,9 @@ class SourceSnapshot(BaseModel):
     volume: SourceVolume | None = None
     #: Set on a group snapshot (``group_seq`` > 0).
     group: SourceGroup | None = None
+    #: Set when the source volume is a clone whose lineage started on another
+    #: volume; None from a caller that predates it.
+    origin: SourceOrigin | None = None
 
 
 class FinishRequest(BaseModel):
