@@ -63,10 +63,19 @@ def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any
 
     Raises ``ApiStopping`` once the API is stopping. Whether it is, and the
     thread becoming known, are one step under the lock ``lifespan`` begins the
-    stop under: a thread is either waited for or not started."""
+    stop under: a thread is either waited for or not started.
+
+    An exception ``target`` raises ends the operation and is logged with the
+    operation's name."""
     def run() -> None:
         try:
             target(*args, **(kwargs or {}))
+        # The top of the thread, and its request was answered long ago:
+        # whatever escaped the operation is logged here under the operation's
+        # name, or it is only a traceback on stderr. Nothing is above this to
+        # raise it to.
+        except Exception:  # noqa: BLE001
+            logger.exception("operation %s failed", threading.current_thread().name)
         finally:
             with _lock:
                 _in_flight.discard(threading.current_thread())

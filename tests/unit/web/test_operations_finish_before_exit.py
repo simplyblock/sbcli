@@ -15,6 +15,7 @@ the claim of the node being restarted was last refreshed 8 seconds after the
 roll began, on every such worker).
 """
 import ast
+import logging
 import re
 import threading
 import time
@@ -86,6 +87,34 @@ def test_an_operation_that_raises_is_over_and_does_not_end_the_api():
 
     operations.start(fails, name="restart node-1")
     assert operations.wait(5) == []
+
+
+def test_an_operation_that_raises_is_logged_with_its_name(caplog):
+    """The request was answered 202 long ago. Left to the interpreter, the
+    failure is a traceback under the thread's name on stderr, in no log."""
+    def fails():
+        raise RuntimeError("the node did not answer")
+
+    with caplog.at_level(logging.ERROR, logger=operations.logger.name):
+        operations.start(fails, name="restart node-1")
+        assert operations.wait(5) == []
+    failures = [r for r in caplog.records if r.name == operations.logger.name and r.levelno == logging.ERROR]
+    assert len(failures) == 1
+    assert "restart node-1" in failures[0].getMessage()
+    assert failures[0].exc_info is not None and failures[0].exc_info[0] is RuntimeError
+    assert "the node did not answer" in str(failures[0].exc_info[1])
+
+
+def test_an_operation_that_raises_is_not_reported_a_second_time_by_the_interpreter(monkeypatch):
+    unhandled = []
+    monkeypatch.setattr(threading, "excepthook", unhandled.append)
+
+    def fails():
+        raise RuntimeError("the node did not answer")
+
+    operations.start(fails, name="restart node-1")
+    assert operations.wait(5) == []
+    assert unhandled == []
 
 
 def test_the_api_waits_for_its_operations_when_it_stops():

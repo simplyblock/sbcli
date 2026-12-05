@@ -107,7 +107,8 @@ class StretchedControlPlaneMiddleware(BaseHTTPMiddleware):
 
 # The operations the API runs on its own threads are finished before it stops
 # (simplyblock_web/operations.py), for as long as the pod is given.
-app: FastAPI = FastAPI(lifespan=operations.lifespan(WebSettings().operation_wait_seconds))
+_web_settings = WebSettings()
+app: FastAPI = FastAPI(lifespan=operations.lifespan(_web_settings.operation_wait_seconds))
 Instrumentator().instrument(app).expose(app, endpoint="/_meta/metrics")
 
 @app.exception_handler(PreconditionError)
@@ -145,8 +146,6 @@ async def runtime_error_handler(request: Request, exc: RuntimeError):
         "detail": str(exc),
     })
 
-
-_web_settings = WebSettings()
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(StretchedControlPlaneMiddleware)
