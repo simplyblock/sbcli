@@ -1,3 +1,4 @@
+import datetime
 import time
 
 from simplyblock_core import constants, db_controller, storage_node_ops, utils
@@ -215,7 +216,7 @@ def _ensure_spdk_killed(node):
     return False
 
 
-def _reset_if_transient(node_id):
+def _reset_if_transient(node_id, expired_claim=None):
     """Roll the node back to STATUS_OFFLINE if a partial shutdown/restart
     left it stuck in an intermediate CP state. Without this, a failed
     attempt leaves the node pinned in STATUS_IN_SHUTDOWN or STATUS_RESTARTING,
@@ -225,6 +226,17 @@ def _reset_if_transient(node_id):
     Before flipping to OFFLINE we confirm the SPDK process is not running
     on the node's host — otherwise we'd risk a split-brain where the DB
     says OFFLINE but SPDK is still serving IO.
+
+    ``expired_claim`` is for the caller that decided on a restart claim whose
+    driver is gone: the (owner, timestamp) it read. A restart asked for again
+    takes such a claim over, and the reset below takes tens of seconds, so the
+    reset is done under a claim of its own: taken in the one transaction that
+    finds ``expired_claim`` unchanged, held while the SPDK is taken down and
+    the status written, and released after. A claim refreshed or taken over
+    since it was read keeps its SPDK, and a restart that comes during the
+    reset is refused by a live claim, as it is under any other driver. Where
+    the SPDK cannot be confirmed down, the claim is given back as it was
+    found, and the next pass finds the node as this one did.
     """
     try:
         node = db.get_storage_node_by_id(node_id)
@@ -232,6 +244,32 @@ def _reset_if_transient(node_id):
         return
     if node.status not in (StorageNode.STATUS_IN_SHUTDOWN, StorageNode.STATUS_RESTARTING):
         return
+    if expired_claim is None:
+        _reset_to_offline(node)
+        return
+
+    own_claim = (storage_node_ops._new_restart_claim_token(), str(datetime.datetime.now(datetime.UTC)))
+    if node.status != StorageNode.STATUS_RESTARTING or not db.replace_node_restart_claim(
+            node_id, expired_claim, own_claim):
+        logger.info(
+            f"Node {node_id} is no longer under the restart claim {expired_claim[0]} last "
+            f"refreshed at {expired_claim[1]}; leaving it to its driver")
+        return
+    reset = False
+    try:
+        reset = _reset_to_offline(node, claim_owner=own_claim[0])
+    finally:
+        if reset:
+            db.release_node_restart_claim(node_id, own_claim[0])
+        else:
+            db.replace_node_restart_claim(node_id, own_claim, expired_claim)
+
+
+def _reset_to_offline(node, claim_owner=None):
+    """Confirm the node's SPDK down and write it OFFLINE; whether it did.
+    ``claim_owner`` is the restart claim the caller holds on the node, which
+    the status is written for."""
+    node_id = node.get_id()
     logger.warning(
         f"Node {node_id} left in {node.status} after failed restart attempt; "
         f"verifying SPDK is not serving before resetting to OFFLINE"
@@ -241,16 +279,22 @@ def _reset_if_transient(node_id):
             f"Could not confirm SPDK is down on {node_id}; refusing to flip to "
             f"OFFLINE to avoid split-brain. Next retry will attempt again."
         )
-        return
+        return False
+    # Only the claimed write names the claim, so the unclaimed one keeps the
+    # call every other caller of this reset has always made.
+    for_claim = {} if claim_owner is None else {"claim_owner": claim_owner}
     try:
         # Tag as restart_cleanup so the RESTARTING-lock guard in
         # set_node_status admits this transition (we've just verified
         # SPDK is dead, so the lock is no longer protecting anything).
-        storage_node_ops.set_node_status(
-            node_id, StorageNode.STATUS_OFFLINE, caused_by="restart_cleanup")
-        logger.info(f"Node {node_id} reset to OFFLINE (SPDK confirmed down)")
+        written = storage_node_ops.set_node_status(
+            node_id, StorageNode.STATUS_OFFLINE, caused_by="restart_cleanup", **for_claim)
     except Exception as exc:
         logger.error(f"Failed to reset node {node_id} to OFFLINE: {exc}")
+        return False
+    if written:
+        logger.info(f"Node {node_id} reset to OFFLINE (SPDK confirmed down)")
+    return bool(written)
 
 
 def task_runner(task):
@@ -975,9 +1019,46 @@ def _restart_backoff_seconds(retry):
 # holds no task and looks ownerless to this check) may be driving it, and
 # resetting under it would kill the SPDK it just started — so wait long
 # enough for any legitimate restart to finish.
+#
+# A restart's driver is seen through the per-node restart claim it refreshes
+# while it runs (constants.RESTART_CLAIM_TTL_SEC). For a node in_restart the
+# claim decides before the tiers do. Under an expired one the driver is gone,
+# an API pod replaced by a rollout of its Deployment mid-restart, and the node
+# is recovered (2026-12-01: a MachineConfig rollout stood still for 20 minutes
+# on a node whose claim was 17 minutes past its 3-minute lifetime). Under a
+# fresh one a driver is at work and the node is left alone past the tiers. The
+# tiers remain for a node that carries no claim, and for a shutdown, which
+# takes none.
+#
+# Neither reading is taken at first sight for more than it says:
+#
+# * An expired claim is acted on once it has stayed as it is, owner and
+#   timestamp, for EXPIRED_CLAIM_CONFIRM_SEC, two heartbeats. A driver whose
+#   heartbeat was held up by what held this watchdog up too (a FoundationDB
+#   stall) is one heartbeat late when the watchdog reads again, and is not
+#   gone. And the claim's age is the driver host's clock against this one's:
+#   two clocks more than the claim's lifetime apart make every claim read
+#   expired, and a live driver's still advances with each heartbeat.
+# * A fresh claim says its process is alive, not that the restart advances:
+#   the heartbeat is a thread of its own. It is still a driver, which acts on
+#   the node and writes its outcome when it ends, so a restart that is still
+#   claimed after CLAIMED_STATE_GRACE_SEC is reported, every
+#   CLAIMED_STATE_REPORT_SEC, and left to it. Resetting it killed the SPDK of
+#   a restart that was only slow (an lvstore load of over an hour), and the
+#   driver then wrote its failure over the restart queued in its place.
+#
+# These timers are this process's own observations of how long it has seen a
+# state, as _transitional_first_seen always was; what they are compared
+# against, the claim, is the record every process shares.
 _transitional_first_seen: dict = {}
+# node id -> ((owner, timestamp), when this process first read that claim expired)
+_claim_expired_first_seen: dict = {}
+_claimed_state_reported: dict = {}
 ORPHANED_STATE_GRACE_SEC = 20 * 60
 ORPHANED_STATE_FAST_GRACE_SEC = 5 * 60
+EXPIRED_CLAIM_CONFIRM_SEC = 2 * constants.RESTART_CLAIM_HEARTBEAT_SEC
+CLAIMED_STATE_GRACE_SEC = 60 * 60
+CLAIMED_STATE_REPORT_SEC = 10 * 60
 
 
 def _spdk_pod_exists(node):
@@ -1010,21 +1091,53 @@ def _watchdog_orphaned_transitional_nodes(cluster_id):
         node_id = node.get_id()
         if node.status not in (StorageNode.STATUS_RESTARTING, StorageNode.STATUS_IN_SHUTDOWN):
             _transitional_first_seen.pop(node_id, None)
+            _claim_expired_first_seen.pop(node_id, None)
+            _claimed_state_reported.pop(node_id, None)
             continue
         # An unfinished restart task owns this state; its own flow calls
         # _reset_if_transient when appropriate.
         if not _validate_no_task_node_restart(cluster_id, node_id):
             _transitional_first_seen.pop(node_id, None)
+            _claim_expired_first_seen.pop(node_id, None)
             continue
+        restarting = node.status == StorageNode.STATUS_RESTARTING
+        expired = restarting and db_controller.restart_claim_expired(node)
+        if not expired:
+            _claim_expired_first_seen.pop(node_id, None)
         first_seen = _transitional_first_seen.setdefault(node_id, time.time())
         elapsed = time.time() - first_seen
-        grace = ORPHANED_STATE_GRACE_SEC if _spdk_pod_exists(node) else ORPHANED_STATE_FAST_GRACE_SEC
-        if elapsed < grace:
+        if expired:
+            claim = (node.restart_claim_owner, node.restart_claim_ts)
+            seen_claim, since = _claim_expired_first_seen.get(node_id, (None, 0.0))
+            if seen_claim != claim:
+                _claim_expired_first_seen[node_id] = (claim, time.time())
+                continue
+            if time.time() - since < EXPIRED_CLAIM_CONFIRM_SEC:
+                continue
+            logger.warning(
+                f"Node {node_id} is {node.status} under a restart claim that "
+                f"{node.restart_claim_owner} last refreshed at {node.restart_claim_ts}; "
+                f"its driver is gone, attempting reset to OFFLINE")
+            _reset_if_transient(node_id, expired_claim=claim)
+        elif restarting and db_controller.restart_claim_active(node):
+            if elapsed < CLAIMED_STATE_GRACE_SEC:
+                continue
+            if time.time() - _claimed_state_reported.get(node_id, 0.0) >= CLAIMED_STATE_REPORT_SEC:
+                _claimed_state_reported[node_id] = time.time()
+                logger.error(
+                    f"Node {node_id} has been {node.status} for {int(elapsed)}s under a restart "
+                    f"claim {node.restart_claim_owner} still refreshes: its driver is alive and "
+                    f"the restart does not end. Left to its driver; ending that process frees "
+                    f"the node for a reset")
             continue
-        logger.warning(
-            f"Node {node_id} stuck in {node.status} for {int(elapsed)}s with no "
-            f"restart task owning it; attempting reset to OFFLINE")
-        _reset_if_transient(node_id)
+        else:
+            grace = ORPHANED_STATE_GRACE_SEC if _spdk_pod_exists(node) else ORPHANED_STATE_FAST_GRACE_SEC
+            if elapsed < grace:
+                continue
+            logger.warning(
+                f"Node {node_id} stuck in {node.status} for {int(elapsed)}s with no "
+                f"restart task owning it; attempting reset to OFFLINE")
+            _reset_if_transient(node_id)
         node = db.get_storage_node_by_id(node_id)
         if node.status == StorageNode.STATUS_OFFLINE:
             _transitional_first_seen.pop(node_id, None)

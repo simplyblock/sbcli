@@ -90,16 +90,12 @@ class TestFullWriteKeepsLunOwnership(unittest.TestCase):
         self.assertEqual((dev.fenced_node_ids, dev.serving_node_id), (["x"], "y"))
 
     def test_regular_node_is_untouched(self):
-        # No multi-attach device: no stored-record read, the write as before.
+        # No multi-attach device: the device fields are written as given. The
+        # stored record is still read, for the restart claim every node has.
         stored, stale = _node(fenced=[], multi=False), _node(fenced=["x"], multi=False)
-        self.assertFalse(stale.needs_full_write_merge())
         tr = _Tr(stored)
-        reads = []
-        get = tr.get
-        tr.get = lambda key: (reads.append(key), get(key))[1]
         BaseModel._write_tx(tr, b"k", json.dumps(stale.to_dict(unwrap_secrets=True)).encode(),
                             StorageNode, stale, [], None, None)
-        self.assertEqual(reads, [])
         dev = StorageNode().from_dict(json.loads(tr.data[b"k"])).nvme_devices[0]
         self.assertEqual(dev.fenced_node_ids, ["x"])
 

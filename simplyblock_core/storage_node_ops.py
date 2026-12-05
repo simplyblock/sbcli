@@ -12566,13 +12566,17 @@ _ALLOWED_CAUSED_BY_RESTARTING_TO_OFFLINE = (
 )
 
 
-def set_node_status(node_id, status, caused_by="monitor"):
+def set_node_status(node_id, status, caused_by="monitor", claim_owner=None):
     """Write a status transition for the node. Pure bookkeeping: emits
     the event, broadcasts to peers, and (on ONLINE) cancels any pending
     auto-restart tasks for this node. Does NOT do peer connects, hublvol
     wiring, or device-event broadcasts — those are the caller's job
     (the restart impl, resume_storage_node, etc. all already do them
-    before calling this function)."""
+    before calling this function).
+
+    ``claim_owner`` makes the write one for the holder of the node's restart
+    claim: it is refused, in the transaction that would write it, when the
+    claim is somebody else's by then."""
     from simplyblock_core.controllers import tasks_controller
 
     db_controller = DBController()
@@ -12592,6 +12596,10 @@ def set_node_status(node_id, status, caused_by="monitor"):
     def _mutate(n):
         if n.status == status:
             outcome["verdict"] = "noop"
+            return False
+        if claim_owner is not None and n.restart_claim_owner != claim_owner:
+            outcome["verdict"] = "reject_claim"
+            outcome["from"] = n.restart_claim_owner
             return False
         if status == StorageNode.STATUS_ONLINE and n.status not in _ALLOWED_PRE_STATUSES_FOR_ONLINE:
             # Hard reject: ONLINE may only be reached from RESTARTING (restart
@@ -12689,6 +12697,11 @@ def set_node_status(node_id, status, caused_by="monitor"):
             f"Only {_ALLOWED_CAUSED_BY_RESTARTING_TO_OFFLINE} may flip "
             f"a RESTARTING node to OFFLINE."
         )
+        return False
+    if verdict == "reject_claim":
+        logger.warning(
+            f"Keeping {node_id} at its status: {status} from caused_by={caused_by!r} was for the "
+            f"restart claim of {claim_owner}, and the claim is {outcome['from'] or 'nobody'}'s now.")
         return False
     if verdict == "reject_offline_departing":
         logger.warning(
