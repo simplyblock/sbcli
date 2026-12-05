@@ -17,6 +17,14 @@ import pytest
 from simplyblock_web import node_configure
 
 
+@pytest.fixture(autouse=True)
+def _no_kernel_modules():
+    """`main` loads the SPDK PCI drivers on every start; a test must not
+    modprobe the machine it runs on."""
+    with patch.object(node_configure.utils, "load_kernel_module", return_value=True):
+        yield
+
+
 def _configure_args(**overrides):
     """The namespace `main` builds for a k8s storage node, as the operator's
     init container invokes it: a device filter and nothing else."""

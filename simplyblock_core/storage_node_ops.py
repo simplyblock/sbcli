@@ -102,7 +102,12 @@ from simplyblock_core.rpc_client import (
     evict_cached_session,
     namespace_matches,
 )
-from simplyblock_core.snode_client import SNodeClient, SNodeClientException
+from simplyblock_core.snode_client import (
+    SNodeAgentError,
+    SNodeClient,
+    SNodeClientException,
+    SNodeUnreachableError,
+)
 from simplyblock_core.utils import (
     dial_backoff,
     hublvol_reconnect,
@@ -10252,6 +10257,7 @@ def _restart_storage_node_impl(
     lblk_mode = cluster.device_mode == constants.DEVICE_MODE_LBLK
 
     results = None
+    failed_binds: dict[str, Exception] = {}
     try:
         if new_ssd_pcie and type(new_ssd_pcie) is list:
             if lblk_mode:
@@ -10261,14 +10267,17 @@ def _restart_storage_node_impl(
                 return False
             for new_ssd in new_ssd_pcie:
                 if new_ssd not in snode.ssd_pcie:
-                    try:
-                        snode_api.bind_device_to_spdk(new_ssd)
-                    except Exception as e:
-                        logger.error(e)
                     snode.ssd_pcie.append(new_ssd)
 
         if not lblk_mode:
-            _rebind_own_devices_to_spdk(snode, snode_api, node_info)
+            # The new devices are bound here with the node's own, so that a
+            # bind that fails is reported for either.
+            #
+            # The restart goes on whatever bind failed. On a host that had
+            # lost its PCI drivers the attempt after a failed one succeeded,
+            # with the drivers loaded during the failed one (GCP, 2026-11-30);
+            # stopping here would have kept that from happening.
+            failed_binds = _rebind_own_devices_to_spdk(snode, snode_api, node_info)
 
         fdb_connection = cluster.db_connection
         if lvol_changed:
@@ -10520,7 +10529,7 @@ def _restart_storage_node_impl(
 
         nvme_devs = utils.addNvmeDevices(rpc_client, snode, ssds)
         if not nvme_devs:
-            logger.error("No NVMe devices was found!")
+            logger.error(_no_nvme_devices_message(snode, failed_binds))
             return False
 
     logger.info(f"Devices found: {len(nvme_devs)}")
@@ -12323,10 +12332,9 @@ def generate_automated_deployment_config(max_lvol, max_prov, sockets_to_use, nod
             raise ValueError("Error: Not enough CPU cores to deploy storage node. Minimum 5 cores required.")
 
         if lblk_selection is None:
-            # load vfio_pci and uio_pci_generic (nvme mode only — lblk keeps
-            # devices on their kernel driver, SPDK accesses them via AIO)
-            utils.load_kernel_module("vfio_pci")
-            utils.load_kernel_module("uio_pci_generic")
+            # nvme mode only — lblk keeps devices on their kernel driver,
+            # SPDK accesses them via AIO
+            utils.load_spdk_pci_drivers()
 
         nodes_config, system_info = utils.generate_configs(max_lvol, max_prov, sockets_to_use, nodes_per_socket,
                                                            pci_allowed, pci_blocked, vcpu_count, force=force,
@@ -12799,6 +12807,9 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
     2026-11-05: master-2's four drives, unbound after its MachineConfig
     reboot). A device the node has given up, removed or failed and migrated,
     is not taken back: an operator may have handed it to the kernel on purpose.
+
+    Returns the binds that failed, each address with what was raised for it,
+    so that a restart that then finds no device can say so.
     """
     spdk_bound = set((node_info or {}).get("spdk_pcie_list") or [])
     own = list(snode.ssd_pcie or [])
@@ -12807,6 +12818,7 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
         if (dev.bdev_type != "aio" and dev.pcie_address and dev.pcie_address not in own
                 and getattr(dev, "status", None) not in given_up):
             own.append(dev.pcie_address)
+    failed: dict[str, Exception] = {}
     for pci in own:
         if pci in spdk_bound:
             continue
@@ -12816,6 +12828,42 @@ def _rebind_own_devices_to_spdk(snode, snode_api, node_info):
             snode_api.bind_device_to_spdk(pci)
         except Exception as e:
             logger.error("Failed to bind %s to SPDK on %s: %s", pci, snode.get_id(), e)
+            failed[pci] = e
+    return failed
+
+
+_AGENT_GAVE_NO_ANSWER = "The node agent of {node} gave no answer when asked to bind {addresses} to SPDK ({reasons})."
+_AGENT_ANSWERED_AN_ERROR = ("The node agent of {node} answered an error when asked to bind {addresses} to SPDK "
+                            "({reasons}). Its log on that host has more.")
+_BIND_FAILED = "Binding {addresses} of {node} to SPDK failed ({reasons})."
+
+
+def _bind_failure_sentence(error) -> str:
+    """How a failed bind is put, by what failed: an agent that gave no answer
+    refused nothing and has nothing about it in its log."""
+    if isinstance(error, SNodeUnreachableError):
+        return _AGENT_GAVE_NO_ANSWER
+    if isinstance(error, SNodeAgentError):
+        return _AGENT_ANSWERED_AN_ERROR
+    return _BIND_FAILED
+
+
+def _no_nvme_devices_message(snode, failed_binds) -> str:
+    """What a restart reports when SPDK came up with none of the node's NVMe
+    devices: the plain fact, and beside it the binds that failed, each with
+    what failed and the reason given for it. They are reported and not blamed:
+    with one bind failed among several, the empty result has another cause as
+    well."""
+    by_sentence: dict[str, dict[str, str]] = {}
+    for pci, error in failed_binds.items():
+        by_sentence.setdefault(_bind_failure_sentence(error), {})[pci] = str(error) or type(error).__name__
+    said = ["No NVMe devices was found!"]
+    for sentence in (_AGENT_GAVE_NO_ANSWER, _AGENT_ANSWERED_AN_ERROR, _BIND_FAILED):
+        binds = by_sentence.get(sentence)
+        if binds:
+            said.append(sentence.format(node=snode.get_id(), addresses=", ".join(sorted(binds)),
+                                        reasons="; ".join(sorted(set(binds.values())))))
+    return " ".join(said)
 
 
 def resume_jc_compression(node, jm_vuid):
