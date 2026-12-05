@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
@@ -4722,40 +4723,69 @@ def render_and_deploy_alerting_configs(alert_config: dict[str, Any] | None, cont
 # and modules are gone after the next node reboot — which wedged node-adds
 # resuming after the CPU-topology reboot (2026-07-06, bind_device_to_spdk 500).
 HOST_MODULES_LOAD_DIR = "/host/etc/modules-load.d"
+LOCAL_MODULES_LOAD_DIR = "/etc/modules-load.d"
 
 
-def load_kernel_module(module):
+class KernelModuleNotPersistedError(OSError):
+    """A kernel module is loaded, and the file that would load it again after
+    a reboot could not be written."""
+
+
+def load_kernel_module(module) -> None:
     """
     Loads a kernel module using modprobe and ensures it is persistent across
     reboots by creating a module file in modules-load.d/<module>.conf — on the
     HOST when running inside the k8s agent (via the HOST_MODULES_LOAD_DIR
     hostPath mount), otherwise locally.
+
+    Raises ``subprocess.CalledProcessError`` when modprobe does not load the
+    module (built into the kernel, or not on the host), ``OSError`` when
+    modprobe cannot be run at all, and ``KernelModuleNotPersistedError``, an
+    ``OSError`` too, when the module is loaded and its file cannot be written.
     """
-    try:
-        # Attempt to load the module immediately
-        subprocess.run(["modprobe", module], check=True)
-        logger.info(f"{module} module loaded successfully.")
-    except subprocess.CalledProcessError as e:
-        logger.warning(f"Failed to load {module} module: {e}")
-        return False
+    subprocess.check_call(["modprobe", module])
+    logger.info(f"{module} module loaded successfully.")
 
     # Ensure persistence across reboots
+    target_dir = Path(HOST_MODULES_LOAD_DIR)
+    on_host = target_dir.is_dir()
     try:
-        if os.path.isdir(HOST_MODULES_LOAD_DIR):
-            target_dir = HOST_MODULES_LOAD_DIR
-        else:
-            target_dir = "/etc/modules-load.d"
-            os.makedirs(target_dir, exist_ok=True)
-        path = f"{target_dir}/{module}.conf"
-
-        with open(path, "w") as f:
-            f.write(f"{module}\n")
-
+        if not on_host:
+            target_dir = Path(LOCAL_MODULES_LOAD_DIR)
+            target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / f"{module}.conf"
+        path.write_text(f"{module}\n")
+    except OSError as e:
+        raise KernelModuleNotPersistedError(f"could not write {module}.conf in {target_dir}: {e}") from e
+    if on_host or not os.environ.get("KUBERNETES_SERVICE_HOST"):
         logger.info(f"Created persistent module config: {path}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to create module load file for {module}: {e}")
-        return False
+    else:
+        logger.info(f"{module} is loaded now and not after a reboot of the host: {HOST_MODULES_LOAD_DIR} is not "
+                    f"mounted, so {path} is written in this container, where the host does not read it.")
+
+
+def load_spdk_pci_drivers() -> None:
+    """Loads the userspace PCI drivers SPDK takes an NVMe device through.
+
+    The kernel loads neither at boot. On Kubernetes the node agent's init
+    container calls this on every start, whether or not the host's
+    configuration is generated again: a host that reboots keeps its
+    configuration and loses its modules. Elsewhere it runs with
+    `sn configure`. lblk hosts do not need them, their devices stay on the
+    kernel driver.
+
+    A module that does not load, or loads and is not kept for the next boot,
+    is logged as the one or the other and the next one is tried: the caller
+    goes on either way, and the bind is what reports a host that cannot take a
+    device.
+    """
+    for module in ("vfio_pci", "uio_pci_generic"):
+        try:
+            load_kernel_module(module)
+        except KernelModuleNotPersistedError as e:
+            logger.warning(f"{module} module is loaded, but will not be after a reboot: {e}")
+        except (OSError, subprocess.CalledProcessError) as e:
+            logger.warning(f"Failed to load {module} module: {e}")
 
 
 def load_kube_config_with_fallback():
