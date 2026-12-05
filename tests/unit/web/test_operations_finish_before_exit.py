@@ -34,8 +34,12 @@ API = Path(operations.__file__).parent / "api"
 @pytest.fixture(autouse=True)
 def nothing_in_flight():
     assert operations.wait(5) == [], "an operation of an earlier test is still running"
+    # A test that stopped an application leaves the process stopping, as the
+    # real one is from then on.
+    operations._stopping.clear()
     yield
     assert operations.wait(5) == []
+    operations._stopping.clear()
 
 
 def test_an_operation_runs_with_what_it_was_given():
@@ -376,3 +380,53 @@ def test_an_api_that_starts_again_is_not_stopping():
 def test_the_rebuild_routes_tell_the_step_when_the_api_is_stopping():
     source = (API / "v2" / "cluster" / "storage_node" / "__init__.py").read_text(encoding="utf-8")
     assert source.count("stopping=operations.stopping") == 2
+
+
+def test_an_operation_asked_for_after_the_api_began_to_stop_is_refused():
+    """A route whose checks outlast the drain reaches ``start`` when the wait
+    for the operations is already over. Started then, the operation would end
+    with the process, part way: it is not started."""
+    app = FastAPI(lifespan=operations.lifespan(wait_seconds=5))
+    ran = threading.Event()
+    with TestClient(app):
+        pass
+    with pytest.raises(operations.ApiStopping):
+        operations.start(ran.set, name="shutdown node-1")
+    assert not ran.is_set()
+    assert operations.in_flight() == []
+
+
+def test_the_api_is_stopping_also_when_its_server_ended_with_an_error():
+    """A loop of passes asks ``stopping`` to leave. A server that ends its
+    lifespan with an error has to answer it too, or the loop keeps the
+    process."""
+    import asyncio
+
+    async def end_with_an_error():
+        context = operations.lifespan(wait_seconds=1)(None)
+        await context.__aenter__()
+        error = RuntimeError("server failed")
+        # False: the error is not swallowed, the server still ends with it.
+        assert await context.__aexit__(RuntimeError, error, None) is False
+
+    asyncio.run(end_with_an_error())
+    assert operations.stopping()
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_request_for_an_operation_while_stopping_is_answered_503(version):
+    """The client is told to ask again, which reaches a replica that stays."""
+    from simplyblock_web import app as web_app
+
+    if version == "v2":
+        handlers = web_app.app.exception_handlers
+        assert operations.ApiStopping in handlers
+        import asyncio
+        response = asyncio.run(handlers[operations.ApiStopping](MagicMock(), operations.ApiStopping("stopping")))
+        assert response.status_code == 503
+    else:
+        from simplyblock_web.api import v1
+        handler = v1.api.error_handler_spec[None][None][operations.ApiStopping]
+        with v1.api.app_context():
+            _body, status = handler(operations.ApiStopping("stopping"))
+        assert status == 503

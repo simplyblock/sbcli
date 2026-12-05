@@ -4,7 +4,7 @@ import fdb
 from flask import Flask, jsonify
 
 from simplyblock_core import constants, fdb_client
-from simplyblock_web import utils
+from simplyblock_web import operations, utils
 from simplyblock_web.auth_middleware import token_required
 
 from . import (
@@ -37,6 +37,13 @@ api.register_blueprint(metrics.bp)
 @token_required
 def before_request():
     pass
+
+
+@api.errorhandler(operations.ApiStopping)
+def api_stopping(exc):
+    """An operation asked for while the API stops was not started
+    (simplyblock_web/operations.py): the client asks again."""
+    return jsonify({"status": False, "error": f"The API is stopping; retry: {exc}"}), 503
 
 
 @api.route('/', methods=['GET'])

@@ -128,6 +128,15 @@ async def node_transition_handler(request: Request, exc: NodeTransitionInProgres
     })
 
 
+@app.exception_handler(operations.ApiStopping)
+async def api_stopping_handler(request: Request, exc: operations.ApiStopping):
+    logger.warning("%s", exc)
+    return JSONResponse(status_code=503, headers={"Retry-After": "1"}, content={
+        "error": "The API is stopping; retry",
+        "detail": str(exc),
+    })
+
+
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError):
     logger.exception("Unexcpected error while processing request", exc_info=exc)

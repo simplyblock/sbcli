@@ -9,7 +9,10 @@ restart claim nobody refreshes.
 
 Operations started through ``start`` are known here, and ``lifespan`` makes the
 application wait for them before it stops, for as long as the pod is given
-(``SB_OPERATION_WAIT_SECONDS``). The wait starts when the server has finished
+(``SB_OPERATION_WAIT_SECONDS``). From the moment it stops, ``start`` refuses:
+a request still at its checks when the server cut its connection would start
+an operation nobody waits for, and its client, which saw the connection go,
+asks the next replica for the same one. The wait starts when the server has finished
 with its open requests, which it is given ``SB_CONNECTION_DRAIN_SECONDS`` for.
 What stops the process for good has to leave room for both, or it ends the
 wait: the pod's termination grace period on Kubernetes (a preStop sleep of
@@ -42,6 +45,11 @@ _lock = threading.Lock()
 _stopping = threading.Event()
 
 
+class ApiStopping(Exception):
+    """An operation was asked for while the API is stopping. It was not
+    started; the request is to be sent again, to a replica that stays."""
+
+
 def stopping() -> bool:
     """Whether the API is stopping. An operation that is a loop of passes (a
     device rebuild) asks between them and leaves, so the exit waits for the
@@ -51,7 +59,11 @@ def stopping() -> bool:
 
 def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any] | None = None,
           name: str | None = None) -> threading.Thread:
-    """Run ``target`` on a thread the API waits for when it stops."""
+    """Run ``target`` on a thread the API waits for when it stops.
+
+    Raises ``ApiStopping`` once the API is stopping. Whether it is, and the
+    thread becoming known, are one step under the lock ``lifespan`` begins the
+    stop under: a thread is either waited for or not started."""
     def run() -> None:
         try:
             target(*args, **(kwargs or {}))
@@ -61,6 +73,8 @@ def start(target: Callable[..., Any], *, args: tuple = (), kwargs: dict[str, Any
 
     thread = threading.Thread(target=run, name=name or getattr(target, "__name__", "operation"))
     with _lock:
+        if _stopping.is_set():
+            raise ApiStopping(f"the API is stopping; {thread.name} was not started")
         _in_flight.add(thread)
     try:
         thread.start()
@@ -101,16 +115,22 @@ def lifespan(wait_seconds: float) -> Callable[[Any], contextlib.AbstractAsyncCon
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Any) -> AsyncIterator[None]:
         _stopping.clear()
-        yield
-        _stopping.set()
+        try:
+            yield
+        finally:
+            # Under the lock ``start`` adds a thread under, so that none is
+            # added once the wait below has looked. Also when the server ends
+            # with an error: a loop of passes asks ``stopping`` to leave.
+            with _lock:
+                _stopping.set()
         running = in_flight()
-        if not running:
-            return
-        logger.warning("stopping: waiting up to %ss for %s to finish", wait_seconds, running)
+        if running:
+            logger.warning("stopping: waiting up to %ss for %s to finish", wait_seconds, running)
         left = await asyncio.to_thread(wait, wait_seconds)
         if left:
-            logger.error("stopping with %s still running after %ss; they end here", left, wait_seconds)
-        else:
+            logger.error("stopping with %s still running after %ss; they end with the process",
+                         left, wait_seconds)
+        elif running:
             logger.info("stopping: every operation has finished")
 
     return _lifespan
