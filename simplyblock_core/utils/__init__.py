@@ -4416,6 +4416,12 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
     to it, so deploying the storage does not lift a limit the workers were
     already under. A pool that inherited nothing takes the value as asked.
 
+    A pool with no record at all is one an earlier version created. The job
+    writes the record on every pool it creates, empty when the hosts were
+    under no limit, so its absence says that nobody looked. Such a pool is
+    never widened: it keeps the number it states, or one worker at a time
+    when it states none, and takes a value only when that is narrower.
+
     A limit stated as a percentage is recorded as one, apart from the number.
     On a MachineConfigPool a percentage is a share of that pool's machines, so
     here it is a share of the storage pool's, worked out now, when the pool
@@ -4456,6 +4462,15 @@ def set_storage_mcp_max_unavailable(cluster_id: str, max_unavailable: int) -> bo
                     name=mcp_name,
                 )
         annotations = ((pool or {}).get("metadata") or {}).get("annotations") or {}
+        if (names.inherited_limit_annotation not in annotations
+                and names.inherited_percent_annotation not in annotations):
+            stated = ((pool or {}).get("spec") or {}).get("maxUnavailable")
+            if not isinstance(stated, int) or isinstance(stated, bool) or stated < 1:
+                stated = 1
+            if stated < value:
+                logger.info(f"MachineConfigPool {mcp_name} carries no record of the limit its "
+                            f"hosts were under; keeping it at {stated} and not widening to {value}")
+                value = stated
         inherited = str(annotations.get(names.inherited_limit_annotation) or "")
         if inherited.isdigit() and 1 <= int(inherited) < value:
             logger.info(f"MachineConfigPool {mcp_name} inherited maxUnavailable={inherited}; "

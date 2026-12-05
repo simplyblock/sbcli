@@ -468,10 +468,11 @@ class TestThePoolIsCreatedUnderTheInheritedLimit(unittest.TestCase):
 class TestEveryLaterValueStaysUnderIt(unittest.TestCase):
     """set_storage_mcp_max_unavailable is the one writer after the pool exists."""
 
-    def _set(self, wanted, annotations, machines=None):
+    def _set(self, wanted, annotations, machines=None, stated=None):
         api = MagicMock()
         api.get_cluster_custom_object.return_value = {
             "metadata": {"annotations": annotations},
+            "spec": {} if stated is None else {"maxUnavailable": stated},
             "status": {} if machines is None else {"machineCount": machines}}
         with patch.object(utils, "load_kube_config_with_fallback"), \
                 patch.object(utils.client, "CustomObjectsApi", return_value=api):
@@ -554,9 +555,29 @@ class TestEveryLaterValueStaysUnderIt(unittest.TestCase):
         self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: ""}, machines=12), 10)
 
     def test_a_pool_that_inherited_nothing_takes_the_value(self):
+        """The Job records an empty limit on a pool whose hosts were under
+        none, so the record is there and says so."""
         self.assertEqual(self._set(10, {NAMES.inherited_limit_annotation: ""}), 10)
-        self.assertEqual(self._set(10, {}), 10)
-        self.assertEqual(self._set(10, None), 10)
+        self.assertEqual(self._set(10, {NAMES.inherited_percent_annotation: ""}), 10)
+
+    def test_a_pool_with_no_record_is_not_widened(self):
+        """A pool an earlier version created carries no record of the limit
+        its hosts were under, which is not a record of none. Activating the
+        cluster again took such a pool from one worker at a time to a rack."""
+        self.assertEqual(self._set(10, {}, stated=1), 1)
+        self.assertEqual(self._set(10, None, stated=2), 2)
+        self.assertEqual(self._set(10, {"another/annotation": "x"}, stated=2), 2)
+
+    def test_a_pool_with_no_record_is_still_narrowed(self):
+        self.assertEqual(self._set(1, {}, stated=3), 1)
+
+    def test_a_pool_with_no_record_and_no_number_takes_one_worker_at_a_time(self):
+        """A pool that states nothing takes one at a time on OpenShift, and a
+        percentage of an earlier pool is nothing this code wrote."""
+        self.assertEqual(self._set(10, {}), 1)
+        self.assertEqual(self._set(10, {}, stated="50%"), 1)
+        self.assertEqual(self._set(10, {}, stated=0), 1)
+        self.assertEqual(self._set(10, {}, stated=True), 1)
 
 
 if __name__ == "__main__":
