@@ -348,7 +348,7 @@ def main() -> None:
         # without being drained keeps its SPDK pod and loses its modules, and
         # the first restart of its storage node cannot bind a device without
         # them.
-        if not args.lblk:
+        if not getattr(args, 'lblk', False):
             utils.load_spdk_pci_drivers()
 
         if args.upgrade:
