@@ -144,6 +144,23 @@ def snode_rpc_timeout(node, timeout_seconds, caused_by=ec.CAUSED_BY_MONITOR):
         node_id=node.get_id())
 
 
+def snode_agent_down(node, down_for_sec, caused_by=ec.CAUSED_BY_MONITOR):
+    """The node's agent (SnodeAPI) does not answer but its SPDK does, and its
+    peers still reach its data path: the node is kept ONLINE. Logged once
+    per episode, and again as an error once the agent has been down for
+    longer than the monitor's grace."""
+    ec.log_event_cluster(
+        cluster_id=node.cluster_id,
+        domain=ec.DOMAIN_CLUSTER,
+        event=ec.EVENT_STATUS_CHANGE,
+        db_object=node,
+        caused_by=caused_by,
+        event_level=EventObj.LEVEL_WARN if down_for_sec < 300 else EventObj.LEVEL_ERROR,
+        message=(f"Storage node agent not answering for {int(down_for_sec)}s while SPDK "
+                 f"and the data path are alive; node kept online"),
+        node_id=node.get_id())
+
+
 def snode_port_check_correlated(node, reason, caused_by=ec.CAUSED_BY_MONITOR):
     """Multi-attach clusters: more nodes than the cluster tolerates fail only
     their port check at once; none of them is set DOWN for it."""

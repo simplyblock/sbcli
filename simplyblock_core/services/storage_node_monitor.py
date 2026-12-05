@@ -3063,6 +3063,67 @@ def _abort_hung_spdk(snode, hung_for):
     return True
 
 
+#: An agent (SnodeAPI) that does not answer while SPDK does is reported, not
+#: acted on: after this long the per-cycle event is raised at error level so
+#: a dead agent is not lost among warnings, but the node stays as it is (its
+#: restart / recovery flows fail on their own with the agent's error).
+AGENT_DOWN_GRACE_SEC = 300
+_agent_down_first_seen: dict = {}
+
+
+def _note_agent_alive(snode):
+    if _agent_down_first_seen.pop(snode.get_id(), None) is not None:
+        logger.info("Node %s: agent answering again", snode.get_id())
+
+
+def _agent_down_but_spdk_alive(snode) -> bool:
+    """Whether a node whose agent does not answer keeps its status.
+
+    The agent (SnodeAPI, its own container) and the data plane (SPDK, reached
+    through the node's RPC proxy) fail independently. Outage 18 (2026-11-27
+    02:36:21): vm203's s-node-api was OOM-killed, the monitor flipped the node
+    UNREACHABLE and told every distrib so, and vm203's devices -- whose SPDK
+    kept serving, 0/2 peers reported it disconnected -- left the read path
+    23 s before another node's column was lost to a stale record. A 1+1
+    stripe with no readable column is an EIO on the client.
+
+    True when SPDK answers an RPC through the proxy AND no quorum of online
+    peers reports the node's JM controller disconnected: the node keeps its
+    status, an event records the agent outage. False (flip UNREACHABLE as
+    before) when SPDK does not answer, or when every voting peer says the
+    data path is gone -- the agent then is not the only thing down.
+    """
+    node_id = snode.get_id()
+    rpc_ok, _ = health_controller.check_node_rpc(snode, timeout=5, retry=0)
+    if not rpc_ok:
+        _agent_down_first_seen.pop(node_id, None)
+        return False
+    try:
+        disconnected, total = _count_data_plane_votes(snode)
+    except Exception as e:                                  # noqa: BLE001
+        logger.debug("Data-plane vote for %s failed: %s", node_id, e)
+        disconnected, total = 0, 0
+    if total > 0 and disconnected == total:
+        logger.info("Node %s: agent down and %d/%d peers report its data path gone",
+                    node_id, disconnected, total)
+        _agent_down_first_seen.pop(node_id, None)
+        return False
+    now = time.time()
+    first_seen = _agent_down_first_seen.get(node_id)
+    if first_seen is None:
+        _agent_down_first_seen[node_id] = first_seen = now
+    down_for = now - first_seen
+    logger.warning("Node %s: agent not answering for %.0fs, SPDK alive (RPC ok, %d/%d peers "
+                   "report disconnected); keeping status %s",
+                   node_id, down_for, disconnected, total, snode.status)
+    if first_seen == now or down_for >= AGENT_DOWN_GRACE_SEC:
+        try:
+            storage_events.snode_agent_down(snode, down_for)
+        except Exception as e:                              # noqa: BLE001
+            logger.debug("agent-down event for %s not logged: %s", node_id, e)
+    return True
+
+
 def _spdk_is_dead(snode):
     """True if the node's SPDK is confirmed NOT running (or the node API can't
     be reached, which for our purposes means it isn't serving)."""
@@ -3302,6 +3363,7 @@ def check_node(snode):
     port_check_thread, port_check_holder = _spawn_port_check(snode)
 
     # 2- check node API
+    agent_alive = False
     try:
         # Liveness probe: short timeout, no connect retries — a host that is
         # rebooting stops accepting connections, and retrying with backoff only
@@ -3310,27 +3372,31 @@ def check_node(snode):
         snode_api = snode.client(timeout=5, retry=1, connect_retry=0)
         ret, _ = snode_api.is_live()
         logger.info(f"Check: node API {snode.mgmt_ip}:5000 ... {ret}")
-        if not ret:
-            logger.info("Check: node API failed, setting node unreachable")
-            set_node_unreachable(snode)
-            return False
+        agent_alive = bool(ret)
     except Exception as e:
         logger.debug(e)
+    if agent_alive:
+        _note_agent_alive(snode)
+    elif not _agent_down_but_spdk_alive(snode):
+        logger.info("Check: node API failed, setting node unreachable")
         set_node_unreachable(snode)
         return False
+    # else: the agent is not the data plane. Step 3 is asked through the
+    # agent and is skipped; SPDK is still checked directly in step 4.
 
     # 3- check spdk process through node API
-    try:
-        snode_api = snode.client(timeout=10, retry=1, connect_retry=0)
-        is_up, _ = snode_api.spdk_process_is_up(snode.rpc_port, snode.cluster_id)
-        logger.info(f"Check: spdk process {snode.mgmt_ip}:5000 ... {bool(is_up)}")
-        if not is_up:
-            logger.info("Check: node API failed, setting node offline")
-            set_node_offline(snode)
+    if agent_alive:
+        try:
+            snode_api = snode.client(timeout=10, retry=1, connect_retry=0)
+            is_up, _ = snode_api.spdk_process_is_up(snode.rpc_port, snode.cluster_id)
+            logger.info(f"Check: spdk process {snode.mgmt_ip}:5000 ... {bool(is_up)}")
+            if not is_up:
+                logger.info("Check: node API failed, setting node offline")
+                set_node_offline(snode)
+                return False
+        except Exception as e:
+            logger.debug(e)
             return False
-    except Exception as e:
-        logger.debug(e)
-        return False
 
     # 4- check node rpc interface
     node_rpc_check, node_rpc_check_1 = health_controller.check_node_rpc(snode, timeout=20, retry=1)
@@ -3412,6 +3478,12 @@ def check_node(snode):
     # intentionally NOT cleared here — those have dedicated recovery
     # via auto-restart.
     if snode.status in (StorageNode.STATUS_UNREACHABLE, StorageNode.STATUS_DOWN):
+        if not agent_alive:
+            # Not "end-to-end" without the agent: a node that went UNREACHABLE
+            # for another reason is not cleared on the strength of SPDK alone.
+            logger.info("Node %s: SPDK alive but agent down; not clearing %s",
+                        snode.get_id(), snode.status)
+            return
         logger.info(
             "Node %s health checks pass after %s; "
             "clearing to ONLINE (SPDK alive; peer keep-alive reconnects)",
