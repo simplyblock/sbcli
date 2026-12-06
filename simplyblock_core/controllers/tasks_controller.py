@@ -1166,20 +1166,92 @@ def add_device_failed_mig_task(device_id):
     if storage_node_ops._sync_site(device_node):
         return True
     if device_node.status in StorageNode.DEPARTING_STATUSES and device_node.status != StorageNode.STATUS_REMOVED:
-        secondary_node = db.get_storage_node_by_id(device_node.secondary_node_id)
-        if secondary_node and secondary_node.status not in StorageNode.DEPARTING_STATUSES:
+        stand_in = departing_node_stand_in(device_node)
+        if stand_in is not None:
             for bdev in device_node.lvstore_stack:
                 if bdev['type'] == "bdev_distr":
-                    _add_task(JobSchedule.FN_FAILED_DEV_MIG, device.cluster_id, secondary_node.get_id(), device.get_id(),
+                    _add_task(JobSchedule.FN_FAILED_DEV_MIG, device.cluster_id, stand_in.get_id(), device.get_id(),
                               max_retry=-1, function_params={'distr_name': bdev['name']})
-        else:
-            tertiary_node = db.get_storage_node_by_id(device_node.tertiary_node_id)
-            if tertiary_node and tertiary_node.status not in StorageNode.DEPARTING_STATUSES:
-                for bdev in device_node.lvstore_stack:
-                    if bdev['type'] == "bdev_distr":
-                        _add_task(JobSchedule.FN_FAILED_DEV_MIG, device.cluster_id, tertiary_node.get_id(), device.get_id(),
-                                  max_retry=-1, function_params={'distr_name': bdev['name']})
     return True
+
+
+def departing_node_stand_in(node):
+    """The replica peer that runs the failed-device migrations of a departing
+    node's distribs: its secondary, or its tertiary when the secondary is
+    departing too. None when neither can.
+
+    The departing node cannot run them itself -- its SPDK is stopped, or about
+    to be -- but its distribs still reference the failed device until the
+    removal tears its lvstore down, and the peers hosting its replicas run the
+    same distribs."""
+    for peer_id in (node.secondary_node_id, node.tertiary_node_id):
+        if not peer_id:
+            continue
+        try:
+            peer = db.get_storage_node_by_id(peer_id)
+        except KeyError:
+            continue
+        if peer.status not in StorageNode.DEPARTING_STATUSES:
+            return peer
+    return None
+
+
+# The migration work a removal takes over from the node it removes, so that
+# work does not hold the removal up (get_node_tasks_blocking_removal). A
+# failed-device migration is moved to the node's stand-in, where it can run;
+# a re-balance or new-device migration of a node that is leaving has nothing
+# left to balance and is dropped -- the same split place_on_role_node makes for
+# a sync-replication cluster.
+_REMOVAL_TAKES_OVER = (
+    JobSchedule.FN_FAILED_DEV_MIG, JobSchedule.FN_DEV_MIG, JobSchedule.FN_NEW_DEV_MIG,
+)
+
+
+def take_over_departing_node_migrations(node):
+    """Move the migration tasks queued on a departing ``node`` off it.
+
+    add_device_failed_mig_task already sends a departing node's work to its
+    stand-in, but only work queued once the node was departing. A task queued
+    while the node was still up stays tied to it, and the runners run a task
+    only on an online node, so it waited for a node that was never coming back
+    -- and the removal waited for the task: "Can not remove node ...: 2 active
+    task(s) on the node (failed_device_migration)" for as long as anyone let
+    it (Talos lab 2026-12-06: a device set failed, its node shut down before
+    the migration ran, then removed through the CRD).
+
+    Each open failed-device migration is queued again on the stand-in, then
+    canceled here; in that order, so the device always has an open migration
+    and the canceled task's on_finish does not tag it migrated. Re-balance and
+    new-device migrations are canceled. A sync-replication node is left alone:
+    place_on_role_node moves its tasks at run time.
+
+    Idempotent; returns the number of tasks moved or dropped."""
+    if node.status not in StorageNode.DEPARTING_STATUSES or storage_node_ops._sync_site(node):
+        return 0
+    tasks = [task for task in get_active_node_tasks(node.cluster_id, node.get_id())
+             if task.function_name in _REMOVAL_TAKES_OVER]
+    if not tasks:
+        return 0
+    stand_in = departing_node_stand_in(node)
+    taken = 0
+    for task in tasks:
+        if task.function_name == JobSchedule.FN_FAILED_DEV_MIG:
+            if stand_in is None:
+                logger.warning(
+                    f"[REMOVAL] {node.get_id()}: no secondary or tertiary to run {task.uuid} "
+                    f"({task.function_params.get('distr_name')}); it stays on the node")
+                continue
+            _add_task(JobSchedule.FN_FAILED_DEV_MIG, task.cluster_id, stand_in.get_id(), task.device_id,
+                      max_retry=-1, function_params={'distr_name': task.function_params['distr_name']})
+        committed = _cancel_atomically(task, _flag_canceled_if_pending)
+        if committed is not None:
+            tasks_events.task_canceled(committed)
+        taken += 1
+        logger.info(
+            f"[REMOVAL] {node.get_id()}: {task.function_name} {task.uuid} "
+            f"({task.function_params.get('distr_name')}) taken off the node"
+            + (f", now on {stand_in.get_id()}" if task.function_name == JobSchedule.FN_FAILED_DEV_MIG else ""))
+    return taken
 
 
 def add_new_device_mig_task(device_id):
@@ -1354,10 +1426,15 @@ def get_node_tasks_blocking_removal(cluster_id, node_id):
     (tasks_runner_restart: "node is removed").
 
     A rebuild that has taken the journal down still counts: the node has no
-    journal of its own until it finishes (jm_raid_reshape_task_owes)."""
+    journal of its own until it finishes (jm_raid_reshape_task_owes).
+
+    Nor does the node's device-migration work count: the removal takes it
+    over (take_over_departing_node_migrations), and on a node that is down it
+    could only ever finish after the removal had given up on the node."""
     return [task for task in get_active_node_tasks(cluster_id, node_id)
-            if task.function_name != JobSchedule.FN_JM_RAID_RESHAPE
-            or jm_raid_reshape_task_owes(task)]
+            if task.function_name not in _REMOVAL_TAKES_OVER
+            and (task.function_name != JobSchedule.FN_JM_RAID_RESHAPE
+                 or jm_raid_reshape_task_owes(task))]
 
 
 # Data movement on a node that JC compression waits for: migration and

@@ -38,6 +38,11 @@ def task_runner(task):
     mig.place_on_role_node(task, snode)
     mig.defer_for_sync_resync(task)
 
+    # As in tasks_runner_migration: a removed node never comes back, and the
+    # online gate below would keep its task open for good.
+    if snode.status == StorageNode.STATUS_REMOVED:
+        raise TaskAbort(f"Node removed: {task.node_id}")
+
     if snode.status != StorageNode.STATUS_ONLINE:
         raise TaskRetry("node is not online, retrying")
 

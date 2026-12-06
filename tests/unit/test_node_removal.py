@@ -2671,6 +2671,14 @@ class TestDecommissionDevices(unittest.TestCase):
 
 class TestNodeRemovalOrchestrateResumesPhase5(unittest.TestCase):
 
+    def setUp(self):
+        # The device phase runs for real on a node without devices; the
+        # take-over of its migration work reads the task table, not FakeDB.
+        patcher = patch.object(storage_node_ops.tasks_controller,
+                               "take_over_departing_node_migrations", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _patch_all(self):
         return patch.multiple(
             storage_node_ops,
@@ -4389,6 +4397,13 @@ class TestRelocationPlannerWithoutFailureDomains(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestOrchestrateChecksRelocationBeforeTeardown(unittest.TestCase):
+
+    def setUp(self):
+        # As in TestNodeRemovalOrchestrateResumesPhase5.
+        patcher = patch.object(storage_node_ops.tasks_controller,
+                               "take_over_departing_node_migrations", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _patch_all(self):
         return patch.multiple(
