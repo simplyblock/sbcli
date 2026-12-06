@@ -2157,6 +2157,18 @@ def delete_replicated(snapshot_id):
 
     try:
         target_replicated_snap = db_controller.get_snapshot_by_id(snap.target_replicated_snap_uuid)
+    except KeyError:
+        # Not in this control plane's records: the copy is already gone, or it
+        # lives on a peer control plane, where retention deletes it through
+        # the peer client before deleting this source (_delete_copy). Neither
+        # leaves anything to delete here. Logged as an error, this read as a
+        # failure on every retention prune of a split control plane (realbed
+        # 2026-11-30: 86 times in four hours, every copy deleted on the peer).
+        logger.info("Replicated copy %s of snapshot %s is not on this control plane; "
+                    "nothing to delete here", snap.target_replicated_snap_uuid, snap.uuid)
+        return True
+
+    try:
         # A failed-over volume is a clone of its replicated snapshot, and the
         # replication back home chains from it: the copy must outlive its
         # source here. Deleting it soft-deletes it (it has clones), and every

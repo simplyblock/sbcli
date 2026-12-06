@@ -5,7 +5,7 @@ import random
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from simplyblock_core import constants, floors, index_ops, utils
@@ -5171,24 +5171,44 @@ def requested_destination_pool(db_controller, lvol, cluster_id):
 
 
 def _destination_peer(db_controller, lvol, replication_cluster_id):
-    """The peer client of *replication_cluster_id* when the volume's policy
-    target puts it on a peer control plane; None for a destination in this
-    control plane (the only kind a volume without a policy can have)."""
-    if not (replication_cluster_id and getattr(lvol, "replication_policy_id", "")):
+    """The peer client of *replication_cluster_id* when it is on a peer control
+    plane; None for a destination in this control plane.
+
+    The volume's policy target decides first. Without one naming the
+    destination, a peer target for the cluster still does: a volume that came
+    over by a fail-over or a relocate may name no policy toward the cluster it
+    came from, and its fail-back goes there (_failback_to_peer)."""
+    if not replication_cluster_id:
         return None
-    try:
-        policy = db_controller.get_replication_policy_by_id(lvol.replication_policy_id)
-        target = db_controller.get_replication_target_by_id(policy.target_id)
-    except KeyError:
-        return None
-    if target.target_cluster_id != replication_cluster_id or not target.has_peer():
-        return None
-    return peer_for_target(target)
+    if getattr(lvol, "replication_policy_id", ""):
+        try:
+            policy = db_controller.get_replication_policy_by_id(lvol.replication_policy_id)
+            target = db_controller.get_replication_target_by_id(policy.target_id)
+        except KeyError:
+            target = None
+        if target is not None and target.target_cluster_id == replication_cluster_id:
+            return peer_for_target(target) if target.has_peer() else None
+    return _peer_of_cluster(db_controller, replication_cluster_id)
 
 
-def _place_on_peer(db_controller, lvol, peer, preferred_node):
-    """The node of a peer destination the volume's copies land on: the peer
-    applies the placement rules to its own members (peer.service.place).
+def _peer_of_cluster(db_controller, cluster_id):
+    """The peer client of *cluster_id* when a replication target reaches it
+    through a peer control plane; None for a cluster in this control plane.
+
+    It goes by the cluster, not by a volume's policy: a volume that came over
+    by a fail-over or a relocate may name no policy toward the cluster it came
+    from, and that cluster is on a peer all the same."""
+    if not cluster_id:
+        return None
+    for target in db_controller.get_replication_targets():
+        if target.target_cluster_id == cluster_id and target.has_peer():
+            return peer_for_target(target)
+    return None
+
+
+def _ask_peer_to_place(db_controller, lvol, peer, preferred_node):
+    """The peer's PlaceResponse for the volume: the peer applies the placement
+    rules to its own members (peer.service.place).
 
     Raises:
         PeerError: the peer cannot answer, or no member can take the volume.
@@ -5204,7 +5224,16 @@ def _place_on_peer(db_controller, lvol, peer, preferred_node):
     answer = peer.place(PlaceRequest(size=lvol.size, preferred_node=preferred_node or "",
                                      data_uuids=data_uuids, exclude_copy_id=exclude_copy_id))
     logger.info("Replicating on node %s of the peer destination (%s)", answer.node_id, answer.rule)
-    return answer.node_id
+    return answer
+
+
+def _place_on_peer(db_controller, lvol, peer, preferred_node):
+    """The node of a peer destination the volume's copies land on.
+
+    Raises:
+        PeerError: the peer cannot answer, or no member can take the volume.
+    """
+    return _ask_peer_to_place(db_controller, lvol, peer, preferred_node).node_id
 
 
 def _place_on_peer_preferring(db_controller, lvol, peer):
@@ -6797,6 +6826,59 @@ def _connection_strings_after_failover(new_lvol) -> list:
     return [c.model_dump(by_alias=True) for c in conn]
 
 
+def _record_origin_hand_off(db_controller, copy, template, clone, cluster_id):
+    """On a fail-back home across control planes, record that the volume the
+    lineage started from handed off to *clone*.
+
+    A PersistentVolume keeps the handle of its first volume. After a relocate
+    to a peer control plane and back, the relationship naming that volume is
+    in the peer's records only; this control plane knows the clone came from
+    the peer's volume (*template*), not from the volume of the handle, which it
+    deleted when the data moved away. The CSI driver's chain walk then asked
+    this cluster about the handle's volume and got "not found", so the volume
+    was never mapped (realbed 20261203-0603-ebs-splitdr, F3). The copy carries
+    the origin (``source_origin``); the relationship origin -> clone makes the
+    handle resolve here, in one hop, as one database does after a round trip.
+
+    Written before the clone's own relationship (template -> clone), so that
+    one stays the clone's newest: a later fail-back of the clone goes to the
+    peer it came from, not to this cluster. Only when the origin was on this
+    cluster, the one asked about its handle; idempotent."""
+    origin = getattr(copy, "source_origin", None) or {}
+    origin_id = origin.get("lvol_id", "")
+    if (not origin_id or origin_id == template.get_id()
+            or origin.get("cluster_id") != cluster_id):
+        return
+    for rep in db_controller.get_lvol_replication_objects():
+        if (rep.source_lvol is not None and rep.target_lvol is not None
+                and rep.source_lvol.get_id() == origin_id
+                and rep.target_lvol.get_id() == clone.get_id()):
+            return
+    record = LVol()
+    record.uuid = origin_id
+    record.lvol_name = origin.get("lvol_name", "")
+    record.pool_uuid = origin.get("pool_id", "")
+    record.node_id = origin.get("node_id", "")
+    record.group_id = origin.get("group_id", "")
+    rep = LVolReplication()
+    rep.uuid = str(uuid.uuid4())
+    # Older than the clone's own relationship, which is written right after:
+    # records are ordered by create_dt, and two reads of the clock can agree.
+    rep.create_dt = str(datetime.now() - timedelta(microseconds=1))
+    rep.source_lvol = record
+    rep.target_lvol = clone
+    rep.source_cluster_id = cluster_id
+    rep.target_cluster_id = cluster_id
+    rep.mode = "failover"
+    rep.state = LVolReplication.STATE_FAILED_OVER
+    rep.direction = LVolReplication.DIRECTION_TO_TARGET
+    rep.target_nqn = clone.nqn
+    rep.target_ns_id = clone.ns_id
+    rep.write_to_db(db_controller.kv_store)
+    logger.info("Fail-back of %s: its origin %s on this cluster now resolves to %s",
+                template.get_id(), origin_id, clone.get_id())
+
+
 def failover_from_replicated_copy(template, copy, source_cluster_id):
     """Fail one consistency-group member over from a replicated copy on the peer,
     when the member's source record is gone.
@@ -6845,6 +6927,7 @@ def failover_from_replicated_copy(template, copy, source_cluster_id):
     new_lvol.status = LVol.STATUS_ONLINE
     _persist_clone_reclaiming_ghost_unique(db_controller, new_lvol)
 
+    _record_origin_hand_off(db_controller, copy, template, new_lvol, target_node.cluster_id)
     lvol_replication = LVolReplication()
     lvol_replication.uuid = str(uuid.uuid4())
     lvol_replication.create_dt = str(datetime.now())
@@ -7269,6 +7352,9 @@ def replication_failback(lvol_id, source_cluster_id=None, pool_uuid=None):
 
     if rep is not None and (not source_cluster_id or source_cluster_id == rep.source_cluster_id):
         orig_node_id = rep.source_lvol.node_id
+        peer = _peer_of_cluster(db_controller, rep.source_cluster_id)
+        if peer is not None:
+            return _failback_to_peer(db_controller, lvol, rep, peer, orig_node_id)
         try:
             orig_node = db_controller.get_storage_node_by_id(orig_node_id)
         except KeyError:
@@ -7290,6 +7376,42 @@ def replication_failback(lvol_id, source_cluster_id=None, pool_uuid=None):
         return False, "source_cluster_id required"
     return replication_start(
         lvol_id, replication_cluster_id=source_cluster_id, mode="migration",
+        from_policy=True)
+
+
+def _failback_to_peer(db_controller, lvol, rep, peer, orig_node_id):
+    """replication_failback when the original source cluster is on a peer
+    control plane. Its node is in the peer's records, not in this control
+    plane's: looked up here, it was never found and every fail-back was
+    refused (bed run 20261202-1421-ebs-splitdr, step F3: a relocate back
+    stuck at WaitOnUserToCleanUp). So the peer places the volume, preferring
+    the original node, which it keeps when that node is online.
+
+    Only a node that holds the volume's chain is accepted: the original node,
+    or another member with the chain (rule "chain"). A node picked by
+    capacity holds nothing to link, so the whole dataset would be shipped and
+    the copies collide with the originals there; the in-process path refuses
+    that too, with the same message.
+    """
+    lvol_id = lvol.get_id()
+    try:
+        answer = _ask_peer_to_place(db_controller, lvol, peer, orig_node_id)
+    except PeerUnreachableError as e:
+        logger.error("Fail-back of %s: the original source cluster %s does not answer: %s",
+                     lvol_id, rep.source_cluster_id, e)
+        return False, "Original source cluster does not answer"
+    except PeerError as e:
+        logger.error("Fail-back of %s: the original source cluster %s cannot place it: %s",
+                     lvol_id, rep.source_cluster_id, e)
+        return False, "Original source node not available"
+    if answer.rule == "capacity":
+        logger.error("Fail-back of %s: neither the original source node %s nor another node "
+                     "of cluster %s holds its chain", lvol_id, orig_node_id, rep.source_cluster_id)
+        return False, "Original source node not available"
+    lvol.replication_node_id = answer.node_id
+    lvol.write_to_db()
+    return replication_start(
+        lvol_id, replication_cluster_id=rep.source_cluster_id, mode="migration",
         from_policy=True)
 
 

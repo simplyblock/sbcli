@@ -93,6 +93,12 @@ class SnapShot(BaseModel):
     #: generation (``members``), so the copy's cluster can tell a complete
     #: generation and name the group without the source.
     source_group: dict = default_factory(dict)
+    #: On a replicated copy: the volume the source volume's lineage started
+    #: from (``SourceOrigin``), when the source is a clone that came over by a
+    #: fail-over or a relocate. A fail-back home records the origin's hand-off
+    #: to the clone, so the handle a PersistentVolume keeps resolves here.
+    #: Empty when the source is its own origin, or did not send it.
+    source_origin: dict = default_factory(dict)
     #: the caller's request id for the group generation this snapshot belongs
     #: to, stamped on every member snapshot of it, so a retried take with the
     #: same id answers with this generation instead of taking another.

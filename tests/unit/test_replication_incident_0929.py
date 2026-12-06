@@ -130,6 +130,7 @@ class TestResumeFinish(unittest.TestCase):
                                used_size=0, data_uuid="", lvol=SimpleNamespace(get_id=lambda: "lv", to_dict=dict))
         with patch.object(snapshot_replication, "_deferred_chain_gate", return_value="ok"), \
                 patch.object(snapshot_replication, "_previous_replicated_snapshot", return_value=None), \
+                patch.object(snapshot_replication, "_source_origin", return_value=None), \
                 patch.object(snapshot_replication, "_task_peer", return_value=peer), \
                 patch.object(snapshot_replication, "_suspend_for_retry") as suspend, \
                 self.assertLogs(snapshot_replication.logger, "WARNING"):
