@@ -68,6 +68,30 @@ class TestStoragePoolMaxUnavailable(unittest.TestCase):
         cluster = _cluster(ndcs=2, npcs=2, tolerance=2)
         self.assertEqual(cluster_ops.storage_pool_max_unavailable(cluster, _racks(3, 2, 4, 2)), 2)
 
+    def test_a_domain_of_secondary_nodes_alone_is_not_a_domain_of_the_stripes(self):
+        """The shutdown guard counts the failure domains of the primary nodes
+        (floors.primary_members): a secondary-only node holds no chunk. Two
+        racks of primaries and a third of secondaries are two domains, which
+        is what 1+1 needs with none to spare, and the last worker of a rack
+        would be refused."""
+        nodes = _racks(3, 3, 3)
+        for node in nodes[6:]:
+            node.is_secondary_node = True
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), nodes), 1)
+
+    def test_a_secondary_node_in_a_domain_of_primaries_is_one_of_its_workers(self):
+        """Its worker is in the pool and goes down with its rack."""
+        nodes = _racks(3, 3, 3)
+        extra = _node("10.0.0.99", 0)
+        extra.is_secondary_node = True
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), nodes + [extra]), 4)
+
+    def test_a_secondary_node_with_no_domain_does_not_turn_the_rule_off(self):
+        nodes = _racks(3, 3, 3)
+        extra = _node("10.0.9.9", -1)
+        extra.is_secondary_node = True
+        self.assertEqual(cluster_ops.storage_pool_max_unavailable(_cluster(), nodes + [extra]), 3)
+
     def test_the_domains_it_affords_must_all_be_spare(self):
         """Five racks under 2+2 with a fault tolerance of two: the two racks
         the pool would be sized by leave three, one short of a stripe."""
