@@ -843,3 +843,38 @@ def test_a_checkpoint_survives_every_outcome_of_every_runner(monkeypatch, spec, 
 
     assert store.row().function_params["progress_marker"] is True
     assert store.row().status == expected_status
+
+
+# -- a cancel is not held up by the retry backoff ---------------------------
+#
+# The backoff paces retries of the handler; a canceled task runs no handler.
+# Gated by it, a cancel waited out the retry delay -- up to an hour at the cap
+# -- with the row still showing as an open task (Talos lab 2026-12-06).
+
+def _backed_off(monkeypatch):
+    task = _task(retry=12, max_retry=-1)
+    store = _wire(monkeypatch, task)
+    handler = MagicMock(side_effect=trb.TaskRetry("node is not online, retrying"))
+    runner = _runner(handler)
+    runner._process(task, MagicMock(), [])
+    assert runner._next_attempt["task-1"] > time.time() + 60  # deep in backoff
+    return store, handler, runner
+
+
+def test_a_canceled_task_is_finished_without_waiting_out_its_backoff(monkeypatch):
+    store, handler, runner = _backed_off(monkeypatch)
+    store.concurrently(canceled=True)
+
+    runner._dispatch(store.get_task_by_id("task-1"), MagicMock(), [])
+
+    assert store.row().status == JobSchedule.STATUS_DONE
+    assert handler.call_count == 1  # the cancel ran no handler
+
+
+def test_a_task_in_backoff_is_still_skipped_until_due(monkeypatch):
+    store, handler, runner = _backed_off(monkeypatch)
+
+    runner._dispatch(store.get_task_by_id("task-1"), MagicMock(), [])
+
+    assert store.row().status == JobSchedule.STATUS_SUSPENDED
+    assert handler.call_count == 1

@@ -496,7 +496,14 @@ class TaskRunner:
         uuid = task.uuid
         # Backoff gate: a task not yet due is skipped so a waiting task does not
         # block the others behind it (the loop revisits every task each cycle).
-        if time.time() < self._next_attempt.get(uuid, 0):
+        # Not a canceled one: the backoff paces retries of the handler, and a
+        # canceled task runs no handler -- _process just finishes it. Gated
+        # here, a cancel waited out the retry delay, up to an hour at the cap,
+        # with the row showing as an open task the whole time (Talos lab
+        # 2026-12-06: `sbctl cluster cancel-task` on a suspended node_add, and
+        # the two migrations a removal took over at retry 13). `task` is this
+        # cycle's read of the row, so a cancel is seen on the next cycle.
+        if not task.canceled and time.time() < self._next_attempt.get(uuid, 0):
             return
 
         with self._lock:
