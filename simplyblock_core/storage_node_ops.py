@@ -9300,6 +9300,9 @@ def _fail_and_migrate_node_devices(removed_node: StorageNode):
     """
     db_controller = DBController()
     removed_node = db_controller.get_storage_node_by_id(removed_node.get_id())
+    # Migration work queued on the node before it started departing cannot
+    # run on it any more; moved to its stand-in, it can.
+    tasks_controller.take_over_departing_node_migrations(removed_node)
     for dev in removed_node.nvme_devices:
         if dev.status in (NVMeDevice.STATUS_JM, NVMeDevice.STATUS_FAILED_AND_MIGRATED):
             continue
@@ -9312,6 +9315,17 @@ def _fail_and_migrate_node_devices(removed_node: StorageNode):
         fresh = db_controller.get_storage_device_by_id(dev.get_id())
         if fresh.status == NVMeDevice.STATUS_REMOVED:
             device_controller.device_set_failed(dev.get_id())
+        elif (fresh.status == NVMeDevice.STATUS_FAILED
+              and not tasks_controller.get_failed_device_mig_task(fresh.cluster_id, fresh.get_id())):
+            # Failed before the removal, and nothing is migrating it: its
+            # migrations were canceled (`sbctl cluster cancel-task`, or a
+            # force_remove from before they stopped counting as blocking).
+            # device_set_failed queues them only on the removed -> failed
+            # step, which this device is past, so without this it never
+            # reaches failed_and_migrated and the removal waits here for good.
+            logger.info(f"[REMOVAL] {removed_node.get_id()}: device {fresh.get_id()} is failed "
+                        f"with no migration open; queueing its migration again")
+            tasks_controller.add_device_failed_mig_task(fresh.get_id())
 
     removed_node = db_controller.get_storage_node_by_id(removed_node.get_id())
     pending = []

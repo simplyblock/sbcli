@@ -52,9 +52,13 @@ class TestDeviceMigrationGate(unittest.TestCase):
             d for d in node.nvme_devices if d.get_id() == i)
         db.get_storage_nodes_by_cluster_id.return_value = [node]
 
+        # A FAILED device here is one whose migration is queued and running:
+        # the task table answers with its open task.
         with patch.object(storage_node_ops, "DBController", return_value=db), \
              patch.object(storage_node_ops, "device_controller", MagicMock()), \
-             patch.object(storage_node_ops, "_decommission_node_jm", MagicMock()):
+             patch.object(storage_node_ops, "_decommission_node_jm", MagicMock()), \
+             patch.object(storage_node_ops.tasks_controller, "get_failed_device_mig_task",
+                          return_value="mig-task"):
             return storage_node_ops._decommission_node_devices(node)
 
     def test_waits_while_a_device_is_still_migrating(self):

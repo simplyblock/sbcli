@@ -21,6 +21,15 @@ db = db_controller.DBController()
 def task_runner(task):
     snode = mig.require_node(task)
     mig.place_on_role_node(task, snode)
+
+    # Ahead of the online gate, which REMOVED also fails: a removed node never
+    # comes back, so waiting on it would keep the task open for good. The
+    # removal moves such work to the node's stand-in before it gets here
+    # (tasks_controller.take_over_departing_node_migrations); this ends what
+    # is left. The same guard tasks_runner_migration has.
+    if snode.status == StorageNode.STATUS_REMOVED:
+        raise TaskAbort(f"Node removed: {task.node_id}")
+
     mig.require_active_cluster(task)
 
     if not mig.migration_started(task):
