@@ -7263,6 +7263,17 @@ def node_removal_orchestrate(node_id, force_remove=False, cursor=None):
     if not _decommission_node_devices(snode):
         return False
 
+    # The rebuild the removal held back. A node restarted while the removal
+    # ran queued none (tasks_controller.add_device_mig_task_for_node stands
+    # down while the placement is moving), and it keeps the chunks it had until
+    # one is queued. Waiting for the next restart to do it leaves that node
+    # stale across the shutdown that restart begins with: a rolling restart
+    # takes the next node, or the next failure domain, down seconds after the
+    # removal ends. Queued here, the cluster reports rebalancing and a walk
+    # waits for it as it waits for any other rebuild. With another removal
+    # still running it stands down again, and that removal queues it.
+    tasks_controller.add_device_mig_task_for_node(node_id)
+
     logger.info(f"[REMOVAL] {node_id}: done")
     return True
 
