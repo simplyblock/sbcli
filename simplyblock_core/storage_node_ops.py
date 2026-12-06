@@ -5874,7 +5874,11 @@ def delete_storage_node(node_id, force=False):
         logger.error("Node must be in removed status")
         return False
 
-    tasks = tasks_controller.get_active_node_tasks(snode.cluster_id, snode.get_id())
+    # The same view of the node's tasks as the removal that brought it here:
+    # a JM raid rebuild queued while it was leaving ends by itself once its
+    # runner sees the node removed, and a delete that comes first must not be
+    # refused for it.
+    tasks = tasks_controller.get_node_tasks_blocking_removal(snode.cluster_id, snode.get_id())
     if tasks:
         logger.error(f"Tasks found: {len(tasks)}, can not delete storage node, or use --force")
         if not force:

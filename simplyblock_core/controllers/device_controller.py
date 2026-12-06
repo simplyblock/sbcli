@@ -1617,6 +1617,12 @@ def queue_jm_raid_reshape(node_id: str) -> None:
         snode = db_controller.get_storage_node_by_id(node_id)
     except KeyError:
         return
+    # A node that is leaving has its devices retired by its own removal, each
+    # one asking for a rebuild here. The rebuild runs only on an online node,
+    # and the node will not have a journal to rebuild once it is gone.
+    if snode.status in StorageNode.DEPARTING_STATUSES:
+        logger.info("JM raid of node %s is not rebuilt: the node is %s", node_id, snode.status)
+        return
     if jm_raid_reshape_needed(snode):
         logger.info("JM raid of node %s no longer matches its devices: queueing a rebuild over %s",
                     node_id, jm_raid_target_members(snode))
