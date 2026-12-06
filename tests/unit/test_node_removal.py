@@ -30,6 +30,15 @@ from tests._mocks import unique_ip
 
 
 @pytest.fixture(autouse=True)
+def _no_rebuild_queued_by_a_finished_removal():
+    """A removal that finishes queues the cluster's rebuild
+    (node_removal_orchestrate), which reads the task queue of a real database.
+    The tests that assert on it patch it again themselves."""
+    with patch.object(storage_node_ops.tasks_controller, "add_device_mig_task_for_node"):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _floors_out_of_the_removal_tests():
     """These fixtures (one to four nodes, no devices) model the removal
     mechanics, not the resource floors (simplyblock_core.floors), which would
@@ -2830,6 +2839,38 @@ class TestNodeRemovalOrchestrateResumesPhase5(unittest.TestCase):
 
         self.assertTrue(ret)
         mocks["_relocate_replicas_hosted_on"].assert_called_once()
+
+    def test_a_finished_removal_queues_the_rebuild_it_held_back(self):
+        """A node restarted while the removal ran queued no rebuild: the
+        rebalance stands down for a removal, and nothing queued it afterwards.
+        The node then kept the chunks it had until some later restart happened
+        to queue one. On 2026-12-06 a rolling restart shut the next failure
+        domain down eight seconds after a removal ended, with two nodes of the
+        domain before it not rebuilt."""
+        cl = _cluster()
+        node = _node("n1", status=StorageNode.STATUS_REMOVED)
+        db = FakeDB(cl, [node])
+        with self._patch_all() as mocks,                 patch.object(storage_node_ops.tasks_controller,
+                             "add_device_mig_task_for_node") as rebuild:
+            mocks["DBController"].return_value = db
+            mocks["_decommission_node_devices"].return_value = True
+            ret = storage_node_ops.node_removal_orchestrate("n1")
+
+        self.assertTrue(ret)
+        rebuild.assert_called_once_with("n1")
+
+    def test_a_removal_that_is_not_finished_queues_no_rebuild(self):
+        cl = _cluster()
+        node = _node("n1", status=StorageNode.STATUS_REMOVED)
+        db = FakeDB(cl, [node])
+        with self._patch_all() as mocks,                 patch.object(storage_node_ops.tasks_controller,
+                             "add_device_mig_task_for_node") as rebuild:
+            mocks["DBController"].return_value = db
+            mocks["_decommission_node_devices"].return_value = False
+            ret = storage_node_ops.node_removal_orchestrate("n1")
+
+        self.assertFalse(ret)
+        rebuild.assert_not_called()
 
     def test_already_removed_reports_incomplete_if_phase5_fails_again(self):
         # The regression this guards: a prior attempt raised mid phase 5
