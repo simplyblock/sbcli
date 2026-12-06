@@ -3924,7 +3924,8 @@ class K8sUtils:
                                  target_worker_node: str | None = None,
                                  reattach_volume: bool = False,
                                  new_ssd_pcie: list[str] | None = None,
-                                 namespace: str | None = None):
+                                 namespace: str | None = None,
+                                 force: bool = False):
         """Create a StorageNodeOps CR to trigger a node operation.
 
         Replaces the old pattern of patching StorageNodeSet with
@@ -3950,6 +3951,13 @@ class K8sUtils:
             PCIe addresses for new SSDs on the target worker.
         namespace : str | None
             Override namespace (default ``self.namespace``).
+        force : bool
+            Sets ``spec.force``, which the operator passes to the
+            control plane's force flag for the actions that support
+            it. A shutdown needs it when the cluster sits on its
+            n+2k node floor: the unforced request is refused and the
+            CR sits in ``subPhase=Requesting`` until its step
+            deadline (run 47624259590).
         """
         ns = namespace or self.namespace
 
@@ -3970,6 +3978,8 @@ class K8sUtils:
         )
         if reattach_volume:
             spec_lines += "  reattachVolume: true\n"
+        if force:
+            spec_lines += "  force: true\n"
         if target_worker_node or new_ssd_pcie:
             spec_lines += "  migrate:\n"
             if target_worker_node:

@@ -2986,10 +2986,15 @@ class K8sNativeFailoverTest(TestClusterBase):
         self._ensure_k8s_utils()
         cr_name = self.k8s_utils.resolve_storage_node_cr_name(node)
         ops_name = f"shutdown-{_rand_seq(8)}"
+        # Same gate as the sbctl path: the operator's StorageNodeOps carries
+        # spec.force, and without it a shutdown on a cluster sitting on its
+        # n+2k floor is refused -- the CR then sits in subPhase=Requesting
+        # until its step deadline instead of reporting the refusal.
         self.k8s_utils.create_storage_node_ops(
             name=ops_name,
             storage_node_ref=cr_name,
             action="shutdown",
+            force=self._shutdown_needs_force(),
         )
         self.logger.info(
             f"[K8s] operator_shutdown: created StorageNodeOps "
