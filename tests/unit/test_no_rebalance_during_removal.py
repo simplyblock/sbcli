@@ -51,7 +51,10 @@ def _rebalance(nodes):
 class TestRebalanceStandsDownForARemoval(unittest.TestCase):
 
     def test_no_rebalance_while_any_node_is_departing(self):
-        for status in StorageNode.DEPARTING_STATUSES:
+        """Every status of a removal that is running. This read
+        DEPARTING_STATUSES, which also holds the two statuses a removal ends
+        in, and so asserted that a node removed long ago blocks the rebuild."""
+        for status in StorageNode.REMOVAL_IN_PROGRESS_STATUSES:
             result, created = _rebalance([_node("healthy", StorageNode.STATUS_ONLINE),
                                           _node("leaving", status)])
             self.assertFalse(result, status)
@@ -90,6 +93,24 @@ class TestNormalRebalancesStillRun(unittest.TestCase):
                                           _node("n2", status)])
             self.assertTrue(result, status)
             self.assertIn("distr_n1", created, status)
+
+    def test_a_node_removed_earlier_does_not_block_it(self):
+        """A removed node keeps its record, with the status ``removed``, for as
+        long as the cluster lives, and one whose removal was given up on keeps
+        ``removed_failed``. Neither is a removal in progress: the placement has
+        stopped moving. Read as one, the first removal a cluster ever finished
+        turned the rebuild off for every restart after it. A restarted node
+        then kept the chunks it had before it went down, and the stripes
+        written meanwhile had one good copy left, on a node that had not been
+        restarted yet: the next shutdown made them unreadable (1+1 on three
+        racks, 2026-12-06: "Unable to read stripe", a fence loop, and I/O
+        errors on a client during a rolling restart)."""
+        for status in (StorageNode.STATUS_REMOVED, StorageNode.STATUS_REMOVED_FAILED):
+            result, created = _rebalance([_node("restarted", StorageNode.STATUS_ONLINE),
+                                          _node("peer", StorageNode.STATUS_ONLINE),
+                                          _node("gone", status)])
+            self.assertTrue(result, status)
+            self.assertEqual(created, ["distr_restarted", "distr_peer"], status)
 
 
 if __name__ == "__main__":

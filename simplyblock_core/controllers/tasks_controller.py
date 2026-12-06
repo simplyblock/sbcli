@@ -618,8 +618,16 @@ def add_device_mig_task_for_node(node_id):
     # serving either way, and the removal re-balances what it moves as it goes.
     # The next legitimate trigger after the removal settles rebalances against
     # a topology that has stopped moving.
+    #
+    # A removal in progress, and not every departing status: a node that was
+    # removed keeps its record as REMOVED for as long as the cluster lives, and
+    # one whose removal was given up on keeps REMOVED_FAILED. Neither moves the
+    # placement any more. Counted here, the first removal a cluster finished
+    # turned this rebuild off for every restart after it: a restarted node kept
+    # the chunks it had before it went down, and the next node to go down took
+    # the only current copy of the stripes written meanwhile with it.
     departing = [n.get_id() for n in db.get_storage_nodes_by_cluster_id(cluster_id)
-                 if n.status in StorageNode.DEPARTING_STATUSES]
+                 if n.status in StorageNode.REMOVAL_IN_PROGRESS_STATUSES]
     if departing:
         logger.info(
             f"Skipping cluster rebalance for {node_id}: node removal in "
@@ -1337,6 +1345,27 @@ def get_active_node_tasks(cluster_id, node_id):
             if task.status != JobSchedule.STATUS_DONE and task.canceled is False:
                 out.append(task)
     return out
+
+
+def get_node_tasks_blocking_removal(cluster_id, node_id):
+    """The open tasks of a node that its removal has to wait for.
+
+    Every active task of the node, except a JM raid rebuild that has not taken
+    the journal down. The removal queues that rebuild itself: it migrates the
+    node's devices out, and every device that reaches failed_and_migrated
+    asks for the node's JM raid to be rebuilt without it
+    (device_controller.device_set_failed_and_migrated). The rebuild runs only
+    on an online node, so on a node being removed it waits, and counted here
+    it kept the removal waiting for it in turn: the node DELETE was refused
+    with "1 active task(s) on the node" once the drain was complete
+    (dev-ocp 2026-12-05). The task ends by itself when the node is removed
+    (tasks_runner_restart: "node is removed").
+
+    A rebuild that has taken the journal down still counts: the node has no
+    journal of its own until it finishes (jm_raid_reshape_task_owes)."""
+    return [task for task in get_active_node_tasks(cluster_id, node_id)
+            if task.function_name != JobSchedule.FN_JM_RAID_RESHAPE
+            or jm_raid_reshape_task_owes(task)]
 
 
 # Data movement on a node that JC compression waits for: migration and
