@@ -24,6 +24,7 @@ generations after M. :func:`generation_membership_warnings` computes exactly
 the two warnings the fail-over path must surface when an operator selects an
 older generation.
 """
+import contextlib
 import time
 import uuid as uuid_module
 from datetime import datetime
@@ -39,6 +40,8 @@ from simplyblock_core.controllers.snapshot_controller import (
     SNAPSHOT_DELETE_PENDING,
     _find_lvs_leader,
     _rollback_snapshot_bdev,
+    _settle_failed_intent,
+    _snapshots_in_creation,
     _wait_for_parent_snapshot_delete,
     lvstore_op_lock,
     object_mutation_lock,
@@ -1212,6 +1215,29 @@ def generation_for_request(group, request_id):
                  if s.group_request_id == request_id), None)
 
 
+def _write_member_intent(group, pool, p, now_ts, snap_type):
+    """The in_creation record of one member's snapshot in a take: what the
+    reaper needs to find and roll back its blob. Returns its id."""
+    lvol = p["lvol"]
+    snap = SnapShot()
+    snap.uuid = str(uuid_module.uuid4())
+    snap.data_uuid = str(uuid_module.uuid4())
+    snap.size = lvol.size
+    snap.pool_uuid = pool.get_id()
+    snap.cluster_id = pool.cluster_id
+    snap.snap_name = p["snap_name"]
+    snap.snap_bdev = f"{group.lvs_name}/{p['snap_bdev_name']}"
+    snap.created_at = now_ts
+    snap.lvol = lvol
+    snap.fabric = lvol.fabric
+    snap.vuid = p["vuid"]
+    snap.status = SnapShot.STATUS_IN_CREATION
+    snap.snap_type = snap_type
+    snap.create_dt = str(datetime.now())
+    snap.write_to_db(db.kv_store)
+    return snap.get_id()
+
+
 def create_group_snapshot_for_group(group, snap_type=SnapShot.TYPE_INTERNAL, lock=True,
                                     request_id="", delete_wait=None):
     """Take ONE crash-consistent snapshot of every group member.
@@ -1325,12 +1351,42 @@ def create_group_snapshot_for_group(group, snap_type=SnapShot.TYPE_INTERNAL, loc
                 "snap_name": f"repl_cg_{group.uuid[:8]}_{group_seq}_{lvol.get_id()[:8]}_{now_ts}",
             })
 
+        # A member with a snapshot still only an intent (a take cut off before
+        # it knew its outcome) waits for the reaper: a generation on top of
+        # that blob would put it in the member's chain for good.
+        for p in plan:
+            pending = _snapshots_in_creation(p["lvol"].get_id())
+            if pending:
+                return None, (f"Cannot create group snapshot: snapshot {pending[0].snap_bdev} "
+                              f"of member {p['lvol'].get_id()} is still being created or "
+                              f"resolved; retry")
+
+        # Intent records first, as snapshot_controller.add writes one: a take
+        # cut off after SPDK made the blobs and before the records (bed run
+        # 20261205-2341: the leader's SPDK went down 2 min into the RPC) left
+        # blobs no record knows about, and every later replication of those
+        # members refused its chain for good. An intent left in_creation is
+        # rolled back by reap_snapshot_intents. It carries no group fields
+        # until the generation is whole, so no generation lookup sees it.
+        for p in plan:
+            p["snap_id"] = _write_member_intent(group, pool, p, now_ts, snap_type)
+
+        def _settle_intents():
+            # The intent goes where no member holds its blob; otherwise it
+            # stays in_creation for the reaper.
+            for p in plan:
+                with contextlib.suppress(KeyError):  # already gone: nothing to settle
+                    _settle_failed_intent(db.get_snapshot_by_id(p["snap_id"]), p["lvol"])
+
         rpc_client = primary_node.rpc_client()
         logger.info("Consistency group %s: taking generation %d over %d member(s) "
                     "on %s/%s", group.uuid[:8], group_seq, len(plan),
                     primary_node.get_id()[:8], group.lvs_name)
 
-        # ONE lvstore mutation: the whole frozen window is a single RPC.
+        # ONE lvstore mutation: the whole frozen window is a single RPC. A
+        # failure other than SPDK's own answer (a dropped connection, a
+        # timeout) leaves the outcome unknown: it propagates, and the intents
+        # stay for the reaper.
         try:
             with lvstore_op_lock(pool.cluster_id, group.lvs_name,
                                  node_id=primary_node.get_id(), enabled=lock):
@@ -1340,10 +1396,12 @@ def create_group_snapshot_for_group(group, snap_type=SnapShot.TYPE_INTERNAL, loc
                       "snapshot_name": p["snap_bdev_name"]} for p in plan])
         except RPCRemoteError as e:
             # SPDK unfroze first and garbage-collected the partial snapshots.
+            _settle_intents()
             return None, (f"Group snapshot RPC failed on {primary_node.get_id()}: {e}; "
                           f"SPDK rolled the partial group back")
         if not ret:
             # SPDK unfroze first and garbage-collected the partial snapshots.
+            _settle_intents()
             return None, (f"Group snapshot RPC failed on {primary_node.get_id()}; "
                           f"SPDK rolled the partial group back")
 
@@ -1356,10 +1414,11 @@ def create_group_snapshot_for_group(group, snap_type=SnapShot.TYPE_INTERNAL, loc
                 _rollback_snapshot_bdev(pool.cluster_id, group_lvs_name,
                                         primary_node, p["snap_bdev_name"],
                                         all_nodes, lock=lock)
+            _settle_intents()
 
         # Everything below mirrors snapshot_controller.add's tail per member:
-        # read back uuid/blobid, register on the HA peers, then the record.
-        created_ids: list = []
+        # read back uuid/blobid and register on the HA peers for every member,
+        # then turn the intents into the generation's records.
         for p in plan:
             lvol = p["lvol"]
             snap_bdev = rpc_client.bdev_get(f"{group.lvs_name}/{p['snap_bdev_name']}")
@@ -1399,37 +1458,19 @@ def create_group_snapshot_for_group(group, snap_type=SnapShot.TYPE_INTERNAL, loc
                                  "rolling the WHOLE generation back",
                                  p["snap_bdev_name"], sec.get_id())
                     _rollback_all()
-                    for snap_id in created_ids:
-                        try:
-                            rec = db.get_snapshot_by_id(snap_id)
-                            rec.remove(db.kv_store)
-                        except Exception as e:
-                            logger.warning(
-                                "Best-effort rollback cleanup failed for snapshot %s: %s",
-                                snap_id, e)
                     return None, f"Failed to register group snapshot on {sec.get_id()}"
 
-            snap = SnapShot()
-            snap.uuid = str(uuid_module.uuid4())
-            snap.data_uuid = str(uuid_module.uuid4())
+        created_ids: list = []
+        for p in plan:
+            lvol = p["lvol"]
+            snap = db.get_snapshot_by_id(p["snap_id"])
             snap.snap_uuid = p["snap_uuid"]
-            snap.size = lvol.size
             snap.used_size = p["used_size"]
             snap.blobid = p["blobid"]
-            snap.pool_uuid = pool.get_id()
-            snap.cluster_id = pool.cluster_id
-            snap.snap_name = p["snap_name"]
-            snap.snap_bdev = f"{group.lvs_name}/{p['snap_bdev_name']}"
-            snap.created_at = now_ts
-            snap.lvol = lvol
-            snap.fabric = lvol.fabric
-            snap.vuid = p["vuid"]
             snap.status = SnapShot.STATUS_ONLINE
-            snap.snap_type = snap_type
             snap.group_id = group.get_id()
             snap.group_seq = group_seq
             snap.group_request_id = request_id
-            snap.create_dt = str(datetime.now())
             snap.write_to_db(db.kv_store)
 
             prev = db.get_lvol_latest_snapshot(lvol.get_id(), exclude_uuid=snap.get_id())
