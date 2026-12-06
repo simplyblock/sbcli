@@ -198,7 +198,13 @@ def main() -> None:
     Main entry point for running the FastAPI application.
     """
     server: uvicorn.Server = uvicorn.Server(server_config())
-    server.run()
+    try:
+        server.run()
+    finally:
+        # The server skips the lifespan shutdown when it is told twice to
+        # stop, and a loop of passes that was never told the API is stopping
+        # keeps the interpreter after the server has returned.
+        operations.stop()
 
 
 if __name__ == '__main__':

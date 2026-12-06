@@ -442,6 +442,28 @@ def test_the_api_is_stopping_also_when_its_server_ended_with_an_error():
     assert operations.stopping()
 
 
+def test_the_api_is_stopping_also_when_its_server_never_ran_the_shutdown():
+    """The server skips the lifespan shutdown when it is told twice to stop
+    (uvicorn's force_exit). A loop of passes still has to be told, or its
+    thread keeps the interpreter after the server has returned."""
+    from unittest.mock import patch
+
+    from simplyblock_web import app as web_app
+
+    operations._stopping.clear()
+    with patch.object(web_app.uvicorn, "Server") as server, patch.object(web_app, "server_config"):
+        web_app.main()
+    server.return_value.run.assert_called_once_with()
+    assert operations.stopping()
+
+    operations._stopping.clear()
+    with patch.object(web_app.uvicorn, "Server") as server, patch.object(web_app, "server_config"):
+        server.return_value.run.side_effect = RuntimeError("server failed")
+        with pytest.raises(RuntimeError):
+            web_app.main()
+    assert operations.stopping()
+
+
 @pytest.mark.parametrize("version", ["v1", "v2"])
 def test_a_request_for_an_operation_while_stopping_is_answered_503(version):
     """The client is told to ask again, which reaches a replica that stays."""

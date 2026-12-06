@@ -211,7 +211,6 @@ def cluster_grace_shutdown(uuid):
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
     operations.start(cluster_ops.cluster_grace_shutdown, args=(uuid,), name=f"cluster_grace_shutdown of cluster {uuid}")
-    # FIXME: Any failure within the thread are not handled
     return utils.get_response(True)
 
 
@@ -223,7 +222,6 @@ def cluster_grace_startup(uuid):
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
     operations.start(cluster_ops.cluster_grace_startup, args=(uuid,), name=f"cluster_grace_startup of cluster {uuid}")
-    # FIXME: Any failure within the thread are not handled
     return utils.get_response(True), 202
 
 
@@ -235,7 +233,6 @@ def cluster_activate(uuid):
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
     operations.start(cluster_ops.cluster_activate, args=(uuid,), name=f"cluster_activate of cluster {uuid}")
-    # FIXME: Any failure within the thread are not handled
     return utils.get_response(True), 202
 
 @bp.route('/cluster/shared-placement/<string:uuid>', methods=['PUT'])
