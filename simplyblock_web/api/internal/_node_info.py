@@ -7,7 +7,10 @@ IPs/hostnames that block for their client timeout whenever the node isn't
 actually on that cloud.
 
 None of it changes for the life of the process, so it is gathered lazily on
-first use and memoized with ``lru_cache`` rather than at import time.
+first use and memoized with ``thread_safe_cache`` (not ``lru_cache``: several
+concurrent first requests right after a restart would otherwise each pay the
+gathering cost and race to populate the cache -- see its docstring) rather
+than at import time.
 ``node_api_basic.py``, ``storage_node/docker.py`` and
 ``storage_node/kubernetes.py`` are imported transitively by almost anything
 that touches ``simplyblock_web`` (test collection, the CLI, OpenAPI-schema
@@ -19,7 +22,6 @@ kernels that enforce W^X that child dies with SIGSEGV. py-cpuinfo expects this
 and falls back to ``/proc/cpuinfo``, but each occurrence still costs a
 multi-megabyte core dump, so it should not happen once per import.
 """
-import functools
 import os
 from collections.abc import Callable
 from typing import Any, TypedDict
@@ -27,7 +29,7 @@ from typing import Any, TypedDict
 import cpuinfo
 import requests
 
-from simplyblock_core.utils import get_k8s_core_client, host_network
+from simplyblock_core.utils import get_k8s_core_client, host_network, thread_safe_cache
 from simplyblock_core.utils import shell as shell_utils
 
 
@@ -38,7 +40,7 @@ class StaticNodeInfo(TypedDict):
     cloud_info: dict[str, Any]
 
 
-@functools.lru_cache(maxsize=1)
+@thread_safe_cache
 def get_static_node_info() -> StaticNodeInfo:
     """Gather and cache this node's static identity info.
 
