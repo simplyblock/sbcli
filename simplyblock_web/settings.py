@@ -103,6 +103,29 @@ class Settings(BaseSettings):
         BeforeValidator(_parse_secret_str_list),
     ] = []
 
+    operation_wait_seconds: Annotated[
+        float,
+        Field(
+            ge=0,
+            description=(
+                "How long a stopping API waits for the operations it is running on its own "
+                "threads: a storage node's shutdown or restart, a cluster's start, shutdown, "
+                "activation or expansion. The pod's termination grace period has to cover it."
+            ),
+        ),
+    ] = 270
+    connection_drain_seconds: Annotated[
+        int,
+        Field(
+            ge=1,
+            description=(
+                "How long a stopping API waits for its open requests before it cancels them. "
+                "The wait for the operations (operation_wait_seconds) starts when this is over, "
+                "so the pod's termination grace period has to cover both."
+            ),
+        ),
+    ] = 10
+
     @model_validator(mode="after")
     def validate_cluster_secret_auth(self) -> "Settings":
         if not self.enable_cluster_secret_auth and 1 in self.api_versions:

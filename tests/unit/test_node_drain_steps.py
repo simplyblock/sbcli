@@ -87,6 +87,57 @@ class DeviceDecommissionTests(unittest.TestCase):
             release.set()
         self.assertEqual(len(calls), 1, f"the rebuild ran {len(calls)} times, want 1")
 
+    def test_the_rebuild_runs_on_the_thread_its_caller_starts(self):
+        """The API waits at its exit for the threads it started itself, and
+        this one is started here. The caller says how; the step is the same."""
+        started = []
+
+        def start(target, *, name):
+            thread = threading.Thread(target=target, name=name)
+            started.append(thread)
+            thread.start()
+            return thread
+
+        release = threading.Event()
+
+        def slow(_node):
+            release.wait(timeout=5)
+            return True
+
+        node = _node(devices=[_device(NVMeDevice.STATUS_ONLINE)])
+        with self._with_db(node), self._stamping_suppressed(), \
+                patch('simplyblock_core.storage_node_ops._fail_and_migrate_node_devices', slow):
+            self.addCleanup(release.set)
+            self.assertTrue(node_drain_steps.start_device_decommission("n1", start=start))
+            self.assertEqual([t.name for t in started], ["drain-devices-n1"])
+            self.assertTrue(node_drain_steps._is_running("n1", "devices"))
+            self.assertFalse(node_drain_steps.start_device_decommission("n1", start=start),
+                             "a second call restarted a rebuild that was already running")
+            release.set()
+            started[0].join(5)
+        self.assertEqual(len(started), 1)
+        self.assertFalse(node_drain_steps._is_running("n1", "devices"))
+
+    def test_without_a_caller_that_waits_the_rebuild_does_not_hold_the_process(self):
+        """Outside the API nothing waits for the step, and a process that is
+        done has to be able to end."""
+        release = threading.Event()
+
+        def slow(_node):
+            release.wait(timeout=5)
+            return True
+
+        node = _node(devices=[_device(NVMeDevice.STATUS_ONLINE)])
+        with self._with_db(node), self._stamping_suppressed(), \
+                patch('simplyblock_core.storage_node_ops._fail_and_migrate_node_devices', slow):
+            self.addCleanup(release.set)
+            self.assertTrue(node_drain_steps.start_device_decommission("n1"))
+            with node_drain_steps._running_lock:
+                thread = node_drain_steps._running[("n1", "devices")]
+            self.assertTrue(thread.daemon)
+            release.set()
+            thread.join(5)
+
     def test_progress_counts_migrated_devices_and_ignores_the_journal(self):
         node = _node(devices=[
             _device(NVMeDevice.STATUS_FAILED_AND_MIGRATED),
@@ -283,3 +334,27 @@ class DrainLeavesTheJournalAloneTests(unittest.TestCase):
         self.assertTrue(devices.called, "the device step never rebuilt the devices")
         jm.assert_not_called()
         wrapper.assert_not_called()
+
+
+def test_a_step_stops_between_passes_when_its_process_is_stopping():
+    """A rebuild is passes ten seconds apart for up to four hours. The process
+    that drives it waits for the pass it is in, and not for the hours."""
+    import threading
+
+    from simplyblock_core.controllers import node_drain_steps as steps
+
+    passes = []
+    stopping = threading.Event()
+
+    def drive():
+        passes.append(1)
+        stopping.set()
+        return False
+
+    assert steps._spawn("node-stopping", "devices", drive, stopping=stopping.is_set)
+    thread = steps._running.get(("node-stopping", "devices"))
+    if thread is not None:
+        thread.join(5)
+    assert not steps._is_running("node-stopping", "devices"), "the step outlived a process that is stopping"
+    assert passes == [1], "another pass was started in a process that is stopping"
+    assert ("node-stopping", "devices") not in steps._last_error, "stopping was recorded as the step failing"

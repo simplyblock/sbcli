@@ -1,13 +1,12 @@
 import json
 import logging
-import threading
 
 from flask import Blueprint, abort, request
 
 from simplyblock_core import cluster_ops, db_controller, storage_node_ops
 from simplyblock_core.controllers import device_controller, tasks_controller
 from simplyblock_core.models.cluster import Cluster
-from simplyblock_web import utils
+from simplyblock_web import operations, utils
 
 logger = logging.getLogger(__name__)
 
@@ -211,11 +210,7 @@ def cluster_grace_shutdown(uuid):
     except KeyError:
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
-    t = threading.Thread(
-        target=cluster_ops.cluster_grace_shutdown,
-        args=(uuid,))
-    t.start()
-    # FIXME: Any failure within the thread are not handled
+    operations.start(cluster_ops.cluster_grace_shutdown, args=(uuid,), name=f"cluster_grace_shutdown of cluster {uuid}")
     return utils.get_response(True)
 
 
@@ -226,11 +221,7 @@ def cluster_grace_startup(uuid):
     except KeyError:
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
-    t = threading.Thread(
-        target=cluster_ops.cluster_grace_startup,
-        args=(uuid,))
-    t.start()
-    # FIXME: Any failure within the thread are not handled
+    operations.start(cluster_ops.cluster_grace_startup, args=(uuid,), name=f"cluster_grace_startup of cluster {uuid}")
     return utils.get_response(True), 202
 
 
@@ -241,11 +232,7 @@ def cluster_activate(uuid):
     except KeyError:
         return utils.get_response_error(f"Cluster not found: {uuid}", 404)
 
-    t = threading.Thread(
-        target=cluster_ops.cluster_activate,
-        args=(uuid,))
-    t.start()
-    # FIXME: Any failure within the thread are not handled
+    operations.start(cluster_ops.cluster_activate, args=(uuid,), name=f"cluster_activate of cluster {uuid}")
     return utils.get_response(True), 202
 
 @bp.route('/cluster/shared-placement/<string:uuid>', methods=['PUT'])

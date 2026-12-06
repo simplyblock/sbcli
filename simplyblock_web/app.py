@@ -19,6 +19,7 @@ from simplyblock_core import utils as core_utils
 from simplyblock_core.controllers import control_plane_controller
 from simplyblock_core.exceptions import NodeTransitionInProgress, PreconditionError
 from simplyblock_core.settings import Settings
+from simplyblock_web import operations
 from simplyblock_web.api import v1, v2
 from simplyblock_web.settings import Settings as WebSettings
 
@@ -104,7 +105,10 @@ class StretchedControlPlaneMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-app: FastAPI = FastAPI()
+# The operations the API runs on its own threads are finished before it stops
+# (simplyblock_web/operations.py), for as long as the pod is given.
+_web_settings = WebSettings()
+app: FastAPI = FastAPI(lifespan=operations.lifespan(_web_settings.operation_wait_seconds))
 Instrumentator().instrument(app).expose(app, endpoint="/_meta/metrics")
 
 @app.exception_handler(PreconditionError)
@@ -125,6 +129,15 @@ async def node_transition_handler(request: Request, exc: NodeTransitionInProgres
     })
 
 
+@app.exception_handler(operations.ApiStopping)
+async def api_stopping_handler(request: Request, exc: operations.ApiStopping):
+    logger.warning("%s", exc)
+    return JSONResponse(status_code=503, headers={"Retry-After": "1"}, content={
+        "error": "The API is stopping; retry",
+        "detail": str(exc),
+    })
+
+
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError):
     logger.exception("Unexcpected error while processing request", exc_info=exc)
@@ -133,8 +146,6 @@ async def runtime_error_handler(request: Request, exc: RuntimeError):
         "detail": str(exc),
     })
 
-
-_web_settings = WebSettings()
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(StretchedControlPlaneMiddleware)
@@ -160,12 +171,9 @@ if 1 in _web_settings.api_versions:
         return RedirectResponse(url=redirect_url, status_code=308)
 
 
-def main() -> None:
-    """
-    Main entry point for running the FastAPI application.
-    """
+def server_config() -> Config:
     settings = Settings()
-    config: Config = uvicorn.Config(
+    return uvicorn.Config(
         app=app,
         host='0.0.0.0',
         port=int(os.environ.get('FLASK_PORT', 5000)),
@@ -177,9 +185,26 @@ def main() -> None:
         ssl_keyfile=settings.tls_key if settings.tls_serve else None,
         ssl_ca_certs=settings.tls_certificate_authority if settings.tls_client_auth != ssl.CERT_NONE else None,
         ssl_cert_reqs=settings.tls_client_auth,
+        # The server runs the lifespan shutdown, which is the wait for the
+        # operations, only after its open requests have ended, and without a
+        # timeout it waits for them for ever. When it is over the requests
+        # still open are cancelled and the lifespan shutdown runs.
+        timeout_graceful_shutdown=_web_settings.connection_drain_seconds,
     )
-    server: uvicorn.Server = uvicorn.Server(config)
-    server.run()
+
+
+def main() -> None:
+    """
+    Main entry point for running the FastAPI application.
+    """
+    server: uvicorn.Server = uvicorn.Server(server_config())
+    try:
+        server.run()
+    finally:
+        # The server skips the lifespan shutdown when it is told twice to
+        # stop, and a loop of passes that was never told the API is stopping
+        # keeps the interpreter after the server has returned.
+        operations.stop()
 
 
 if __name__ == '__main__':

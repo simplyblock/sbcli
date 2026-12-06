@@ -1,5 +1,4 @@
 import builtins
-from threading import Thread
 from typing import Annotated, Literal, Union
 from uuid import UUID
 
@@ -21,6 +20,7 @@ from simplyblock_core.exceptions import (
     ReachabilityAddressError,
 )
 from simplyblock_core.models.cluster import Cluster as ClusterModel
+from simplyblock_web import operations
 
 from .. import util as util
 from .._dependencies import Cluster
@@ -392,28 +392,31 @@ def reachability(
 
 @instance_api.post('/start', name='clusters:start', status_code=202, responses={202: {"content": None}})
 def start(cluster: Cluster) -> Response:
-    Thread(
-        target=cluster_ops.cluster_grace_startup,
+    operations.start(
+        cluster_ops.cluster_grace_startup,
         args=(cluster.get_id(),),
-    ).start()
+        name=f"cluster_grace_startup of cluster {cluster.get_id()}",
+    )
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 
 
 @instance_api.post('/shutdown', name='clusters:shutdown', status_code=202, responses={202: {"content": None}})
 def shutdown(cluster: Cluster) -> Response:
-    Thread(
-        target=cluster_ops.cluster_grace_shutdown,
+    operations.start(
+        cluster_ops.cluster_grace_shutdown,
         args=(cluster.get_id(),),
-    ).start()
+        name=f"cluster_grace_shutdown of cluster {cluster.get_id()}",
+    )
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 
 
 @instance_api.post('/activate', name='clusters:activate', status_code=202, responses={202: {"content": None}})
 def activate(cluster: Cluster) -> Response:
-    Thread(
-        target=cluster_ops.cluster_activate,
+    operations.start(
+        cluster_ops.cluster_activate,
         args=(cluster.get_id(),),
-    ).start()
+        name=f"cluster_activate of cluster {cluster.get_id()}",
+    )
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 
 @instance_api.post('/addreplication', name='clusters:addreplication', status_code=202, responses={202: {"content": None}})
@@ -428,10 +431,11 @@ def cluster_add_replication(cluster: Cluster, parameters: _ReplicationParams) ->
 
 @instance_api.post('/expand', name='clusters:expand', status_code=202, responses={202: {"content": None}})
 def expand(cluster: Cluster) -> Response:
-    Thread(
-        target=cluster_ops.cluster_expand,
+    operations.start(
+        cluster_ops.cluster_expand,
         args=(cluster.get_id(),),
-    ).start()
+        name=f"cluster_expand of cluster {cluster.get_id()}",
+    )
     return Response(status_code=202)  # FIXME: Provide URL for checking task status
 
 @instance_api.post('/update', name='clusters:upgrade', status_code=204, responses={204: {"content": None}})
