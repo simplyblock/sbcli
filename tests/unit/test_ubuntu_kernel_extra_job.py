@@ -95,7 +95,7 @@ class TestCreateJobReplacingStale(unittest.TestCase):
 
     def setUp(self):
         self.batch = MagicMock()
-        self.job = {'metadata': {'name': 'snode-spdk-ubuntu-extra-worker-1'}}
+        self.job = {'metadata': {'name': 'snode-spdk-ubuntu-extra-worker-1'}, 'spec': {}}
 
     def test_creates_when_there_is_no_stale_job(self):
         self.batch.delete_namespaced_job.side_effect = _api_exception(404)

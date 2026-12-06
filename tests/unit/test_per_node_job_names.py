@@ -79,12 +79,21 @@ class _Jobs:
 
     def __init__(self):
         self.created: list[str] = []
+        self.bodies: list[dict] = []
         self.live: set[str] = set()
+        self.host_of: dict[str, str] = {}
+
+    def left_behind(self, name, host):
+        """A Job a start before this one left in the namespace."""
+        self.live.add(name)
+        self.host_of[name] = host
 
     def create_namespaced_job(self, namespace, body):
         name = body["metadata"]["name"]
         self.created.append(name)
+        self.bodies.append(body)
         self.live.add(name)
+        self.host_of[name] = body["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"]
         return SimpleNamespace(metadata=SimpleNamespace(name=name))
 
     def read_namespaced_job(self, name, namespace):
@@ -96,11 +105,23 @@ class _Jobs:
             raise ApiException(status=404)
         self.live.discard(name)
 
+    def list_namespaced_job(self, namespace):
+        return SimpleNamespace(items=[
+            SimpleNamespace(
+                metadata=SimpleNamespace(name=name),
+                spec=SimpleNamespace(template=SimpleNamespace(spec=SimpleNamespace(
+                    node_selector={"kubernetes.io/hostname": self.host_of[name]}))))
+            for name in sorted(self.live)])
+
 
 def _jobs_of_a_start_on(node_name):
     """The names of the Jobs spdk_process_start creates on an Ubuntu host that
     gets its kubelet's CPU topology configured: the three it names itself."""
-    jobs = _Jobs()
+    return _a_start_on(node_name, _Jobs()).created
+
+
+def _a_start_on(node_name, jobs):
+    """One spdk_process_start on such a host, against the given Jobs."""
     core = MagicMock()
     core.read_node.return_value.spec.unschedulable = False
     body = k8s_node.SPDKParams(
@@ -121,7 +142,7 @@ def _jobs_of_a_start_on(node_name):
             patch.object(k8s_node, "_read_kubelet_config", return_value=None):
         answer = k8s_node.spdk_process_start(body).get_json()
     assert answer["status"], answer
-    return jobs.created
+    return jobs
 
 
 class TestAStartNamesItsJobsForItsNode(unittest.TestCase):
@@ -143,6 +164,74 @@ class TestAStartNamesItsJobsForItsNode(unittest.TestCase):
             k8s_node._job_name("snode-spdk-job-", node),
             k8s_node._job_name("snode-spdk-enable-cpu-topology-", node),
         ])
+
+
+class TestAStartClearsWhatEarlierStartsLeftOnItsNode(unittest.TestCase):
+    """A Job that failed or timed out is left for the next start, which finds
+    it by name. A Job under a name the start no longer uses was never found:
+    the ones cut by hand before the names were per node, and the one of the
+    other CPU preparation after that setting changed. One still running went
+    on beside the new one, on the same node."""
+
+    def setUp(self):
+        self.node, self.other = ZONE_A[0], ZONE_A[1]
+        self.jobs = _Jobs()
+        self.old = "snode-spdk-enable-cpu-topology-" + "x" * 8 + "-" + self.node[:20]
+        self.jobs.left_behind(self.old, self.node)
+        self.jobs.left_behind("snode-spdk-core-isolate-" + self.node[:30], self.node)
+        self.others = "snode-spdk-enable-cpu-topology-" + "y" * 8
+        self.jobs.left_behind(self.others, self.other)
+        self.jobs.left_behind("a-backup-job", self.node)
+        _a_start_on(self.node, self.jobs)
+
+    def test_a_job_of_its_node_under_a_name_it_no_longer_uses_is_deleted(self):
+        self.assertNotIn(self.old, self.jobs.live)
+        self.assertNotIn("snode-spdk-core-isolate-" + self.node[:30], self.jobs.live)
+
+    def test_a_job_of_another_node_is_left_alone(self):
+        self.assertIn(self.others, self.jobs.live)
+
+    def test_a_job_that_is_not_a_preparation_job_is_left_alone(self):
+        self.assertIn("a-backup-job", self.jobs.live)
+
+    def test_the_names_a_zone_shared_are_the_ones_that_are_cleared(self):
+        """Every node of a zone had this name, so the Job under it is cleared
+        by the start of the node its pods were pinned to and by no other."""
+        shared = "snode-spdk-enable-cpu-topology-us-central1-a.c.some-project.internal"[:63]
+        jobs = _Jobs()
+        jobs.left_behind(shared, self.other)
+        _a_start_on(self.node, jobs)
+        self.assertIn(shared, jobs.live)
+        _a_start_on(self.other, jobs)
+        self.assertNotIn(shared, jobs.live)
+
+
+class TestAFinishedJobDoesNotStayForever(unittest.TestCase):
+    """A Job that fails with no start after it was never deleted by anyone."""
+
+    def test_every_job_a_start_creates_is_removed_some_time_after_it_finishes(self):
+        jobs = _a_start_on(ZONE_A[0], _Jobs())
+        self.assertEqual(len(jobs.bodies), 3)
+        for body in jobs.bodies:
+            with self.subTest(job=body["metadata"]["name"]):
+                self.assertEqual(body["spec"]["ttlSecondsAfterFinished"],
+                                 k8s_node._FINISHED_JOB_TTL_S)
+
+    def test_a_job_that_replaces_a_stale_one_is_removed_after_it_finishes_too(self):
+        """The Talos steps create their Jobs through this alone."""
+        jobs = _Jobs()
+        body = {"metadata": {"name": "snode-talos-hugepages-w1"},
+                "spec": {"template": {"spec": {"nodeSelector": {"kubernetes.io/hostname": "w1"}}}}}
+        k8s_node._create_job_replacing_stale(jobs, "simplyblock", body)
+        self.assertEqual(jobs.bodies[0]["spec"]["ttlSecondsAfterFinished"], k8s_node._FINISHED_JOB_TTL_S)
+
+    def test_a_time_a_template_states_is_kept(self):
+        jobs = _Jobs()
+        body = {"metadata": {"name": "snode-spdk-job-w1"},
+                "spec": {"ttlSecondsAfterFinished": 60,
+                         "template": {"spec": {"nodeSelector": {"kubernetes.io/hostname": "w1"}}}}}
+        k8s_node._create_job_replacing_stale(jobs, "simplyblock", body)
+        self.assertEqual(jobs.bodies[0]["spec"]["ttlSecondsAfterFinished"], 60)
 
 
 if __name__ == "__main__":
