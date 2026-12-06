@@ -2649,6 +2649,54 @@ class K8sNativeFailoverTest(TestClusterBase):
                 return " ".join(line.split())[:300]
         return " ".join(blob.split())[:300]
 
+    def _shutdown_needs_force(self) -> bool:
+        """True when a non-forced ``sn shutdown`` cannot succeed here.
+
+        The control plane refuses to shut a node down if the cluster would
+        drop below the n+2k node floor (simplyblock_core/floors.py, product
+        rules of 2026-11-09). On a cluster with exactly ndcs+npcs+2 nodes --
+        the minimum this suite will build -- an n+k scheme of 2+2 leaves no
+        spare, so every graceful_shutdown is refused and the iteration dies
+        waiting for an offline that never comes.
+
+        Forcing is not the same fault as container_stop. Both end in the
+        same ``spdk_process_kill``, but force still runs through the
+        control plane: it cancels the node's migration tasks, broadcasts
+        device-unavailable to the peers straight after the kill, flips the
+        node OFFLINE and triggers ANA failover. container_stop does none of
+        that -- the pod simply dies and comes back on its own. Dropping the
+        shutdown outage types instead would leave the coordinated path
+        untested at 2+2 altogether.
+
+        What force costs is real and worth stating in any report from such a
+        run: the FTT precondition check is bypassed (so SFAM-2870 does not
+        reproduce), and the pre-kill peer detach (Loop 2) does not run, so
+        peers learn the devices are gone after the kill rather than before.
+
+        1+1 keeps the unforced path, which is the one under test when the
+        cluster has the headroom to honour it.
+        """
+        n_k = self.ndcs + self.npcs
+        try:
+            nodes = self.sbcli_utils.get_storage_nodes()["results"]
+        except Exception as e:
+            self.logger.warning(
+                f"[force-gate] could not read the node count ({e}); "
+                f"keeping the unforced shutdown")
+            return False
+        total = len(nodes)
+        # The floor is on the cluster AFTER this node goes: it must still
+        # hold n+2k nodes, so a non-forced shutdown needs total > n+2k.
+        floor = n_k + self.npcs
+        if total > floor:
+            return False
+        self.logger.warning(
+            f"[force-gate] {total} nodes against an n+2k floor of {floor} "
+            f"for {self.ndcs}+{self.npcs}: a non-forced shutdown would be "
+            f"refused, using --force. The FTT precondition is bypassed and "
+            f"peers are told after the kill, not before.")
+        return True
+
     def _graceful_shutdown_node(self, node: str):
         """Ask the control plane to shut *node* down, and wait until it is.
 
@@ -2673,11 +2721,15 @@ class K8sNativeFailoverTest(TestClusterBase):
         cp_seen = self._control_plane_downtime()
         last_refusal = ""
         refusal_secs = 0.0
+        # Decided once, before the loop. Inside it the count would be
+        # re-read every 20s against a cluster this shutdown is itself
+        # shrinking, so a retry could flip the decision mid-shutdown.
+        use_force = self._shutdown_needs_force()
         while True:
             refused = ""
             try:
                 out, err = self.sbcli_utils.shutdown_node(
-                    node_uuid=node, force=False)
+                    node_uuid=node, force=use_force)
                 refused = self._shutdown_refusal(out, err)
             except Exception as e:
                 self.logger.warning(f"shutdown_node raised: {e}")
