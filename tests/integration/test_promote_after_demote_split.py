@@ -69,7 +69,7 @@ class _Promote:
     removes the volume's record, as the storage node's confirmation does; one
     that does not leaves it in_deletion, holding the volume's name."""
 
-    def __init__(self, monkeypatch, copies_here=True, delete_finishes=True):
+    def __init__(self, monkeypatch, db, copies_here=True, delete_finishes=True):
         self.deleted = []
         self.failed_back = []
 
@@ -92,7 +92,7 @@ class _Promote:
 
 def test_a_demoted_group_fails_back_from_the_peers_copies(db, site_a, monkeypatch):
     group, clone = site_a
-    promote = _Promote(monkeypatch)
+    promote = _Promote(monkeypatch, db)
 
     results = rpc.failover_group(db.get_consistency_group_by_id(group.get_id()))
 
@@ -109,7 +109,7 @@ def test_a_demoted_member_still_being_deleted_holds_off_the_fail_back(db, site_a
     again, without cloning."""
     group, clone = site_a
     monkeypatch.setattr(rpc, "DEMOTED_MEMBER_DELETE_WAIT_SEC", 0)
-    promote = _Promote(monkeypatch, delete_finishes=False)
+    promote = _Promote(monkeypatch, db, delete_finishes=False)
 
     results = rpc.failover_group(db.get_consistency_group_by_id(group.get_id()))
 
@@ -123,7 +123,7 @@ def test_a_demoted_group_with_no_copy_here_keeps_its_volumes(db, site_a, monkeyp
     """The peer's demote cut has not landed: nothing is deleted and the promote
     fails, so Ramen asks again."""
     group, clone = site_a
-    promote = _Promote(monkeypatch, copies_here=False)
+    promote = _Promote(monkeypatch, db, copies_here=False)
 
     results = rpc.failover_group(db.get_consistency_group_by_id(group.get_id()))
 
@@ -137,7 +137,7 @@ def test_a_redriven_promote_after_a_fail_back_is_still_a_no_op(db, site_a, monke
     here, and a re-driven promote leaves them be."""
     group, clone = site_a
     deferred._with(db, clone, replication_demote_state="")
-    promote = _Promote(monkeypatch)
+    promote = _Promote(monkeypatch, db)
 
     results = rpc.failover_group(db.get_consistency_group_by_id(group.get_id()))
 
