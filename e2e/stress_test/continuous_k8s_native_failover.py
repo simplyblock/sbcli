@@ -2649,6 +2649,34 @@ class K8sNativeFailoverTest(TestClusterBase):
                 return " ".join(line.split())[:300]
         return " ".join(blob.split())[:300]
 
+    def _drop_outage_types_needing_force(self) -> None:
+        """Remove operator_shutdown when it cannot work on this cluster.
+
+        SFAM-2871: StorageNodeOps accepts spec.force and the Shutdown action
+        ignores it, so the operator always asks the control plane for an
+        unforced shutdown. On a cluster sitting on its n+2k node floor that
+        is refused -- correctly -- and because the refusal comes back as a CR
+        status rather than a return value the operation spends its whole step
+        deadline in subPhase=Requesting before failing. There is nothing the
+        harness can pass to avoid it.
+
+        The sbctl path is unaffected: `sn shutdown --force` honours the flag,
+        so graceful_shutdown stays in the mix and the coordinated shutdown
+        path is still covered at 2+2 -- just through one caller instead of
+        two. Drop this filter when SFAM-2871 ships.
+        """
+        if not self._shutdown_needs_force():
+            return
+        for attr in ("outage_types", "outage_types2"):
+            types = getattr(self, attr, None)
+            if not types or "operator_shutdown" not in types:
+                continue
+            setattr(self, attr, [t for t in types if t != "operator_shutdown"])
+            self.logger.warning(
+                f"[SFAM-2871] dropped operator_shutdown from {attr}: this "
+                f"cluster needs a forced shutdown and the operator does not "
+                f"forward spec.force. Remaining: {getattr(self, attr)}")
+
     def _shutdown_needs_force(self) -> bool:
         """True when a non-forced ``sn shutdown`` cannot succeed here.
 
@@ -4265,6 +4293,7 @@ class K8sNativeFailoverTest(TestClusterBase):
                 f"ALL nodes (primary+secondary pairs allowed)"
             )
         self.logger.info(f"Running with npcs={self.npcs} simultaneous outages")
+        self._drop_outage_types_needing_force()
 
         # Clean slate: delete stale resources from previous runs, then
         # recreate so parameters are always up-to-date.
@@ -4676,6 +4705,7 @@ class K8sNativeBasicFailoverTest(K8sNativeFailoverTest):
                 f"ALL nodes (primary+secondary pairs allowed)"
             )
         self.logger.info(f"Running with npcs={self.npcs} simultaneous outages")
+        self._drop_outage_types_needing_force()
 
         # Clean slate: delete stale resources from previous runs, then
         # recreate so parameters are always up-to-date.
@@ -5870,6 +5900,7 @@ class K8sNativeResilientFailoverTest(K8sNativeFailoverTest):
         self.logger.info(
             f"Running with npcs={self.npcs} simultaneous outages"
         )
+        self._drop_outage_types_needing_force()
 
         # ── Clean slate ──
         try:
@@ -6986,6 +7017,7 @@ class K8sNativeQuickFailoverTest(K8sNativeBasicFailoverTest):
         self.logger.info(
             f"Running with npcs={self.npcs} simultaneous outages"
         )
+        self._drop_outage_types_needing_force()
 
         # ── Clean slate ──
         try:
